@@ -96,6 +96,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
 
 use crate::json::{self, JsonError, Value as JsonValue};
 use crate::ogon::{OgonDocument, OgonError, OgonMetadata, OgonNode, OgonValue, OGON_VERSION};
@@ -1934,6 +1937,1142 @@ pub fn pbr_brdf(
         roughness,
         light_color,
     )
+}
+
+/// Canonical OGON format identifier for the material library index.
+pub const MATERIAL_LIBRARY_OGON_FORMAT: &str = "3tone.material.library";
+/// Canonical OGON schema version for the material library index.
+pub const MATERIAL_LIBRARY_OGON_SCHEMA: &str = "1";
+/// File name of the material library index inside `assets/materials/`.
+pub const MATERIAL_LIBRARY_INDEX_FILE: &str = "library.ogon";
+/// Maximum number of material files scanned from one materials directory.
+pub const MAX_MATERIAL_LIBRARY_FILES: usize = 4096;
+/// Maximum accepted material file size in bytes during library scan/load/save.
+pub const MAX_MATERIAL_FILE_BYTES: u64 = MAX_OGON_BYTES as u64;
+/// Maximum accepted material library index OGON size in bytes.
+pub const MAX_MATERIAL_LIBRARY_INDEX_BYTES: usize = 4 * 1024 * 1024;
+
+const MATERIAL_FILE_EXTENSION: &str = "ogon";
+const LIBRARY_OGON_NODE_TYPE: &str = "MaterialLibrary";
+const LIBRARY_OGON_NODE_ID: &str = "library";
+const LIBRARY_OGON_ROOT_KEYS: [&str; 2] = ["entries", "schema"];
+const LIBRARY_ENTRY_KEYS: [&str; 5] = ["description", "hash", "name", "relative_path", "size"];
+
+/// Typed errors produced by material library scan/load/save/remove/index operations.
+#[derive(Clone, Debug)]
+pub enum MaterialLibraryError {
+    /// Filesystem I/O failed for a library path.
+    Io {
+        /// Path involved in the operation.
+        path: PathBuf,
+        /// Short action name (`read_dir`, `read`, `write`, `rename`, `remove`, ...).
+        action: &'static str,
+        /// OS error kind.
+        kind: io::ErrorKind,
+        /// OS error message.
+        message: String,
+    },
+    /// Project root is missing, not a directory, or invalid.
+    InvalidProjectRoot(String),
+    /// The materials directory path exists but is not a directory.
+    NotADirectory(PathBuf),
+    /// A materials directory contains too many `.ogon` material files.
+    TooManyFiles {
+        /// Observed file count.
+        count: usize,
+        /// Configured limit.
+        limit: usize,
+    },
+    /// A material file exceeds the configured byte limit.
+    FileTooLarge {
+        /// File path.
+        path: PathBuf,
+        /// Observed size.
+        size: u64,
+        /// Configured limit.
+        limit: u64,
+    },
+    /// A path/name is unsafe or outside the expected materials directory.
+    InvalidPath(String),
+    /// Two material files declare the same material name.
+    DuplicateName {
+        /// Conflicting material name.
+        name: String,
+        /// First relative path.
+        first: String,
+        /// Second relative path.
+        second: String,
+    },
+    /// Requested material name is not present in the library.
+    MissingMaterial(String),
+    /// A material file or material payload is invalid.
+    Material {
+        /// File path when the error came from a file.
+        path: Option<PathBuf>,
+        /// Underlying material error.
+        source: MaterialError,
+    },
+    /// The library index document is structurally invalid.
+    InvalidIndex(String),
+    /// The library index OGON metadata `format` is not [`MATERIAL_LIBRARY_OGON_FORMAT`].
+    UnsupportedIndexFormat(String),
+    /// The library index OGON metadata `schema` is not [`MATERIAL_LIBRARY_OGON_SCHEMA`].
+    UnsupportedIndexSchema(String),
+    /// JSON input was supplied to an OGON-only library index entry point.
+    JsonNotAllowed,
+    /// A library index OGON source or serialized output exceeds [`MAX_MATERIAL_LIBRARY_INDEX_BYTES`].
+    OgonTooLarge {
+        /// Observed payload size.
+        size: usize,
+        /// Configured limit.
+        limit: usize,
+    },
+    /// The shared OGON parser, writer, or document model rejected the index.
+    Ogon(OgonError),
+}
+
+impl fmt::Display for MaterialLibraryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io {
+                path,
+                action,
+                kind,
+                message,
+            } => write!(
+                f,
+                "material library I/O error during {action} for '{}': {kind:?}: {message}",
+                path.display()
+            ),
+            Self::InvalidProjectRoot(message) => {
+                write!(f, "invalid material library project root: {message}")
+            }
+            Self::NotADirectory(path) => write!(
+                f,
+                "material library path is not a directory: '{}'",
+                path.display()
+            ),
+            Self::TooManyFiles { count, limit } => write!(
+                f,
+                "material library file count {count} exceeds maximum {limit}"
+            ),
+            Self::FileTooLarge { path, size, limit } => write!(
+                f,
+                "material file '{}' size {size} exceeds maximum {limit} bytes",
+                path.display()
+            ),
+            Self::InvalidPath(message) => write!(f, "invalid material library path: {message}"),
+            Self::DuplicateName {
+                name,
+                first,
+                second,
+            } => write!(
+                f,
+                "duplicate material name '{name}' in '{first}' and '{second}'"
+            ),
+            Self::MissingMaterial(name) => write!(f, "material '{name}' is not in the library"),
+            Self::Material {
+                path: Some(path),
+                source,
+            } => {
+                write!(f, "material library file '{}': {source}", path.display())
+            }
+            Self::Material { path: None, source } => write!(f, "material library error: {source}"),
+            Self::InvalidIndex(message) => write!(f, "invalid material library index: {message}"),
+            Self::UnsupportedIndexFormat(format) => {
+                write!(f, "unsupported material library index format '{format}'")
+            }
+            Self::UnsupportedIndexSchema(schema) => {
+                write!(f, "unsupported material library index schema '{schema}'")
+            }
+            Self::JsonNotAllowed => {
+                f.write_str("JSON is not accepted by the material library index OGON codec")
+            }
+            Self::OgonTooLarge { size, limit } => write!(
+                f,
+                "material library index OGON payload of {size} bytes exceeds the {limit}-byte limit"
+            ),
+            Self::Ogon(error) => write!(f, "material library index OGON error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for MaterialLibraryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Material { source, .. } => Some(source),
+            Self::Ogon(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<OgonError> for MaterialLibraryError {
+    fn from(error: OgonError) -> Self {
+        Self::Ogon(error)
+    }
+}
+
+/// One indexed material file from `assets/materials/`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaterialLibraryEntry {
+    /// Material name from [`MaterialDesc::name`].
+    pub name: String,
+    /// Project-relative path using forward slashes, e.g. `assets/materials/wood.material.ogon`.
+    pub relative_path: String,
+    /// Deterministic content hash (`fnv1a64:<16 lowercase hex chars>`).
+    pub hash: String,
+    /// Material file size in bytes.
+    pub size: u64,
+    /// Optional human description (not provided by `MaterialDesc`; preserved by index round-trip).
+    pub description: Option<String>,
+}
+
+/// Deterministic in-memory index of project materials.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MaterialLibrary {
+    materials: BTreeMap<String, MaterialLibraryEntry>,
+}
+
+impl MaterialLibrary {
+    /// Creates an empty material library.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            materials: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the number of indexed materials.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.materials.len()
+    }
+
+    /// Returns `true` when no materials are indexed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.materials.is_empty()
+    }
+
+    /// Returns an indexed entry by material name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&MaterialLibraryEntry> {
+        self.materials.get(name)
+    }
+
+    /// Returns material names in deterministic sorted order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.materials.keys().map(String::as_str)
+    }
+
+    /// Returns indexed entries in deterministic sorted name order.
+    pub fn entries(&self) -> impl Iterator<Item = &MaterialLibraryEntry> {
+        self.materials.values()
+    }
+
+    /// Validates library entries for name/path/size/hash/limit invariants and duplicate names.
+    pub fn validate_library(&self) -> Result<(), MaterialLibraryError> {
+        if self.materials.len() > MAX_MATERIAL_LIBRARY_FILES {
+            return Err(MaterialLibraryError::TooManyFiles {
+                count: self.materials.len(),
+                limit: MAX_MATERIAL_LIBRARY_FILES,
+            });
+        }
+        let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+        for (name, entry) in &self.materials {
+            validate_library_material_name(name)
+                .map_err(|source| MaterialLibraryError::Material { path: None, source })?;
+            if &entry.name != name {
+                return Err(MaterialLibraryError::InvalidIndex(format!(
+                    "library key '{name}' does not match entry name '{}'",
+                    entry.name
+                )));
+            }
+            validate_library_material_name(&entry.name)
+                .map_err(|source| MaterialLibraryError::Material { path: None, source })?;
+            validate_relative_material_path(&entry.relative_path)?;
+            if !seen_paths.insert(entry.relative_path.clone()) {
+                return Err(MaterialLibraryError::InvalidIndex(format!(
+                    "duplicate relative_path '{}' in material library index",
+                    entry.relative_path
+                )));
+            }
+            validate_content_hash(&entry.hash)?;
+            if entry.size > MAX_MATERIAL_FILE_BYTES {
+                return Err(MaterialLibraryError::FileTooLarge {
+                    path: PathBuf::from(&entry.relative_path),
+                    size: entry.size,
+                    limit: MAX_MATERIAL_FILE_BYTES,
+                });
+            }
+            if let Some(description) = &entry.description {
+                if description.len() > MAX_NAME_LEN {
+                    return Err(MaterialLibraryError::InvalidIndex(format!(
+                        "description for '{}' exceeds {MAX_NAME_LEN} bytes",
+                        entry.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans `<project_root>/assets/materials` for `.ogon` material files.
+    ///
+    /// Missing `assets/materials` directory is treated as an empty library.
+    /// The library index file `library.ogon` is ignored. Results are deterministic
+    /// (sorted by material name) and duplicate names are rejected as an error.
+    pub fn scan_materials_dir(project_root: &Path) -> Result<Self, MaterialLibraryError> {
+        validate_project_root(project_root)?;
+        let materials_dir = project_root.join("assets").join("materials");
+        if !materials_dir.exists() {
+            return Ok(Self::new());
+        }
+        validate_materials_directory(&materials_dir)?;
+        let files = collect_material_files(&materials_dir)?;
+
+        let mut materials: BTreeMap<String, MaterialLibraryEntry> = BTreeMap::new();
+        for path in files {
+            let entry = load_library_material_entry(&path)?;
+            if let Some(existing) = materials.get(&entry.name) {
+                return Err(MaterialLibraryError::DuplicateName {
+                    name: entry.name.clone(),
+                    first: existing.relative_path.clone(),
+                    second: entry.relative_path,
+                });
+            }
+            materials.insert(entry.name.clone(), entry);
+        }
+
+        let library = Self { materials };
+        library.validate_library()?;
+        Ok(library)
+    }
+
+    /// Loads a material by name from `<project_root>/assets/materials`.
+    pub fn load_material(
+        project_root: &Path,
+        name: &str,
+    ) -> Result<MaterialDesc, MaterialLibraryError> {
+        validate_project_root(project_root)?;
+        validate_library_material_name(name)
+            .map_err(|source| MaterialLibraryError::Material { path: None, source })?;
+        let library = Self::scan_materials_dir(project_root)?;
+        let entry = library
+            .get(name)
+            .ok_or_else(|| MaterialLibraryError::MissingMaterial(name.to_owned()))?;
+        let path = project_root.join(relative_path_to_native(&entry.relative_path));
+        read_material_file(&path)
+    }
+
+    /// Saves a material as `<project_root>/assets/materials/<name>.material.ogon` atomically.
+    ///
+    /// The materials directory is created if missing. Existing file with the same name is
+    /// atomically replaced.
+    pub fn save_material(
+        project_root: &Path,
+        material: &MaterialDesc,
+    ) -> Result<MaterialLibraryEntry, MaterialLibraryError> {
+        validate_project_root(project_root)?;
+        material
+            .validate()
+            .map_err(|source| MaterialLibraryError::Material { path: None, source })?;
+        validate_library_material_name(&material.name)
+            .map_err(|source| MaterialLibraryError::Material { path: None, source })?;
+
+        let materials_dir = project_root.join("assets").join("materials");
+        ensure_directory(&materials_dir)?;
+
+        let file_name = format!("{}.material.ogon", material.name);
+        if is_library_index_file_name(&file_name) {
+            return Err(MaterialLibraryError::InvalidPath(
+                "material file name collides with library index".to_owned(),
+            ));
+        }
+        let relative_path = format!("assets/materials/{file_name}");
+        validate_relative_material_path(&relative_path)?;
+        let path = materials_dir.join(&file_name);
+
+        let text = material
+            .to_ogon_string()
+            .map_err(|source| MaterialLibraryError::Material { path: None, source })?;
+        let bytes = text.as_bytes();
+        let size = bytes.len() as u64;
+        if size > MAX_MATERIAL_FILE_BYTES {
+            return Err(MaterialLibraryError::FileTooLarge {
+                path: path.clone(),
+                size,
+                limit: MAX_MATERIAL_FILE_BYTES,
+            });
+        }
+
+        write_file_atomic(&path, bytes)?;
+
+        Ok(MaterialLibraryEntry {
+            name: material.name.clone(),
+            relative_path,
+            hash: crate::asset_pipeline::fnv1a64_hex(bytes),
+            size,
+            description: None,
+        })
+    }
+
+    /// Removes a material file by material name after resolving it from a directory scan.
+    pub fn remove_material(
+        project_root: &Path,
+        name: &str,
+    ) -> Result<MaterialLibraryEntry, MaterialLibraryError> {
+        validate_project_root(project_root)?;
+        validate_library_material_name(name)
+            .map_err(|source| MaterialLibraryError::Material { path: None, source })?;
+        let library = Self::scan_materials_dir(project_root)?;
+        let entry = library
+            .get(name)
+            .ok_or_else(|| MaterialLibraryError::MissingMaterial(name.to_owned()))?
+            .clone();
+        let path = project_root.join(relative_path_to_native(&entry.relative_path));
+        let materials_dir = project_root.join("assets").join("materials");
+        ensure_path_within_dir(&materials_dir, &path)?;
+        fs::remove_file(&path).map_err(|err| library_io_error(&path, "remove", &err))?;
+        Ok(entry)
+    }
+
+    /// Serializes the material library index as a deterministic OGON v1 document.
+    pub fn to_ogon_string(&self) -> Result<String, MaterialLibraryError> {
+        self.validate_library()?;
+        let mut document = OgonDocument::new();
+        document.metadata.version = Some(OGON_VERSION.to_owned());
+        document
+            .metadata
+            .custom
+            .insert("format".to_owned(), MATERIAL_LIBRARY_OGON_FORMAT.to_owned());
+        document
+            .metadata
+            .custom
+            .insert("schema".to_owned(), MATERIAL_LIBRARY_OGON_SCHEMA.to_owned());
+
+        let mut entries: Vec<OgonValue> = Vec::with_capacity(self.materials.len());
+        for entry in self.materials.values() {
+            let mut map = BTreeMap::new();
+            map.insert("name".to_owned(), OgonValue::String(entry.name.clone()));
+            map.insert(
+                "relative_path".to_owned(),
+                OgonValue::String(entry.relative_path.clone()),
+            );
+            map.insert("hash".to_owned(), OgonValue::String(entry.hash.clone()));
+            map.insert("size".to_owned(), u64_to_ogon_int(entry.size, "size")?);
+            match &entry.description {
+                Some(description) => {
+                    map.insert(
+                        "description".to_owned(),
+                        OgonValue::String(description.clone()),
+                    );
+                }
+                None => {
+                    map.insert("description".to_owned(), OgonValue::Null);
+                }
+            }
+            entries.push(OgonValue::Object(map));
+        }
+
+        let mut node = OgonNode::new(LIBRARY_OGON_NODE_TYPE, LIBRARY_OGON_NODE_ID);
+        node.attributes
+            .insert("schema".to_owned(), OgonValue::Int(MATERIAL_SCHEMA as i64));
+        node.attributes
+            .insert("entries".to_owned(), OgonValue::Array(entries));
+        document
+            .graph
+            .add_node(node)
+            .map_err(MaterialLibraryError::Ogon)?;
+
+        let text = document.to_ogon().map_err(MaterialLibraryError::Ogon)?;
+        if text.len() > MAX_MATERIAL_LIBRARY_INDEX_BYTES {
+            return Err(MaterialLibraryError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_MATERIAL_LIBRARY_INDEX_BYTES,
+            });
+        }
+        Ok(text)
+    }
+
+    /// Parses a material library index from a strict OGON v1 document.
+    pub fn from_ogon_str(text: &str) -> Result<Self, MaterialLibraryError> {
+        if text.len() > MAX_MATERIAL_LIBRARY_INDEX_BYTES {
+            return Err(MaterialLibraryError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_MATERIAL_LIBRARY_INDEX_BYTES,
+            });
+        }
+        if json::parse(text).is_ok() {
+            return Err(MaterialLibraryError::JsonNotAllowed);
+        }
+        let document = OgonDocument::parse(text).map_err(MaterialLibraryError::Ogon)?;
+        Self::from_ogon_document(&document)
+    }
+
+    /// Parses a material library index from an already-parsed OGON document.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, MaterialLibraryError> {
+        ensure_library_metadata(&document.metadata)?;
+        if !document.schemas.is_empty() {
+            return Err(MaterialLibraryError::InvalidIndex(
+                "material library index must not contain schemas".to_owned(),
+            ));
+        }
+        if !document.graph.edges.is_empty()
+            || !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(MaterialLibraryError::InvalidIndex(
+                "material library index must not contain edges, data, tables, or templates"
+                    .to_owned(),
+            ));
+        }
+        if document.graph.nodes.len() != 1 {
+            return Err(MaterialLibraryError::InvalidIndex(format!(
+                "material library index must contain exactly one node, got {}",
+                document.graph.nodes.len()
+            )));
+        }
+        let node = document.graph.nodes.first().ok_or_else(|| {
+            MaterialLibraryError::InvalidIndex(
+                "material library index must contain exactly one node".to_owned(),
+            )
+        })?;
+        if node.type_name != LIBRARY_OGON_NODE_TYPE {
+            return Err(MaterialLibraryError::InvalidIndex(format!(
+                "material library index node type must be '{LIBRARY_OGON_NODE_TYPE}', got '{}'",
+                node.type_name
+            )));
+        }
+        if node.id != LIBRARY_OGON_NODE_ID {
+            return Err(MaterialLibraryError::InvalidIndex(format!(
+                "material library index node id must be '{LIBRARY_OGON_NODE_ID}', got '{}'",
+                node.id
+            )));
+        }
+        if !node.tags.is_empty() {
+            return Err(MaterialLibraryError::InvalidIndex(
+                "material library index node must not contain tags".to_owned(),
+            ));
+        }
+        ensure_exact_object_keys(&node.attributes, &LIBRARY_OGON_ROOT_KEYS, "library node")?;
+
+        let schema = match node.attributes.get("schema") {
+            Some(OgonValue::Int(value)) if *value >= 0 => *value as u64,
+            Some(_) => {
+                return Err(MaterialLibraryError::InvalidIndex(
+                    "library field 'schema' must be a non-negative integer".to_owned(),
+                ))
+            }
+            None => {
+                return Err(MaterialLibraryError::InvalidIndex(
+                    "library node is missing field 'schema'".to_owned(),
+                ))
+            }
+        };
+        if schema != MATERIAL_SCHEMA {
+            return Err(MaterialLibraryError::UnsupportedIndexSchema(
+                schema.to_string(),
+            ));
+        }
+
+        let entries_value = node.attributes.get("entries").ok_or_else(|| {
+            MaterialLibraryError::InvalidIndex("library node is missing field 'entries'".to_owned())
+        })?;
+        let materials = parse_library_entries(entries_value)?;
+
+        let library = Self { materials };
+        library.validate_library()?;
+        Ok(library)
+    }
+}
+
+fn validate_materials_directory(materials_dir: &Path) -> Result<(), MaterialLibraryError> {
+    let metadata = fs::symlink_metadata(materials_dir)
+        .map_err(|err| library_io_error(materials_dir, "metadata", &err))?;
+    if metadata.file_type().is_symlink() {
+        return Err(MaterialLibraryError::InvalidPath(format!(
+            "materials directory must not be a symlink: '{}'",
+            materials_dir.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(MaterialLibraryError::NotADirectory(
+            materials_dir.to_path_buf(),
+        ));
+    }
+    Ok(())
+}
+
+fn collect_material_files(materials_dir: &Path) -> Result<Vec<PathBuf>, MaterialLibraryError> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let read_dir = fs::read_dir(materials_dir)
+        .map_err(|err| library_io_error(materials_dir, "read_dir", &err))?;
+    for entry in read_dir {
+        let entry = entry.map_err(|err| library_io_error(materials_dir, "read_dir", &err))?;
+        let file_name = entry.file_name();
+        let Some(file_name_str) = file_name.to_str() else {
+            return Err(MaterialLibraryError::InvalidPath(format!(
+                "non-UTF-8 file name in '{}'",
+                materials_dir.display()
+            )));
+        };
+        if is_library_index_file_name(file_name_str) {
+            continue;
+        }
+        if !has_ogon_extension(file_name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let file_meta =
+            fs::symlink_metadata(&path).map_err(|err| library_io_error(&path, "metadata", &err))?;
+        if file_meta.file_type().is_symlink() {
+            return Err(MaterialLibraryError::InvalidPath(format!(
+                "material file must not be a symlink: '{}'",
+                path.display()
+            )));
+        }
+        if !file_meta.is_file() {
+            return Err(MaterialLibraryError::InvalidPath(format!(
+                "material path is not a regular file: '{}'",
+                path.display()
+            )));
+        }
+        files.push(path);
+    }
+    files.sort();
+
+    if files.len() > MAX_MATERIAL_LIBRARY_FILES {
+        return Err(MaterialLibraryError::TooManyFiles {
+            count: files.len(),
+            limit: MAX_MATERIAL_LIBRARY_FILES,
+        });
+    }
+    Ok(files)
+}
+
+fn load_library_material_entry(path: &Path) -> Result<MaterialLibraryEntry, MaterialLibraryError> {
+    let file_meta =
+        fs::symlink_metadata(path).map_err(|err| library_io_error(path, "metadata", &err))?;
+    let size = file_meta.len();
+    if size > MAX_MATERIAL_FILE_BYTES {
+        return Err(MaterialLibraryError::FileTooLarge {
+            path: path.to_path_buf(),
+            size,
+            limit: MAX_MATERIAL_FILE_BYTES,
+        });
+    }
+    let bytes = fs::read(path).map_err(|err| library_io_error(path, "read", &err))?;
+    let actual_size = bytes.len() as u64;
+    if actual_size > MAX_MATERIAL_FILE_BYTES {
+        return Err(MaterialLibraryError::FileTooLarge {
+            path: path.to_path_buf(),
+            size: actual_size,
+            limit: MAX_MATERIAL_FILE_BYTES,
+        });
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| MaterialLibraryError::Material {
+        path: Some(path.to_path_buf()),
+        source: MaterialError::InvalidOgon("material file is not valid UTF-8".to_owned()),
+    })?;
+    let material =
+        MaterialDesc::from_ogon_str(text).map_err(|source| MaterialLibraryError::Material {
+            path: Some(path.to_path_buf()),
+            source,
+        })?;
+    validate_library_material_name(&material.name).map_err(|source| {
+        MaterialLibraryError::Material {
+            path: Some(path.to_path_buf()),
+            source,
+        }
+    })?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            MaterialLibraryError::InvalidPath(format!(
+                "non-UTF-8 material file name: '{}'",
+                path.display()
+            ))
+        })?;
+    let relative_path = format!("assets/materials/{file_name}");
+    validate_relative_material_path(&relative_path)?;
+
+    Ok(MaterialLibraryEntry {
+        name: material.name.clone(),
+        relative_path: relative_path.clone(),
+        hash: crate::asset_pipeline::fnv1a64_hex(&bytes),
+        size: actual_size,
+        description: None,
+    })
+}
+
+fn parse_library_entries(
+    entries_value: &OgonValue,
+) -> Result<BTreeMap<String, MaterialLibraryEntry>, MaterialLibraryError> {
+    let OgonValue::Array(entries) = entries_value else {
+        return Err(MaterialLibraryError::InvalidIndex(
+            "library field 'entries' must be an array".to_owned(),
+        ));
+    };
+    if entries.len() > MAX_MATERIAL_LIBRARY_FILES {
+        return Err(MaterialLibraryError::TooManyFiles {
+            count: entries.len(),
+            limit: MAX_MATERIAL_LIBRARY_FILES,
+        });
+    }
+
+    let mut materials: BTreeMap<String, MaterialLibraryEntry> = BTreeMap::new();
+    for (index, value) in entries.iter().enumerate() {
+        let OgonValue::Object(object) = value else {
+            return Err(MaterialLibraryError::InvalidIndex(format!(
+                "library entry {index} must be an object"
+            )));
+        };
+        ensure_exact_object_keys(object, &LIBRARY_ENTRY_KEYS, "library entry")?;
+
+        let name = ogon_string_field(object, "name", "library entry")?;
+        validate_library_material_name(&name)
+            .map_err(|source| MaterialLibraryError::Material { path: None, source })?;
+        let relative_path = ogon_string_field(object, "relative_path", "library entry")?;
+        validate_relative_material_path(&relative_path)?;
+        let hash = ogon_string_field(object, "hash", "library entry")?;
+        validate_content_hash(&hash)?;
+        let size = ogon_u64_field(object, "size", "library entry")?;
+        if size > MAX_MATERIAL_FILE_BYTES {
+            return Err(MaterialLibraryError::FileTooLarge {
+                path: PathBuf::from(&relative_path),
+                size,
+                limit: MAX_MATERIAL_FILE_BYTES,
+            });
+        }
+        let description = match object.get("description") {
+            Some(OgonValue::Null) | None => None,
+            Some(OgonValue::String(value)) => {
+                if value.len() > MAX_NAME_LEN {
+                    return Err(MaterialLibraryError::InvalidIndex(format!(
+                        "description for '{name}' exceeds {MAX_NAME_LEN} bytes"
+                    )));
+                }
+                Some(value.clone())
+            }
+            Some(_) => {
+                return Err(MaterialLibraryError::InvalidIndex(
+                    "library entry field 'description' must be a string or null".to_owned(),
+                ))
+            }
+        };
+
+        let entry = MaterialLibraryEntry {
+            name: name.clone(),
+            relative_path: relative_path.clone(),
+            hash,
+            size,
+            description,
+        };
+        if let Some(existing) = materials.get(&name) {
+            return Err(MaterialLibraryError::DuplicateName {
+                name,
+                first: existing.relative_path.clone(),
+                second: relative_path,
+            });
+        }
+        materials.insert(name, entry);
+    }
+    Ok(materials)
+}
+
+fn library_io_error(path: &Path, action: &'static str, err: &io::Error) -> MaterialLibraryError {
+    MaterialLibraryError::Io {
+        path: path.to_path_buf(),
+        action,
+        kind: err.kind(),
+        message: err.to_string(),
+    }
+}
+
+fn validate_project_root(project_root: &Path) -> Result<(), MaterialLibraryError> {
+    if project_root.as_os_str().is_empty() {
+        return Err(MaterialLibraryError::InvalidProjectRoot(
+            "project root is empty".to_owned(),
+        ));
+    }
+    let metadata = fs::metadata(project_root).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            MaterialLibraryError::InvalidProjectRoot(format!(
+                "project root does not exist: '{}'",
+                project_root.display()
+            ))
+        } else {
+            library_io_error(project_root, "metadata", &err)
+        }
+    })?;
+    if !metadata.is_dir() {
+        return Err(MaterialLibraryError::InvalidProjectRoot(format!(
+            "project root is not a directory: '{}'",
+            project_root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_directory(path: &Path) -> Result<(), MaterialLibraryError> {
+    if path.exists() {
+        let metadata =
+            fs::symlink_metadata(path).map_err(|err| library_io_error(path, "metadata", &err))?;
+        if metadata.file_type().is_symlink() {
+            return Err(MaterialLibraryError::InvalidPath(format!(
+                "directory must not be a symlink: '{}'",
+                path.display()
+            )));
+        }
+        if !metadata.is_dir() {
+            return Err(MaterialLibraryError::NotADirectory(path.to_path_buf()));
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(path).map_err(|err| library_io_error(path, "create_dir_all", &err))
+}
+
+fn has_ogon_extension(file_name: &str) -> bool {
+    Path::new(file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(MATERIAL_FILE_EXTENSION))
+}
+
+fn is_library_index_file_name(file_name: &str) -> bool {
+    file_name.eq_ignore_ascii_case(MATERIAL_LIBRARY_INDEX_FILE)
+}
+
+fn validate_library_material_name(name: &str) -> Result<(), MaterialError> {
+    validate_material_name(name)?;
+    if name == "." || name == ".." {
+        return Err(MaterialError::InvalidName(name.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_relative_material_path(relative_path: &str) -> Result<(), MaterialLibraryError> {
+    if relative_path.is_empty() || relative_path.len() > MAX_NAME_LEN * 4 {
+        return Err(MaterialLibraryError::InvalidPath(
+            "material relative_path is empty or too long".to_owned(),
+        ));
+    }
+    if relative_path.contains('\\') {
+        return Err(MaterialLibraryError::InvalidPath(format!(
+            "material relative_path must use forward slashes: '{relative_path}'"
+        )));
+    }
+    let path = Path::new(relative_path);
+    let mut components = path.components();
+    let first = components.next();
+    let second = components.next();
+    let third = components.next();
+    let fourth = components.next();
+    match (first, second, third, fourth) {
+        (
+            Some(Component::Normal(a)),
+            Some(Component::Normal(b)),
+            Some(Component::Normal(c)),
+            None,
+        ) => {
+            let a = a.to_str().ok_or_else(|| {
+                MaterialLibraryError::InvalidPath("non-UTF-8 path component".to_owned())
+            })?;
+            let b = b.to_str().ok_or_else(|| {
+                MaterialLibraryError::InvalidPath("non-UTF-8 path component".to_owned())
+            })?;
+            let c = c.to_str().ok_or_else(|| {
+                MaterialLibraryError::InvalidPath("non-UTF-8 path component".to_owned())
+            })?;
+            if a != "assets" || b != "materials" {
+                return Err(MaterialLibraryError::InvalidPath(format!(
+                    "material relative_path must be under assets/materials/: '{relative_path}'"
+                )));
+            }
+            if is_library_index_file_name(c) {
+                return Err(MaterialLibraryError::InvalidPath(
+                    "material relative_path must not point to the library index".to_owned(),
+                ));
+            }
+            if !has_ogon_extension(c) {
+                return Err(MaterialLibraryError::InvalidPath(format!(
+                    "material relative_path must point to an .ogon file: '{relative_path}'"
+                )));
+            }
+            if c == "." || c == ".." {
+                return Err(MaterialLibraryError::InvalidPath(format!(
+                    "material relative_path has invalid file name: '{relative_path}'"
+                )));
+            }
+            Ok(())
+        }
+        _ => Err(MaterialLibraryError::InvalidPath(format!(
+            "material relative_path must be assets/materials/<file>.ogon: '{relative_path}'"
+        ))),
+    }
+}
+
+fn relative_path_to_native(relative_path: &str) -> PathBuf {
+    let mut path = PathBuf::new();
+    for component in relative_path.split('/') {
+        if !component.is_empty() {
+            path.push(component);
+        }
+    }
+    path
+}
+
+fn ensure_path_within_dir(dir: &Path, path: &Path) -> Result<(), MaterialLibraryError> {
+    let dir_canon = dir
+        .canonicalize()
+        .map_err(|err| library_io_error(dir, "canonicalize", &err))?;
+    let path_canon = path
+        .canonicalize()
+        .map_err(|err| library_io_error(path, "canonicalize", &err))?;
+    if !path_canon.starts_with(&dir_canon) {
+        return Err(MaterialLibraryError::InvalidPath(format!(
+            "path '{}' escapes materials directory '{}'",
+            path.display(),
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_material_file(path: &Path) -> Result<MaterialDesc, MaterialLibraryError> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|err| library_io_error(path, "metadata", &err))?;
+    if metadata.file_type().is_symlink() {
+        return Err(MaterialLibraryError::InvalidPath(format!(
+            "material file must not be a symlink: '{}'",
+            path.display()
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(MaterialLibraryError::InvalidPath(format!(
+            "material path is not a regular file: '{}'",
+            path.display()
+        )));
+    }
+    if metadata.len() > MAX_MATERIAL_FILE_BYTES {
+        return Err(MaterialLibraryError::FileTooLarge {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+            limit: MAX_MATERIAL_FILE_BYTES,
+        });
+    }
+    let bytes = fs::read(path).map_err(|err| library_io_error(path, "read", &err))?;
+    if (bytes.len() as u64) > MAX_MATERIAL_FILE_BYTES {
+        return Err(MaterialLibraryError::FileTooLarge {
+            path: path.to_path_buf(),
+            size: bytes.len() as u64,
+            limit: MAX_MATERIAL_FILE_BYTES,
+        });
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| MaterialLibraryError::Material {
+        path: Some(path.to_path_buf()),
+        source: MaterialError::InvalidOgon("material file is not valid UTF-8".to_owned()),
+    })?;
+    MaterialDesc::from_ogon_str(text).map_err(|source| MaterialLibraryError::Material {
+        path: Some(path.to_path_buf()),
+        source,
+    })
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), MaterialLibraryError> {
+    let parent = path.parent().ok_or_else(|| {
+        MaterialLibraryError::InvalidPath(format!(
+            "material path has no parent directory: '{}'",
+            path.display()
+        ))
+    })?;
+    ensure_directory(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            MaterialLibraryError::InvalidPath("material file name is not UTF-8".to_owned())
+        })?;
+    let temp_name = format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        unique_counter()
+    );
+    let temp_path = parent.join(temp_name);
+
+    let write_result = (|| -> Result<(), MaterialLibraryError> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|err| library_io_error(&temp_path, "create", &err))?;
+        file.write_all(bytes)
+            .map_err(|err| library_io_error(&temp_path, "write", &err))?;
+        file.sync_all()
+            .map_err(|err| library_io_error(&temp_path, "sync", &err))?;
+        drop(file);
+
+        match fs::rename(&temp_path, path) {
+            Ok(()) => Ok(()),
+            Err(rename_err) => {
+                // Windows rename does not replace an existing file atomically.
+                if path.exists() {
+                    fs::remove_file(path).map_err(|err| library_io_error(path, "remove", &err))?;
+                    fs::rename(&temp_path, path)
+                        .map_err(|err| library_io_error(&temp_path, "rename", &err))?;
+                    Ok(())
+                } else {
+                    Err(library_io_error(&temp_path, "rename", &rename_err))
+                }
+            }
+        }
+    })();
+
+    if write_result.is_err() && temp_path.exists() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
+}
+
+fn unique_counter() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos() as u64);
+    nanos ^ (u64::from(std::process::id()) << 32)
+}
+
+fn validate_content_hash(value: &str) -> Result<(), MaterialLibraryError> {
+    const PREFIX: &str = "fnv1a64:";
+    let valid = value.len() == PREFIX.len() + 16
+        && value.starts_with(PREFIX)
+        && value[PREFIX.len()..]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+    if valid {
+        Ok(())
+    } else {
+        Err(MaterialLibraryError::InvalidIndex(format!(
+            "invalid content hash '{value}', expected fnv1a64:<16 lowercase hex chars>"
+        )))
+    }
+}
+
+fn ensure_library_metadata(metadata: &OgonMetadata) -> Result<(), MaterialLibraryError> {
+    let version = metadata.version.as_deref().ok_or_else(|| {
+        MaterialLibraryError::InvalidIndex("missing required metadata key 'version'".to_owned())
+    })?;
+    if version != OGON_VERSION {
+        return Err(MaterialLibraryError::InvalidIndex(format!(
+            "material library index requires OGON version {OGON_VERSION}, got '{version}'"
+        )));
+    }
+    let format = metadata
+        .custom
+        .get("format")
+        .map(String::as_str)
+        .ok_or_else(|| {
+            MaterialLibraryError::InvalidIndex("missing required metadata key 'format'".to_owned())
+        })?;
+    if format != MATERIAL_LIBRARY_OGON_FORMAT {
+        return Err(MaterialLibraryError::UnsupportedIndexFormat(
+            format.to_owned(),
+        ));
+    }
+    let schema = metadata
+        .custom
+        .get("schema")
+        .map(String::as_str)
+        .ok_or_else(|| {
+            MaterialLibraryError::InvalidIndex("missing required metadata key 'schema'".to_owned())
+        })?;
+    if schema != MATERIAL_LIBRARY_OGON_SCHEMA {
+        return Err(MaterialLibraryError::UnsupportedIndexSchema(
+            schema.to_owned(),
+        ));
+    }
+    for key in metadata.custom.keys() {
+        if key != "format" && key != "schema" {
+            return Err(MaterialLibraryError::InvalidIndex(format!(
+                "unknown metadata key '{key}'"
+            )));
+        }
+    }
+    if metadata.author.is_some() || metadata.description.is_some() {
+        return Err(MaterialLibraryError::InvalidIndex(
+            "material library index metadata must not contain author or description".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_exact_object_keys(
+    object: &BTreeMap<String, OgonValue>,
+    expected: &[&str],
+    context: &str,
+) -> Result<(), MaterialLibraryError> {
+    for key in object.keys() {
+        if !expected.iter().any(|candidate| candidate == &key.as_str()) {
+            return Err(MaterialLibraryError::InvalidIndex(format!(
+                "unknown field '{key}' in {context}"
+            )));
+        }
+    }
+    for key in expected {
+        if !object.contains_key(*key) {
+            return Err(MaterialLibraryError::InvalidIndex(format!(
+                "missing field '{key}' in {context}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ogon_string_field(
+    object: &BTreeMap<String, OgonValue>,
+    field: &str,
+    context: &str,
+) -> Result<String, MaterialLibraryError> {
+    match object.get(field) {
+        Some(OgonValue::String(value)) => Ok(value.clone()),
+        Some(_) => Err(MaterialLibraryError::InvalidIndex(format!(
+            "{context} field '{field}' must be a string"
+        ))),
+        None => Err(MaterialLibraryError::InvalidIndex(format!(
+            "{context} is missing field '{field}'"
+        ))),
+    }
+}
+
+fn ogon_u64_field(
+    object: &BTreeMap<String, OgonValue>,
+    field: &str,
+    context: &str,
+) -> Result<u64, MaterialLibraryError> {
+    match object.get(field) {
+        Some(OgonValue::Int(value)) if *value >= 0 => Ok(*value as u64),
+        Some(_) => Err(MaterialLibraryError::InvalidIndex(format!(
+            "{context} field '{field}' must be a non-negative integer"
+        ))),
+        None => Err(MaterialLibraryError::InvalidIndex(format!(
+            "{context} is missing field '{field}'"
+        ))),
+    }
+}
+
+fn u64_to_ogon_int(value: u64, field: &str) -> Result<OgonValue, MaterialLibraryError> {
+    if value > i64::MAX as u64 {
+        return Err(MaterialLibraryError::InvalidIndex(format!(
+            "{field} is out of supported integer range"
+        )));
+    }
+    Ok(OgonValue::Int(value as i64))
 }
 
 #[cfg(test)]
@@ -4526,5 +5665,282 @@ void main() {
             let dyn_error: &dyn std::error::Error = &error;
             assert!(dyn_error.source().is_none());
         }
+    }
+
+    fn temp_test_dir(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "threetone-material-{name}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn cleanup_dir(path: &std::path::Path) {
+        if path.exists() {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    fn sample_material(name: &str) -> MaterialDesc {
+        let mut material = MaterialDesc::new(name).unwrap();
+        material
+            .set_value("u_albedo", MaterialValue::Vec4([1.0, 0.5, 0.25, 1.0]))
+            .unwrap();
+        material
+    }
+
+    #[test]
+    fn material_library_scan_missing_dir_is_empty() {
+        let root = temp_test_dir("scan-missing");
+        std::fs::create_dir_all(&root).unwrap();
+        let library = MaterialLibrary::scan_materials_dir(&root).unwrap();
+        assert!(library.is_empty());
+        assert_eq!(library.len(), 0);
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn material_library_save_scan_load_round_trip_and_ignores_index() {
+        let root = temp_test_dir("roundtrip");
+        let materials_dir = root.join("assets").join("materials");
+        std::fs::create_dir_all(&materials_dir).unwrap();
+
+        let mut wood = sample_material("wood");
+        wood.set_texture("u_texture", "wood_tex").unwrap();
+        let mut metal = sample_material("metal");
+        metal
+            .set_value("u_roughness", MaterialValue::Float(0.2))
+            .unwrap();
+
+        let entry_wood = MaterialLibrary::save_material(&root, &wood).unwrap();
+        let entry_metal = MaterialLibrary::save_material(&root, &metal).unwrap();
+        assert_eq!(entry_wood.name, "wood");
+        assert_eq!(
+            entry_wood.relative_path,
+            "assets/materials/wood.material.ogon"
+        );
+        assert!(entry_wood.hash.starts_with("fnv1a64:"));
+        assert!(entry_wood.size > 0);
+
+        // Index file must be ignored by scan.
+        let index = MaterialLibrary::new().to_ogon_string().unwrap();
+        std::fs::write(materials_dir.join("library.ogon"), index).unwrap();
+        // Non-.ogon file must be ignored.
+        std::fs::write(materials_dir.join("note.txt"), "ignore me").unwrap();
+
+        let library = MaterialLibrary::scan_materials_dir(&root).unwrap();
+        let names: Vec<&str> = library.names().collect();
+        assert_eq!(names, vec!["metal", "wood"]);
+        assert_eq!(library.len(), 2);
+        assert_eq!(library.get("wood").unwrap().hash, entry_wood.hash);
+        assert_eq!(library.get("metal").unwrap().size, entry_metal.size);
+
+        let loaded = MaterialLibrary::load_material(&root, "wood").unwrap();
+        assert_eq!(loaded, wood);
+        let loaded_metal = MaterialLibrary::load_material(&root, "metal").unwrap();
+        assert_eq!(loaded_metal, metal);
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn material_library_duplicate_name_is_rejected() {
+        let root = temp_test_dir("duplicate");
+        let materials_dir = root.join("assets").join("materials");
+        std::fs::create_dir_all(&materials_dir).unwrap();
+
+        let wood = sample_material("wood");
+        let text = wood.to_ogon_string().unwrap();
+        std::fs::write(materials_dir.join("a.ogon"), &text).unwrap();
+        std::fs::write(materials_dir.join("b.ogon"), &text).unwrap();
+
+        let err = MaterialLibrary::scan_materials_dir(&root).unwrap_err();
+        match err {
+            MaterialLibraryError::DuplicateName { name, .. } => assert_eq!(name, "wood"),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn material_library_broken_json_and_invalid_files_are_rejected() {
+        let root = temp_test_dir("broken");
+        let materials_dir = root.join("assets").join("materials");
+        std::fs::create_dir_all(&materials_dir).unwrap();
+
+        // Broken OGON (not JSON-shaped) must be rejected as an OGON parse/shape error.
+        std::fs::write(materials_dir.join("broken.ogon"), "material \"x\" {").unwrap();
+        let err = MaterialLibrary::scan_materials_dir(&root).unwrap_err();
+        match err {
+            MaterialLibraryError::Material {
+                path: Some(path),
+                source,
+            } => {
+                assert!(path.ends_with("broken.ogon"));
+                assert!(matches!(
+                    source,
+                    MaterialError::InvalidOgon(_) | MaterialError::Ogon(_)
+                ));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        std::fs::remove_file(materials_dir.join("broken.ogon")).unwrap();
+        let json = r#"{"schema":1,"name":"wood","parameters":{},"textures":{}}"#;
+        std::fs::write(materials_dir.join("json.ogon"), json).unwrap();
+        let err = MaterialLibrary::scan_materials_dir(&root).unwrap_err();
+        match err {
+            MaterialLibraryError::Material {
+                source: MaterialError::JsonNotAllowed,
+                ..
+            } => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn material_library_save_atomic_replace_and_remove() {
+        let root = temp_test_dir("atomic-remove");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut material = sample_material("stone");
+        let first = MaterialLibrary::save_material(&root, &material).unwrap();
+        material
+            .set_value("u_roughness", MaterialValue::Float(0.9))
+            .unwrap();
+        let second = MaterialLibrary::save_material(&root, &material).unwrap();
+        assert_eq!(first.relative_path, second.relative_path);
+        assert_ne!(first.hash, second.hash);
+
+        let loaded = MaterialLibrary::load_material(&root, "stone").unwrap();
+        assert_eq!(loaded, material);
+
+        let removed = MaterialLibrary::remove_material(&root, "stone").unwrap();
+        assert_eq!(removed.name, "stone");
+        let err = MaterialLibrary::remove_material(&root, "stone").unwrap_err();
+        match err {
+            MaterialLibraryError::MissingMaterial(name) => assert_eq!(name, "stone"),
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        // no temp files left behind
+        let materials_dir = root.join("assets").join("materials");
+        for entry in std::fs::read_dir(&materials_dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp-"), "leftover temp file: {name}");
+        }
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn material_library_rejects_invalid_paths_and_names() {
+        let root = temp_test_dir("invalid-path");
+        std::fs::create_dir_all(&root).unwrap();
+        let err = MaterialLibrary::load_material(&root, "../bad").unwrap_err();
+        match err {
+            MaterialLibraryError::Material {
+                source: MaterialError::InvalidName(_),
+                ..
+            } => {}
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let bad_entry = MaterialLibraryEntry {
+            name: "ok".to_owned(),
+            relative_path: "assets/other/ok.ogon".to_owned(),
+            hash: "fnv1a64:0000000000000000".to_owned(),
+            size: 1,
+            description: None,
+        };
+        let mut lib = MaterialLibrary::new();
+        lib.materials.insert(bad_entry.name.clone(), bad_entry);
+        let err = lib.validate_library().unwrap_err();
+        assert!(matches!(err, MaterialLibraryError::InvalidPath(_)));
+        cleanup_dir(&root);
+    }
+
+    #[test]
+    fn material_library_index_ogon_round_trip_and_rejects_json() {
+        let mut library = MaterialLibrary::new();
+        library.materials.insert(
+            "wood".to_owned(),
+            MaterialLibraryEntry {
+                name: "wood".to_owned(),
+                relative_path: "assets/materials/wood.material.ogon".to_owned(),
+                hash: "fnv1a64:0123456789abcdef".to_owned(),
+                size: 42,
+                description: Some("oak".to_owned()),
+            },
+        );
+        library.materials.insert(
+            "metal".to_owned(),
+            MaterialLibraryEntry {
+                name: "metal".to_owned(),
+                relative_path: "assets/materials/metal.material.ogon".to_owned(),
+                hash: "fnv1a64:abcdef0123456789".to_owned(),
+                size: 7,
+                description: None,
+            },
+        );
+
+        let ogon = library.to_ogon_string().unwrap();
+        let ogon2 = library.to_ogon_string().unwrap();
+        assert_eq!(ogon, ogon2, "index OGON must be deterministic");
+        let parsed = MaterialLibrary::from_ogon_str(&ogon).unwrap();
+        assert_eq!(parsed, library);
+
+        let json = r#"{"schema":1,"entries":[]}"#;
+        let err = MaterialLibrary::from_ogon_str(json).unwrap_err();
+        assert!(matches!(err, MaterialLibraryError::JsonNotAllowed));
+    }
+
+    #[test]
+    fn material_library_index_rejects_invalid_shapes_and_limits() {
+        let err = MaterialLibrary::from_ogon_str("not ogon").unwrap_err();
+        assert!(matches!(err, MaterialLibraryError::Ogon(_)));
+
+        let mut library = MaterialLibrary::new();
+        library.materials.insert(
+            "bad".to_owned(),
+            MaterialLibraryEntry {
+                name: "bad".to_owned(),
+                relative_path: "assets/materials/bad.ogon".to_owned(),
+                hash: "BADHASH".to_owned(),
+                size: 1,
+                description: None,
+            },
+        );
+        let err = library.validate_library().unwrap_err();
+        assert!(matches!(err, MaterialLibraryError::InvalidIndex(_)));
+
+        let mut too_big = MaterialLibrary::new();
+        for i in 0..=MAX_MATERIAL_LIBRARY_FILES {
+            let name = format!("m{i}");
+            too_big.materials.insert(
+                name.clone(),
+                MaterialLibraryEntry {
+                    name,
+                    relative_path: format!("assets/materials/m{i}.material.ogon"),
+                    hash: "fnv1a64:0123456789abcdef".to_owned(),
+                    size: 1,
+                    description: None,
+                },
+            );
+        }
+        let err = too_big.validate_library().unwrap_err();
+        assert!(matches!(err, MaterialLibraryError::TooManyFiles { .. }));
+    }
+
+    #[test]
+    fn material_library_load_missing_returns_typed_error() {
+        let root = temp_test_dir("missing-load");
+        std::fs::create_dir_all(&root).unwrap();
+        let err = MaterialLibrary::load_material(&root, "nope").unwrap_err();
+        assert!(matches!(err, MaterialLibraryError::MissingMaterial(name) if name == "nope"));
+        cleanup_dir(&root);
     }
 }

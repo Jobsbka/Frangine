@@ -592,7 +592,21 @@ void main() {
 /// `u_texture`/`u_use_texture`, `u_light_dir`, `u_light_color`, `u_ambient`,
 /// `u_point_pos[16]` (`vec4`, xyz + range), `u_point_color[16]` (`vec4`, rgb + alpha), and
 /// `u_point_light_count` (`int`). The fragment stage adds `u_metallic` (`float` in `[0, 1]`),
-/// `u_roughness` (`float` clamped to `[0.04, 1]`), and `u_emissive` (`vec3`, non-negative).
+/// `u_roughness` (`float` clamped to `[0.04, 1]`), `u_emissive` (`vec3`, non-negative), and
+/// the optional glTF PBR texture-map inputs `u_metallic_roughness_map`/`u_emissive_map`/
+/// `u_occlusion_map` (`sampler2D`) guarded by `u_has_mr_map`/`u_has_emissive_map`/
+/// `u_has_occlusion_map` (`int`, `0` = ignore the map so untextured output is unchanged).
+/// When enabled, metallic is `u_metallic * sample.B`, roughness is
+/// `clamp(u_roughness * sample.G, 0.04, 1)`, emissive is
+/// `max(u_emissive * max(sample.rgb, 0), 0)`, and occlusion scales only ambient light by
+/// `clamp(sample.R, 0, 1)`. Normal maps are not sampled (no tangent attributes).
+///
+/// The fragment stage also declares the uniform-controlled color grade block
+/// (`u_grade_enabled`, `u_exposure_ev`, `u_tone_map`, `u_gamma`, `u_contrast`,
+/// `u_saturation`, `u_temperature`, `u_tint`, `u_vignette`, `u_viewport`) matching
+/// `render::ColorGradeSettings::apply_linear_rgb`. When `u_grade_enabled == 0` the shader
+/// returns the unmodified legacy PBR colour/alpha byte-for-byte; when enabled the grade
+/// runs on linear RGB before output while alpha is preserved.
 ///
 /// Shading is Cook-Torrance GGX specular + Lambert diffuse with Fresnel-Schlick (`f0 =
 /// mix(0.04, base_color, metallic)`), ambient diffuse, emissive, one directional light, and
@@ -676,6 +690,42 @@ uniform vec4 u_albedo;
 uniform float u_metallic;
 uniform float u_roughness;
 uniform vec3 u_emissive;
+uniform sampler2D u_metallic_roughness_map;
+uniform sampler2D u_emissive_map;
+uniform sampler2D u_occlusion_map;
+uniform int u_has_mr_map;
+uniform int u_has_emissive_map;
+uniform int u_has_occlusion_map;
+// Color grading / tone mapping uniforms (disabled when u_grade_enabled == 0).
+uniform int u_grade_enabled;
+uniform float u_exposure_ev;
+uniform int u_tone_map;
+uniform float u_gamma;
+uniform float u_contrast;
+uniform float u_saturation;
+uniform float u_temperature;
+uniform float u_tint;
+uniform float u_vignette;
+uniform vec2 u_viewport;
+// Sample optional glTF PBR maps: MR G=roughness/B=metallic, emissive RGB, occlusion R.
+void pbr_apply_texture_maps(vec2 uv, float metallic_factor, float roughness_factor, out float metallic, out float roughness, out vec3 emissive, out float occlusion) {
+    metallic = metallic_factor;
+    roughness = roughness_factor;
+    if (u_has_mr_map != 0) {
+        vec4 mr = texture2D(u_metallic_roughness_map, uv);
+        roughness = clamp(roughness_factor * clamp(mr.g, 0.0, 1.0), 0.04, 1.0);
+        metallic = clamp(metallic_factor * clamp(mr.b, 0.0, 1.0), 0.0, 1.0);
+    }
+    emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
+    if (u_has_emissive_map != 0) {
+        vec3 emissive_sample = max(texture2D(u_emissive_map, uv).rgb, vec3(0.0, 0.0, 0.0));
+        emissive = max(emissive * emissive_sample, vec3(0.0, 0.0, 0.0));
+    }
+    occlusion = 1.0;
+    if (u_has_occlusion_map != 0) {
+        occlusion = clamp(texture2D(u_occlusion_map, uv).r, 0.0, 1.0);
+    }
+}
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
@@ -739,11 +789,92 @@ vec3 pbr_brdf(vec3 n, vec3 l, vec3 v, vec3 base_color, float metallic, float rou
     vec3 diffuse = kd * base_color / PBR_PI;
     return (diffuse + specular) * light_color * n_dot_l;
 }
+// Color grade and tone mapping matching render::ColorGradeSettings::apply_linear_rgb.
+float pbr_grade_aces(float x) {
+    float numerator = x * (2.51 * x + 0.03);
+    float denominator = x * (2.43 * x + 0.59) + 0.14;
+    if (abs(denominator) <= 1.1920929e-7) {
+        return 0.0;
+    }
+    return clamp(numerator / denominator, 0.0, 1.0);
+}
+float pbr_grade_neutral(float x) {
+    float numerator = x * (1.0 + x / 4.0);
+    float denominator = 1.0 + x;
+    if (denominator <= 0.0) {
+        return 0.0;
+    }
+    return clamp(numerator / denominator, 0.0, 1.0);
+}
+float pbr_grade_uncharted2(float x) {
+    float a = 0.15;
+    float b = 0.50;
+    float c = 0.10;
+    float d = 0.20;
+    float e = 0.02;
+    float f = 0.30;
+    return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f;
+}
+float pbr_grade_filmic(float x) {
+    float curr = pbr_grade_uncharted2(2.0 * x);
+    float white_scale = 1.0 / pbr_grade_uncharted2(11.2);
+    return clamp(curr * white_scale, 0.0, 1.0);
+}
+float pbr_grade_tonemap_channel(float value) {
+    float x = max(value, 0.0);
+    float mapped;
+    if (u_tone_map == 0) {
+        mapped = clamp(x, 0.0, 1.0);
+    } else if (u_tone_map == 1) {
+        mapped = x / (1.0 + x);
+    } else if (u_tone_map == 2) {
+        mapped = pbr_grade_aces(x);
+    } else if (u_tone_map == 3) {
+        mapped = pbr_grade_neutral(x);
+    } else if (u_tone_map == 4) {
+        mapped = pbr_grade_filmic(x);
+    } else {
+        mapped = clamp(x, 0.0, 1.0);
+    }
+    return clamp(mapped, 0.0, 1.0);
+}
+vec3 pbr_grade_color(vec3 rgb) {
+    vec3 graded = rgb * pow(2.0, u_exposure_ev);
+    float r_gain = max(1.0 + u_temperature * 0.25 - u_tint * 0.1, 0.0);
+    float g_gain = max(1.0 + u_tint * 0.25, 0.0);
+    float b_gain = max(1.0 - u_temperature * 0.25 - u_tint * 0.1, 0.0);
+    graded *= vec3(r_gain, g_gain, b_gain);
+    graded = (graded - vec3(0.18, 0.18, 0.18)) * u_contrast + vec3(0.18, 0.18, 0.18);
+    float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
+    graded = vec3(luma, luma, luma) + (graded - vec3(luma, luma, luma)) * u_saturation;
+    if (u_vignette > 0.0) {
+        vec2 uv = gl_FragCoord.xy / max(u_viewport, vec2(1.0, 1.0));
+        vec2 delta = uv - vec2(0.5, 0.5);
+        float dist = sqrt(delta.x * delta.x + delta.y * delta.y) * 1.41421356;
+        float factor = clamp(1.0 - u_vignette * dist * dist, 0.0, 1.0);
+        graded *= factor;
+    }
+    graded = max(graded, vec3(0.0, 0.0, 0.0));
+    vec3 mapped = vec3(
+        pbr_grade_tonemap_channel(graded.r),
+        pbr_grade_tonemap_channel(graded.g),
+        pbr_grade_tonemap_channel(graded.b)
+    );
+    float inv_gamma = 1.0 / max(u_gamma, 0.1);
+    vec3 encoded = pow(
+        clamp(mapped, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)),
+        vec3(inv_gamma, inv_gamma, inv_gamma)
+    );
+    return clamp(encoded, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+}
 void main() {
     vec4 color = u_albedo;
     vec3 base_color = color.rgb;
-    float metallic = clamp(u_metallic, 0.0, 1.0);
-    float roughness = clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float metallic = 0.0;
+    float roughness = PBR_MIN_ROUGHNESS;
+    vec3 emissive = vec3(0.0, 0.0, 0.0);
+    float occlusion = 1.0;
+    pbr_apply_texture_maps(v_uv, clamp(u_metallic, 0.0, 1.0), clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS), metallic, roughness, emissive, occlusion);
     vec3 n = vec3(0.0, 1.0, 0.0);
     float normal_len = length(v_normal);
     if (normal_len > 1e-6) {
@@ -756,8 +887,7 @@ void main() {
     float view_len = length(to_view);
     vec3 view_dir = view_len > 1e-6 ? to_view / view_len : n;
     vec3 f0 = mix(vec3(PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0), base_color, metallic);
-    vec3 emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
-    vec3 lit = u_ambient * base_color + emissive;
+    vec3 lit = u_ambient * base_color * occlusion + emissive;
     float light_len = length(u_light_dir);
     if (light_len > 1e-6) {
         lit += pbr_brdf(n, u_light_dir / light_len, view_dir, base_color, metallic, roughness, f0, u_light_color);
@@ -776,6 +906,9 @@ void main() {
         }
     }
     color.rgb = lit;
+    if (u_grade_enabled != 0) {
+        color.rgb = pbr_grade_color(color.rgb);
+    }
     gl_FragColor = color;
 }
 ";
@@ -792,6 +925,42 @@ uniform int u_use_texture;
 uniform float u_metallic;
 uniform float u_roughness;
 uniform vec3 u_emissive;
+uniform sampler2D u_metallic_roughness_map;
+uniform sampler2D u_emissive_map;
+uniform sampler2D u_occlusion_map;
+uniform int u_has_mr_map;
+uniform int u_has_emissive_map;
+uniform int u_has_occlusion_map;
+// Color grading / tone mapping uniforms (disabled when u_grade_enabled == 0).
+uniform int u_grade_enabled;
+uniform float u_exposure_ev;
+uniform int u_tone_map;
+uniform float u_gamma;
+uniform float u_contrast;
+uniform float u_saturation;
+uniform float u_temperature;
+uniform float u_tint;
+uniform float u_vignette;
+uniform vec2 u_viewport;
+// Sample optional glTF PBR maps: MR G=roughness/B=metallic, emissive RGB, occlusion R.
+void pbr_apply_texture_maps(vec2 uv, float metallic_factor, float roughness_factor, out float metallic, out float roughness, out vec3 emissive, out float occlusion) {
+    metallic = metallic_factor;
+    roughness = roughness_factor;
+    if (u_has_mr_map != 0) {
+        vec4 mr = texture2D(u_metallic_roughness_map, uv);
+        roughness = clamp(roughness_factor * clamp(mr.g, 0.0, 1.0), 0.04, 1.0);
+        metallic = clamp(metallic_factor * clamp(mr.b, 0.0, 1.0), 0.0, 1.0);
+    }
+    emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
+    if (u_has_emissive_map != 0) {
+        vec3 emissive_sample = max(texture2D(u_emissive_map, uv).rgb, vec3(0.0, 0.0, 0.0));
+        emissive = max(emissive * emissive_sample, vec3(0.0, 0.0, 0.0));
+    }
+    occlusion = 1.0;
+    if (u_has_occlusion_map != 0) {
+        occlusion = clamp(texture2D(u_occlusion_map, uv).r, 0.0, 1.0);
+    }
+}
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
@@ -855,14 +1024,95 @@ vec3 pbr_brdf(vec3 n, vec3 l, vec3 v, vec3 base_color, float metallic, float rou
     vec3 diffuse = kd * base_color / PBR_PI;
     return (diffuse + specular) * light_color * n_dot_l;
 }
+// Color grade and tone mapping matching render::ColorGradeSettings::apply_linear_rgb.
+float pbr_grade_aces(float x) {
+    float numerator = x * (2.51 * x + 0.03);
+    float denominator = x * (2.43 * x + 0.59) + 0.14;
+    if (abs(denominator) <= 1.1920929e-7) {
+        return 0.0;
+    }
+    return clamp(numerator / denominator, 0.0, 1.0);
+}
+float pbr_grade_neutral(float x) {
+    float numerator = x * (1.0 + x / 4.0);
+    float denominator = 1.0 + x;
+    if (denominator <= 0.0) {
+        return 0.0;
+    }
+    return clamp(numerator / denominator, 0.0, 1.0);
+}
+float pbr_grade_uncharted2(float x) {
+    float a = 0.15;
+    float b = 0.50;
+    float c = 0.10;
+    float d = 0.20;
+    float e = 0.02;
+    float f = 0.30;
+    return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f;
+}
+float pbr_grade_filmic(float x) {
+    float curr = pbr_grade_uncharted2(2.0 * x);
+    float white_scale = 1.0 / pbr_grade_uncharted2(11.2);
+    return clamp(curr * white_scale, 0.0, 1.0);
+}
+float pbr_grade_tonemap_channel(float value) {
+    float x = max(value, 0.0);
+    float mapped;
+    if (u_tone_map == 0) {
+        mapped = clamp(x, 0.0, 1.0);
+    } else if (u_tone_map == 1) {
+        mapped = x / (1.0 + x);
+    } else if (u_tone_map == 2) {
+        mapped = pbr_grade_aces(x);
+    } else if (u_tone_map == 3) {
+        mapped = pbr_grade_neutral(x);
+    } else if (u_tone_map == 4) {
+        mapped = pbr_grade_filmic(x);
+    } else {
+        mapped = clamp(x, 0.0, 1.0);
+    }
+    return clamp(mapped, 0.0, 1.0);
+}
+vec3 pbr_grade_color(vec3 rgb) {
+    vec3 graded = rgb * pow(2.0, u_exposure_ev);
+    float r_gain = max(1.0 + u_temperature * 0.25 - u_tint * 0.1, 0.0);
+    float g_gain = max(1.0 + u_tint * 0.25, 0.0);
+    float b_gain = max(1.0 - u_temperature * 0.25 - u_tint * 0.1, 0.0);
+    graded *= vec3(r_gain, g_gain, b_gain);
+    graded = (graded - vec3(0.18, 0.18, 0.18)) * u_contrast + vec3(0.18, 0.18, 0.18);
+    float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
+    graded = vec3(luma, luma, luma) + (graded - vec3(luma, luma, luma)) * u_saturation;
+    if (u_vignette > 0.0) {
+        vec2 uv = gl_FragCoord.xy / max(u_viewport, vec2(1.0, 1.0));
+        vec2 delta = uv - vec2(0.5, 0.5);
+        float dist = sqrt(delta.x * delta.x + delta.y * delta.y) * 1.41421356;
+        float factor = clamp(1.0 - u_vignette * dist * dist, 0.0, 1.0);
+        graded *= factor;
+    }
+    graded = max(graded, vec3(0.0, 0.0, 0.0));
+    vec3 mapped = vec3(
+        pbr_grade_tonemap_channel(graded.r),
+        pbr_grade_tonemap_channel(graded.g),
+        pbr_grade_tonemap_channel(graded.b)
+    );
+    float inv_gamma = 1.0 / max(u_gamma, 0.1);
+    vec3 encoded = pow(
+        clamp(mapped, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)),
+        vec3(inv_gamma, inv_gamma, inv_gamma)
+    );
+    return clamp(encoded, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+}
 void main() {
     vec4 color = u_albedo;
     if (u_use_texture != 0) {
         color *= texture2D(u_texture, v_uv);
     }
     vec3 base_color = color.rgb;
-    float metallic = clamp(u_metallic, 0.0, 1.0);
-    float roughness = clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float metallic = 0.0;
+    float roughness = PBR_MIN_ROUGHNESS;
+    vec3 emissive = vec3(0.0, 0.0, 0.0);
+    float occlusion = 1.0;
+    pbr_apply_texture_maps(v_uv, clamp(u_metallic, 0.0, 1.0), clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS), metallic, roughness, emissive, occlusion);
     vec3 n = vec3(0.0, 1.0, 0.0);
     float normal_len = length(v_normal);
     if (normal_len > 1e-6) {
@@ -875,8 +1125,7 @@ void main() {
     float view_len = length(to_view);
     vec3 view_dir = view_len > 1e-6 ? to_view / view_len : n;
     vec3 f0 = mix(vec3(PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0), base_color, metallic);
-    vec3 emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
-    vec3 lit = u_ambient * base_color + emissive;
+    vec3 lit = u_ambient * base_color * occlusion + emissive;
     float light_len = length(u_light_dir);
     if (light_len > 1e-6) {
         lit += pbr_brdf(n, u_light_dir / light_len, view_dir, base_color, metallic, roughness, f0, u_light_color);
@@ -895,6 +1144,9 @@ void main() {
         }
     }
     color.rgb = lit;
+    if (u_grade_enabled != 0) {
+        color.rgb = pbr_grade_color(color.rgb);
+    }
     gl_FragColor = color;
 }
 ";
@@ -909,6 +1161,42 @@ uniform vec4 u_albedo;
 uniform float u_metallic;
 uniform float u_roughness;
 uniform vec3 u_emissive;
+uniform sampler2D u_metallic_roughness_map;
+uniform sampler2D u_emissive_map;
+uniform sampler2D u_occlusion_map;
+uniform int u_has_mr_map;
+uniform int u_has_emissive_map;
+uniform int u_has_occlusion_map;
+// Color grading / tone mapping uniforms (disabled when u_grade_enabled == 0).
+uniform int u_grade_enabled;
+uniform float u_exposure_ev;
+uniform int u_tone_map;
+uniform float u_gamma;
+uniform float u_contrast;
+uniform float u_saturation;
+uniform float u_temperature;
+uniform float u_tint;
+uniform float u_vignette;
+uniform vec2 u_viewport;
+// Sample optional glTF PBR maps: MR G=roughness/B=metallic, emissive RGB, occlusion R.
+void pbr_apply_texture_maps(vec2 uv, float metallic_factor, float roughness_factor, out float metallic, out float roughness, out vec3 emissive, out float occlusion) {
+    metallic = metallic_factor;
+    roughness = roughness_factor;
+    if (u_has_mr_map != 0) {
+        vec4 mr = texture(u_metallic_roughness_map, uv);
+        roughness = clamp(roughness_factor * clamp(mr.g, 0.0, 1.0), 0.04, 1.0);
+        metallic = clamp(metallic_factor * clamp(mr.b, 0.0, 1.0), 0.0, 1.0);
+    }
+    emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
+    if (u_has_emissive_map != 0) {
+        vec3 emissive_sample = max(texture(u_emissive_map, uv).rgb, vec3(0.0, 0.0, 0.0));
+        emissive = max(emissive * emissive_sample, vec3(0.0, 0.0, 0.0));
+    }
+    occlusion = 1.0;
+    if (u_has_occlusion_map != 0) {
+        occlusion = clamp(texture(u_occlusion_map, uv).r, 0.0, 1.0);
+    }
+}
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
@@ -973,11 +1261,92 @@ vec3 pbr_brdf(vec3 n, vec3 l, vec3 v, vec3 base_color, float metallic, float rou
     vec3 diffuse = kd * base_color / PBR_PI;
     return (diffuse + specular) * light_color * n_dot_l;
 }
+// Color grade and tone mapping matching render::ColorGradeSettings::apply_linear_rgb.
+float pbr_grade_aces(float x) {
+    float numerator = x * (2.51 * x + 0.03);
+    float denominator = x * (2.43 * x + 0.59) + 0.14;
+    if (abs(denominator) <= 1.1920929e-7) {
+        return 0.0;
+    }
+    return clamp(numerator / denominator, 0.0, 1.0);
+}
+float pbr_grade_neutral(float x) {
+    float numerator = x * (1.0 + x / 4.0);
+    float denominator = 1.0 + x;
+    if (denominator <= 0.0) {
+        return 0.0;
+    }
+    return clamp(numerator / denominator, 0.0, 1.0);
+}
+float pbr_grade_uncharted2(float x) {
+    float a = 0.15;
+    float b = 0.50;
+    float c = 0.10;
+    float d = 0.20;
+    float e = 0.02;
+    float f = 0.30;
+    return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f;
+}
+float pbr_grade_filmic(float x) {
+    float curr = pbr_grade_uncharted2(2.0 * x);
+    float white_scale = 1.0 / pbr_grade_uncharted2(11.2);
+    return clamp(curr * white_scale, 0.0, 1.0);
+}
+float pbr_grade_tonemap_channel(float value) {
+    float x = max(value, 0.0);
+    float mapped;
+    if (u_tone_map == 0) {
+        mapped = clamp(x, 0.0, 1.0);
+    } else if (u_tone_map == 1) {
+        mapped = x / (1.0 + x);
+    } else if (u_tone_map == 2) {
+        mapped = pbr_grade_aces(x);
+    } else if (u_tone_map == 3) {
+        mapped = pbr_grade_neutral(x);
+    } else if (u_tone_map == 4) {
+        mapped = pbr_grade_filmic(x);
+    } else {
+        mapped = clamp(x, 0.0, 1.0);
+    }
+    return clamp(mapped, 0.0, 1.0);
+}
+vec3 pbr_grade_color(vec3 rgb) {
+    vec3 graded = rgb * pow(2.0, u_exposure_ev);
+    float r_gain = max(1.0 + u_temperature * 0.25 - u_tint * 0.1, 0.0);
+    float g_gain = max(1.0 + u_tint * 0.25, 0.0);
+    float b_gain = max(1.0 - u_temperature * 0.25 - u_tint * 0.1, 0.0);
+    graded *= vec3(r_gain, g_gain, b_gain);
+    graded = (graded - vec3(0.18, 0.18, 0.18)) * u_contrast + vec3(0.18, 0.18, 0.18);
+    float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
+    graded = vec3(luma, luma, luma) + (graded - vec3(luma, luma, luma)) * u_saturation;
+    if (u_vignette > 0.0) {
+        vec2 uv = gl_FragCoord.xy / max(u_viewport, vec2(1.0, 1.0));
+        vec2 delta = uv - vec2(0.5, 0.5);
+        float dist = sqrt(delta.x * delta.x + delta.y * delta.y) * 1.41421356;
+        float factor = clamp(1.0 - u_vignette * dist * dist, 0.0, 1.0);
+        graded *= factor;
+    }
+    graded = max(graded, vec3(0.0, 0.0, 0.0));
+    vec3 mapped = vec3(
+        pbr_grade_tonemap_channel(graded.r),
+        pbr_grade_tonemap_channel(graded.g),
+        pbr_grade_tonemap_channel(graded.b)
+    );
+    float inv_gamma = 1.0 / max(u_gamma, 0.1);
+    vec3 encoded = pow(
+        clamp(mapped, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)),
+        vec3(inv_gamma, inv_gamma, inv_gamma)
+    );
+    return clamp(encoded, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+}
 void main() {
     vec4 color = u_albedo;
     vec3 base_color = color.rgb;
-    float metallic = clamp(u_metallic, 0.0, 1.0);
-    float roughness = clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float metallic = 0.0;
+    float roughness = PBR_MIN_ROUGHNESS;
+    vec3 emissive = vec3(0.0, 0.0, 0.0);
+    float occlusion = 1.0;
+    pbr_apply_texture_maps(v_uv, clamp(u_metallic, 0.0, 1.0), clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS), metallic, roughness, emissive, occlusion);
     vec3 n = vec3(0.0, 1.0, 0.0);
     float normal_len = length(v_normal);
     if (normal_len > 1e-6) {
@@ -990,8 +1359,7 @@ void main() {
     float view_len = length(to_view);
     vec3 view_dir = view_len > 1e-6 ? to_view / view_len : n;
     vec3 f0 = mix(vec3(PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0), base_color, metallic);
-    vec3 emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
-    vec3 lit = u_ambient * base_color + emissive;
+    vec3 lit = u_ambient * base_color * occlusion + emissive;
     float light_len = length(u_light_dir);
     if (light_len > 1e-6) {
         lit += pbr_brdf(n, u_light_dir / light_len, view_dir, base_color, metallic, roughness, f0, u_light_color);
@@ -1010,6 +1378,9 @@ void main() {
         }
     }
     color.rgb = lit;
+    if (u_grade_enabled != 0) {
+        color.rgb = pbr_grade_color(color.rgb);
+    }
     fragColor = color;
 }
 ";
@@ -1026,6 +1397,42 @@ uniform int u_use_texture;
 uniform float u_metallic;
 uniform float u_roughness;
 uniform vec3 u_emissive;
+uniform sampler2D u_metallic_roughness_map;
+uniform sampler2D u_emissive_map;
+uniform sampler2D u_occlusion_map;
+uniform int u_has_mr_map;
+uniform int u_has_emissive_map;
+uniform int u_has_occlusion_map;
+// Color grading / tone mapping uniforms (disabled when u_grade_enabled == 0).
+uniform int u_grade_enabled;
+uniform float u_exposure_ev;
+uniform int u_tone_map;
+uniform float u_gamma;
+uniform float u_contrast;
+uniform float u_saturation;
+uniform float u_temperature;
+uniform float u_tint;
+uniform float u_vignette;
+uniform vec2 u_viewport;
+// Sample optional glTF PBR maps: MR G=roughness/B=metallic, emissive RGB, occlusion R.
+void pbr_apply_texture_maps(vec2 uv, float metallic_factor, float roughness_factor, out float metallic, out float roughness, out vec3 emissive, out float occlusion) {
+    metallic = metallic_factor;
+    roughness = roughness_factor;
+    if (u_has_mr_map != 0) {
+        vec4 mr = texture(u_metallic_roughness_map, uv);
+        roughness = clamp(roughness_factor * clamp(mr.g, 0.0, 1.0), 0.04, 1.0);
+        metallic = clamp(metallic_factor * clamp(mr.b, 0.0, 1.0), 0.0, 1.0);
+    }
+    emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
+    if (u_has_emissive_map != 0) {
+        vec3 emissive_sample = max(texture(u_emissive_map, uv).rgb, vec3(0.0, 0.0, 0.0));
+        emissive = max(emissive * emissive_sample, vec3(0.0, 0.0, 0.0));
+    }
+    occlusion = 1.0;
+    if (u_has_occlusion_map != 0) {
+        occlusion = clamp(texture(u_occlusion_map, uv).r, 0.0, 1.0);
+    }
+}
 uniform vec3 u_light_dir;
 uniform vec3 u_light_color;
 uniform vec3 u_ambient;
@@ -1090,14 +1497,95 @@ vec3 pbr_brdf(vec3 n, vec3 l, vec3 v, vec3 base_color, float metallic, float rou
     vec3 diffuse = kd * base_color / PBR_PI;
     return (diffuse + specular) * light_color * n_dot_l;
 }
+// Color grade and tone mapping matching render::ColorGradeSettings::apply_linear_rgb.
+float pbr_grade_aces(float x) {
+    float numerator = x * (2.51 * x + 0.03);
+    float denominator = x * (2.43 * x + 0.59) + 0.14;
+    if (abs(denominator) <= 1.1920929e-7) {
+        return 0.0;
+    }
+    return clamp(numerator / denominator, 0.0, 1.0);
+}
+float pbr_grade_neutral(float x) {
+    float numerator = x * (1.0 + x / 4.0);
+    float denominator = 1.0 + x;
+    if (denominator <= 0.0) {
+        return 0.0;
+    }
+    return clamp(numerator / denominator, 0.0, 1.0);
+}
+float pbr_grade_uncharted2(float x) {
+    float a = 0.15;
+    float b = 0.50;
+    float c = 0.10;
+    float d = 0.20;
+    float e = 0.02;
+    float f = 0.30;
+    return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f;
+}
+float pbr_grade_filmic(float x) {
+    float curr = pbr_grade_uncharted2(2.0 * x);
+    float white_scale = 1.0 / pbr_grade_uncharted2(11.2);
+    return clamp(curr * white_scale, 0.0, 1.0);
+}
+float pbr_grade_tonemap_channel(float value) {
+    float x = max(value, 0.0);
+    float mapped;
+    if (u_tone_map == 0) {
+        mapped = clamp(x, 0.0, 1.0);
+    } else if (u_tone_map == 1) {
+        mapped = x / (1.0 + x);
+    } else if (u_tone_map == 2) {
+        mapped = pbr_grade_aces(x);
+    } else if (u_tone_map == 3) {
+        mapped = pbr_grade_neutral(x);
+    } else if (u_tone_map == 4) {
+        mapped = pbr_grade_filmic(x);
+    } else {
+        mapped = clamp(x, 0.0, 1.0);
+    }
+    return clamp(mapped, 0.0, 1.0);
+}
+vec3 pbr_grade_color(vec3 rgb) {
+    vec3 graded = rgb * pow(2.0, u_exposure_ev);
+    float r_gain = max(1.0 + u_temperature * 0.25 - u_tint * 0.1, 0.0);
+    float g_gain = max(1.0 + u_tint * 0.25, 0.0);
+    float b_gain = max(1.0 - u_temperature * 0.25 - u_tint * 0.1, 0.0);
+    graded *= vec3(r_gain, g_gain, b_gain);
+    graded = (graded - vec3(0.18, 0.18, 0.18)) * u_contrast + vec3(0.18, 0.18, 0.18);
+    float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));
+    graded = vec3(luma, luma, luma) + (graded - vec3(luma, luma, luma)) * u_saturation;
+    if (u_vignette > 0.0) {
+        vec2 uv = gl_FragCoord.xy / max(u_viewport, vec2(1.0, 1.0));
+        vec2 delta = uv - vec2(0.5, 0.5);
+        float dist = sqrt(delta.x * delta.x + delta.y * delta.y) * 1.41421356;
+        float factor = clamp(1.0 - u_vignette * dist * dist, 0.0, 1.0);
+        graded *= factor;
+    }
+    graded = max(graded, vec3(0.0, 0.0, 0.0));
+    vec3 mapped = vec3(
+        pbr_grade_tonemap_channel(graded.r),
+        pbr_grade_tonemap_channel(graded.g),
+        pbr_grade_tonemap_channel(graded.b)
+    );
+    float inv_gamma = 1.0 / max(u_gamma, 0.1);
+    vec3 encoded = pow(
+        clamp(mapped, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)),
+        vec3(inv_gamma, inv_gamma, inv_gamma)
+    );
+    return clamp(encoded, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0));
+}
 void main() {
     vec4 color = u_albedo;
     if (u_use_texture != 0) {
         color *= texture(u_texture, v_uv);
     }
     vec3 base_color = color.rgb;
-    float metallic = clamp(u_metallic, 0.0, 1.0);
-    float roughness = clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS);
+    float metallic = 0.0;
+    float roughness = PBR_MIN_ROUGHNESS;
+    vec3 emissive = vec3(0.0, 0.0, 0.0);
+    float occlusion = 1.0;
+    pbr_apply_texture_maps(v_uv, clamp(u_metallic, 0.0, 1.0), clamp(u_roughness, PBR_MIN_ROUGHNESS, PBR_MAX_ROUGHNESS), metallic, roughness, emissive, occlusion);
     vec3 n = vec3(0.0, 1.0, 0.0);
     float normal_len = length(v_normal);
     if (normal_len > 1e-6) {
@@ -1110,8 +1598,7 @@ void main() {
     float view_len = length(to_view);
     vec3 view_dir = view_len > 1e-6 ? to_view / view_len : n;
     vec3 f0 = mix(vec3(PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0, PBR_DIELECTRIC_F0), base_color, metallic);
-    vec3 emissive = max(u_emissive, vec3(0.0, 0.0, 0.0));
-    vec3 lit = u_ambient * base_color + emissive;
+    vec3 lit = u_ambient * base_color * occlusion + emissive;
     float light_len = length(u_light_dir);
     if (light_len > 1e-6) {
         lit += pbr_brdf(n, u_light_dir / light_len, view_dir, base_color, metallic, roughness, f0, u_light_color);
@@ -1130,6 +1617,9 @@ void main() {
         }
     }
     color.rgb = lit;
+    if (u_grade_enabled != 0) {
+        color.rgb = pbr_grade_color(color.rgb);
+    }
     fragColor = color;
 }
 ";
@@ -1512,7 +2002,12 @@ void main() {
 /// [`standard_material_shader_pbr_lit`]: it declares `uniform mat4 u_view;` (required
 /// for the world-space camera position used by Fresnel and the view vector), `u_albedo`,
 /// `u_metallic`, `u_roughness`, `u_emissive`, `u_light_dir`, `u_light_color`,
-/// `u_ambient`, `u_point_pos[16]`, `u_point_color[16]`, `u_point_light_count`, and for
+/// `u_ambient`, `u_point_pos[16]`, `u_point_color[16]`, `u_point_light_count`, the
+/// glTF PBR texture-map samplers/flags (`u_metallic_roughness_map`, `u_emissive_map`,
+/// `u_occlusion_map`, `u_has_mr_map`, `u_has_emissive_map`, `u_has_occlusion_map`),
+/// the shared uniform-controlled color grade block
+/// (`u_grade_enabled`, `u_exposure_ev`, `u_tone_map`, `u_gamma`, `u_contrast`,
+/// `u_saturation`, `u_temperature`, `u_tint`, `u_vignette`, `u_viewport`), and for
 /// textured variants `u_texture`/`u_use_texture`. The names are
 /// `standard_pbr_skinned_lit_untextured` and `standard_pbr_skinned_lit_textured`.
 #[must_use]
@@ -1543,7 +2038,8 @@ pub fn standard_material_shader_pbr_skinned_lit(use_texture: bool) -> ShaderProg
 /// `a_weights2` for up to [`SKINNED_MAX_INFLUENCES`] = 8 influences, palettes
 /// `u_bone_real[64]`/`u_bone_dual[64]`, DQS sign alignment, normalization, and Study
 /// projection) and the PBR fragment contract from [`standard_material_shader_pbr_lit`],
-/// including the mandatory `uniform mat4 u_view;` declaration. `version` selects the
+/// including the mandatory `uniform mat4 u_view;` declaration and the PBR texture-map
+/// samplers/flags. `version` selects the
 /// matching GLSL 120 or 330 source branch for both stages. The names are
 /// `standard_pbr_skinned_dq_lit_untextured`, `standard_pbr_skinned_dq_lit_textured`,
 /// `standard_pbr_skinned_dq_lit_untextured_330`, and
@@ -1733,6 +2229,145 @@ void main() {
     float alpha = clamp(1.0 - d, 0.0, 1.0);
     alpha = alpha * alpha * (3.0 - 2.0 * alpha);
     gl_FragColor = vec4(v_color.rgb * u_albedo.rgb, v_color.a * alpha * u_albedo.a);
+}
+";
+
+/// Build the deterministic GLSL 120 instanced billboard particle program.
+///
+/// Unlike [`particle_billboard_shader`], this variant is designed for real GPU
+/// instancing: `a_corner` is a per-vertex quad attribute (divisor 0) while
+/// `a_center`/`a_color`/`a_params` are per-instance attributes (divisor 1).
+/// The vertex stage expands one quad per instance in view space (camera-facing
+/// billboard), identical to the non-instanced math. Uniforms match the
+/// non-instanced variant: `u_projection`, `u_view`, `u_model`, `u_albedo`, and
+/// for textured variants `u_texture`/`u_use_texture`.
+#[must_use]
+pub fn particle_billboard_instanced_shader(use_texture: bool) -> ShaderProgram {
+    let (name, fragment) = if use_texture {
+        (
+            "particle_billboard_instanced_textured",
+            PARTICLE_TEXTURED_FRAGMENT,
+        )
+    } else {
+        (
+            "particle_billboard_instanced_untextured",
+            PARTICLE_UNTEXTURED_FRAGMENT,
+        )
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: PARTICLE_BILLBOARD_INSTANCED_VERTEX_120.to_owned(),
+        fragment: fragment.to_owned(),
+    }
+}
+
+/// Build the deterministic GLSL 330 instanced billboard particle program.
+///
+/// Same attribute/uniform contract as
+/// [`particle_billboard_instanced_shader`] but using GLSL 330
+/// `in`/`out`/`texture`/`fragColor` syntax for core-profile contexts.
+#[must_use]
+pub fn particle_billboard_instanced_shader_330(use_texture: bool) -> ShaderProgram {
+    let (name, fragment) = if use_texture {
+        (
+            "particle_billboard_instanced_textured_330",
+            PARTICLE_TEXTURED_FRAGMENT_330,
+        )
+    } else {
+        (
+            "particle_billboard_instanced_untextured_330",
+            PARTICLE_UNTEXTURED_FRAGMENT_330,
+        )
+    };
+    ShaderProgram {
+        name: name.to_owned(),
+        vertex: PARTICLE_BILLBOARD_INSTANCED_VERTEX_330.to_owned(),
+        fragment: fragment.to_owned(),
+    }
+}
+
+const PARTICLE_BILLBOARD_INSTANCED_VERTEX_120: &str = "\
+#version 120
+attribute vec2 a_corner;
+attribute vec3 a_center;
+attribute vec4 a_color;
+attribute vec3 a_params;
+uniform mat4 u_projection;
+uniform mat4 u_view;
+uniform mat4 u_model;
+varying vec2 v_uv;
+varying vec4 v_color;
+void main() {
+    vec4 world = u_model * vec4(a_center, 1.0);
+    vec4 view = u_view * world;
+    float s = sin(a_params.y);
+    float c = cos(a_params.y);
+    vec2 rotated = vec2(
+        a_corner.x * c - a_corner.y * s,
+        a_corner.x * s + a_corner.y * c
+    );
+    view.xy += rotated * a_params.x;
+    gl_Position = u_projection * view;
+    v_uv = a_corner * 0.5 + 0.5;
+    v_color = a_color;
+}
+";
+
+const PARTICLE_BILLBOARD_INSTANCED_VERTEX_330: &str = "\
+#version 330
+in vec2 a_corner;
+in vec3 a_center;
+in vec4 a_color;
+in vec3 a_params;
+uniform mat4 u_projection;
+uniform mat4 u_view;
+uniform mat4 u_model;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+    vec4 world = u_model * vec4(a_center, 1.0);
+    vec4 view = u_view * world;
+    float s = sin(a_params.y);
+    float c = cos(a_params.y);
+    vec2 rotated = vec2(
+        a_corner.x * c - a_corner.y * s,
+        a_corner.x * s + a_corner.y * c
+    );
+    view.xy += rotated * a_params.x;
+    gl_Position = u_projection * view;
+    v_uv = a_corner * 0.5 + 0.5;
+    v_color = a_color;
+}
+";
+
+const PARTICLE_TEXTURED_FRAGMENT_330: &str = "\
+#version 330
+in vec2 v_uv;
+in vec4 v_color;
+uniform sampler2D u_texture;
+uniform int u_use_texture;
+uniform vec4 u_albedo;
+out vec4 fragColor;
+void main() {
+    vec4 texel = texture(u_texture, v_uv);
+    if (u_use_texture == 0) {
+        texel = vec4(1.0, 1.0, 1.0, 1.0);
+    }
+    fragColor = vec4(v_color.rgb * texel.rgb * u_albedo.rgb, v_color.a * texel.a * u_albedo.a);
+}
+";
+
+const PARTICLE_UNTEXTURED_FRAGMENT_330: &str = "\
+#version 330
+in vec2 v_uv;
+in vec4 v_color;
+uniform vec4 u_albedo;
+out vec4 fragColor;
+void main() {
+    float d = length(v_uv - vec2(0.5, 0.5)) * 2.0;
+    float alpha = clamp(1.0 - d, 0.0, 1.0);
+    alpha = alpha * alpha * (3.0 - 2.0 * alpha);
+    fragColor = vec4(v_color.rgb * u_albedo.rgb, v_color.a * alpha * u_albedo.a);
 }
 ";
 
@@ -3311,6 +3946,87 @@ void main() {
     }
 
     #[test]
+    fn particle_billboard_instanced_shaders_validate_reflect_and_are_distinct() {
+        let untextured = particle_billboard_instanced_shader(false);
+        let textured = particle_billboard_instanced_shader(true);
+        let untextured_330 = particle_billboard_instanced_shader_330(false);
+        let textured_330 = particle_billboard_instanced_shader_330(true);
+
+        untextured.validate().unwrap();
+        textured.validate().unwrap();
+        untextured_330.validate().unwrap();
+        textured_330.validate().unwrap();
+
+        let refl = untextured.reflect().unwrap();
+        let names: Vec<&str> = refl.uniforms.iter().map(String::as_str).collect();
+        assert!(names.contains(&"u_projection"));
+        assert!(names.contains(&"u_view"));
+        assert!(names.contains(&"u_model"));
+        assert!(names.contains(&"u_albedo"));
+        assert!(refl.uniform_kind("u_texture").is_none());
+
+        let refl_t = textured.reflect().unwrap();
+        assert_eq!(
+            refl_t.uniform_kind("u_texture"),
+            Some(ShaderUniformKind::Sampler2D)
+        );
+        assert_eq!(
+            refl_t.uniform_kind("u_use_texture"),
+            Some(ShaderUniformKind::Int)
+        );
+
+        // 330 variants use same uniform contract.
+        let refl_330 = textured_330.reflect().unwrap();
+        assert_eq!(
+            refl_330.uniform_kind("u_projection"),
+            Some(ShaderUniformKind::Mat4)
+        );
+        assert_eq!(
+            refl_330.uniform_kind("u_texture"),
+            Some(ShaderUniformKind::Sampler2D)
+        );
+
+        assert_ne!(untextured.name, textured.name);
+        assert_ne!(untextured.vertex, textured_330.vertex);
+        assert!(untextured.vertex.contains("attribute vec2 a_corner;"));
+        assert!(untextured.vertex.contains("attribute vec3 a_center;"));
+        assert!(untextured_330.vertex.contains("in vec2 a_corner;"));
+        assert!(untextured_330.vertex.contains("in vec3 a_center;"));
+        assert!(untextured_330.vertex.contains("#version 330"));
+        assert!(textured_330.fragment.contains("out vec4 fragColor;"));
+    }
+
+    #[test]
+    fn particle_billboard_instanced_shader_is_deterministic_and_registry_distinct() {
+        assert_eq!(
+            particle_billboard_instanced_shader(false),
+            particle_billboard_instanced_shader(false)
+        );
+        assert_eq!(
+            particle_billboard_instanced_shader_330(true),
+            particle_billboard_instanced_shader_330(true)
+        );
+        let mut lib = ShaderLibrary::new();
+        lib.register(particle_billboard_instanced_shader(false))
+            .unwrap();
+        lib.register(particle_billboard_instanced_shader(true))
+            .unwrap();
+        lib.register(particle_billboard_instanced_shader_330(false))
+            .unwrap();
+        lib.register(particle_billboard_instanced_shader_330(true))
+            .unwrap();
+        assert_eq!(
+            lib.names(),
+            vec![
+                "particle_billboard_instanced_textured",
+                "particle_billboard_instanced_textured_330",
+                "particle_billboard_instanced_untextured",
+                "particle_billboard_instanced_untextured_330",
+            ]
+        );
+    }
+
+    #[test]
     fn source_hash_matches_fnv1a_vectors_and_is_deterministic() {
         // Standard 64-bit FNV-1a test vectors.
         assert_eq!(shader_source_hash(""), 0xcbf2_9ce4_8422_2325);
@@ -3414,6 +4130,94 @@ void main() {
         ]
     }
 
+    fn assert_pbr_color_grade_contract(program: &ShaderProgram) {
+        let reflection = match program.reflect() {
+            Ok(reflection) => reflection,
+            Err(error) => panic!("{} reflection failed: {error}", program.name),
+        };
+        for (name, kind) in [
+            ("u_grade_enabled", ShaderUniformKind::Int),
+            ("u_exposure_ev", ShaderUniformKind::Float),
+            ("u_tone_map", ShaderUniformKind::Int),
+            ("u_gamma", ShaderUniformKind::Float),
+            ("u_contrast", ShaderUniformKind::Float),
+            ("u_saturation", ShaderUniformKind::Float),
+            ("u_temperature", ShaderUniformKind::Float),
+            ("u_tint", ShaderUniformKind::Float),
+            ("u_vignette", ShaderUniformKind::Float),
+            ("u_viewport", ShaderUniformKind::Vec2),
+        ] {
+            assert_eq!(
+                reflection.uniform_kind(name),
+                Some(kind),
+                "{} uniform {name}",
+                program.name
+            );
+        }
+        for declaration in [
+            "uniform int u_grade_enabled;",
+            "uniform float u_exposure_ev;",
+            "uniform int u_tone_map;",
+            "uniform float u_gamma;",
+            "uniform float u_contrast;",
+            "uniform float u_saturation;",
+            "uniform float u_temperature;",
+            "uniform float u_tint;",
+            "uniform float u_vignette;",
+            "uniform vec2 u_viewport;",
+        ] {
+            assert!(
+                program.fragment.contains(declaration),
+                "{} missing {declaration}",
+                program.name
+            );
+        }
+        for token in [
+            "if (u_grade_enabled != 0)",
+            "color.rgb = pbr_grade_color(color.rgb);",
+            "vec3 graded = rgb * pow(2.0, u_exposure_ev);",
+            "float r_gain = max(1.0 + u_temperature * 0.25 - u_tint * 0.1, 0.0);",
+            "float g_gain = max(1.0 + u_tint * 0.25, 0.0);",
+            "float b_gain = max(1.0 - u_temperature * 0.25 - u_tint * 0.1, 0.0);",
+            "graded = (graded - vec3(0.18, 0.18, 0.18)) * u_contrast + vec3(0.18, 0.18, 0.18);",
+            "float luma = dot(graded, vec3(0.2126, 0.7152, 0.0722));",
+            "vec2 uv = gl_FragCoord.xy / max(u_viewport, vec2(1.0, 1.0));",
+            "float factor = clamp(1.0 - u_vignette * dist * dist, 0.0, 1.0);",
+            "pbr_grade_tonemap_channel(graded.r)",
+            "if (u_tone_map == 0)",
+            "else if (u_tone_map == 1)",
+            "else if (u_tone_map == 2)",
+            "else if (u_tone_map == 3)",
+            "else if (u_tone_map == 4)",
+            "float inv_gamma = 1.0 / max(u_gamma, 0.1);",
+        ] {
+            assert!(
+                program.fragment.contains(token),
+                "{} missing {token}",
+                program.name
+            );
+        }
+    }
+
+    #[test]
+    fn pbr_shader_color_grade_contract_matches_all_variants() {
+        for (program, _, _, _) in &pbr_shader_cases() {
+            assert_pbr_color_grade_contract(program);
+        }
+        for use_texture in [false, true] {
+            assert_pbr_color_grade_contract(&standard_material_shader_pbr_skinned_lit(use_texture));
+            for version in [
+                SkinnedShaderGlslVersion::Glsl120,
+                SkinnedShaderGlslVersion::Glsl330,
+            ] {
+                assert_pbr_color_grade_contract(&standard_material_shader_pbr_skinned_dq_lit(
+                    use_texture,
+                    version,
+                ));
+            }
+        }
+    }
+
     #[test]
     fn pbr_shaders_validate_reflect_contract() {
         for (program, textured, _, _) in &pbr_shader_cases() {
@@ -3430,17 +4234,33 @@ void main() {
             let mut expected_uniforms = vec![
                 "u_albedo".to_owned(),
                 "u_ambient".to_owned(),
+                "u_contrast".to_owned(),
                 "u_emissive".to_owned(),
+                "u_emissive_map".to_owned(),
+                "u_exposure_ev".to_owned(),
+                "u_gamma".to_owned(),
+                "u_grade_enabled".to_owned(),
+                "u_has_emissive_map".to_owned(),
+                "u_has_mr_map".to_owned(),
+                "u_has_occlusion_map".to_owned(),
                 "u_light_color".to_owned(),
                 "u_light_dir".to_owned(),
                 "u_metallic".to_owned(),
+                "u_metallic_roughness_map".to_owned(),
                 "u_model".to_owned(),
+                "u_occlusion_map".to_owned(),
                 "u_point_color".to_owned(),
                 "u_point_light_count".to_owned(),
                 "u_point_pos".to_owned(),
                 "u_projection".to_owned(),
                 "u_roughness".to_owned(),
+                "u_saturation".to_owned(),
+                "u_temperature".to_owned(),
+                "u_tint".to_owned(),
+                "u_tone_map".to_owned(),
                 "u_view".to_owned(),
+                "u_viewport".to_owned(),
+                "u_vignette".to_owned(),
             ];
             if *textured {
                 expected_uniforms.push("u_texture".to_owned());
@@ -3528,8 +4348,9 @@ void main() {
             assert!(program.fragment.contains("att = att * att;"));
             assert!(program.fragment.contains("normalize(v_normal)"));
             assert!(program.fragment.contains("length(v_normal)"));
-            assert!(!program.fragment.contains("pow("));
+            assert!(program.fragment.contains("float c5 = c2 * c2 * c;"));
             assert!(!program.fragment.contains("pow(-"));
+            assert!(!program.fragment.contains("pow(1.0 - clamp("));
 
             if *version == 120 {
                 assert!(program.vertex.contains("attribute vec3 a_position;"));
@@ -3540,8 +4361,8 @@ void main() {
                     assert!(program.fragment.contains("texture2D(u_texture, v_uv)"));
                     assert!(program.fragment.contains("u_use_texture != 0"));
                 } else {
-                    assert!(!program.fragment.contains("texture2D"));
-                    assert!(!program.fragment.contains("u_texture"));
+                    assert!(!program.fragment.contains("texture2D(u_texture"));
+                    assert!(!program.fragment.contains("sampler2D u_texture;"));
                     assert!(!program.fragment.contains("u_use_texture"));
                 }
             } else {
@@ -3556,10 +4377,90 @@ void main() {
                     assert!(program.fragment.contains("texture(u_texture, v_uv)"));
                     assert!(program.fragment.contains("u_use_texture != 0"));
                 } else {
-                    assert!(!program.fragment.contains("texture("));
-                    assert!(!program.fragment.contains("u_texture"));
+                    assert!(!program.fragment.contains("texture(u_texture"));
+                    assert!(!program.fragment.contains("sampler2D u_texture;"));
                     assert!(!program.fragment.contains("u_use_texture"));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pbr_shader_texture_map_contract_is_reflected_and_gltf_compatible() {
+        let mut programs: Vec<(ShaderProgram, bool, bool)> = Vec::new();
+        for (program, textured, version, _) in pbr_shader_cases() {
+            programs.push((program, textured, version == 330));
+        }
+        for use_texture in [false, true] {
+            programs.push((
+                standard_material_shader_pbr_skinned_lit(use_texture),
+                use_texture,
+                false,
+            ));
+            for version in [
+                SkinnedShaderGlslVersion::Glsl120,
+                SkinnedShaderGlslVersion::Glsl330,
+            ] {
+                programs.push((
+                    standard_material_shader_pbr_skinned_dq_lit(use_texture, version),
+                    use_texture,
+                    version == SkinnedShaderGlslVersion::Glsl330,
+                ));
+            }
+        }
+        for (program, textured, is_330) in programs {
+            let reflection = program.reflect().unwrap();
+            for (name, kind) in [
+                ("u_metallic_roughness_map", ShaderUniformKind::Sampler2D),
+                ("u_emissive_map", ShaderUniformKind::Sampler2D),
+                ("u_occlusion_map", ShaderUniformKind::Sampler2D),
+                ("u_has_mr_map", ShaderUniformKind::Int),
+                ("u_has_emissive_map", ShaderUniformKind::Int),
+                ("u_has_occlusion_map", ShaderUniformKind::Int),
+            ] {
+                assert_eq!(
+                    reflection.uniform_kind(name),
+                    Some(kind),
+                    "{} uniform {name}",
+                    program.name
+                );
+            }
+            let fragment = &program.fragment;
+            for token in [
+                "uniform sampler2D u_metallic_roughness_map;",
+                "uniform sampler2D u_emissive_map;",
+                "uniform sampler2D u_occlusion_map;",
+                "uniform int u_has_mr_map;",
+                "uniform int u_has_emissive_map;",
+                "uniform int u_has_occlusion_map;",
+                "if (u_has_mr_map != 0)",
+                "clamp(roughness_factor * clamp(mr.g, 0.0, 1.0), 0.04, 1.0)",
+                "clamp(metallic_factor * clamp(mr.b, 0.0, 1.0), 0.0, 1.0)",
+                "if (u_has_emissive_map != 0)",
+                "emissive = max(emissive * emissive_sample, vec3(0.0, 0.0, 0.0));",
+                "if (u_has_occlusion_map != 0)",
+                "occlusion = clamp(",
+                "vec3 lit = u_ambient * base_color * occlusion + emissive;",
+                "pbr_apply_texture_maps(v_uv,",
+            ] {
+                assert!(fragment.contains(token), "{} missing {token}", program.name);
+            }
+            if is_330 {
+                assert!(fragment.contains("texture(u_metallic_roughness_map, uv)"));
+                assert!(fragment.contains("texture(u_emissive_map, uv)"));
+                assert!(fragment.contains("texture(u_occlusion_map, uv)"));
+                assert!(!fragment.contains("texture2D"));
+            } else {
+                assert!(fragment.contains("texture2D(u_metallic_roughness_map, uv)"));
+                assert!(fragment.contains("texture2D(u_emissive_map, uv)"));
+                assert!(fragment.contains("texture2D(u_occlusion_map, uv)"));
+                assert!(!fragment.contains("texture("));
+            }
+            if textured {
+                assert!(reflection.uniform_kind("u_use_texture").is_some());
+            } else {
+                assert_eq!(reflection.uniform_kind("u_use_texture"), None);
+                assert_eq!(reflection.uniform_kind("u_texture"), None);
             }
         }
     }
@@ -3674,17 +4575,33 @@ void main() {
                 "u_albedo".to_owned(),
                 "u_ambient".to_owned(),
                 "u_bone".to_owned(),
+                "u_contrast".to_owned(),
                 "u_emissive".to_owned(),
+                "u_emissive_map".to_owned(),
+                "u_exposure_ev".to_owned(),
+                "u_gamma".to_owned(),
+                "u_grade_enabled".to_owned(),
+                "u_has_emissive_map".to_owned(),
+                "u_has_mr_map".to_owned(),
+                "u_has_occlusion_map".to_owned(),
                 "u_light_color".to_owned(),
                 "u_light_dir".to_owned(),
                 "u_metallic".to_owned(),
+                "u_metallic_roughness_map".to_owned(),
                 "u_model".to_owned(),
+                "u_occlusion_map".to_owned(),
                 "u_point_color".to_owned(),
                 "u_point_light_count".to_owned(),
                 "u_point_pos".to_owned(),
                 "u_projection".to_owned(),
                 "u_roughness".to_owned(),
+                "u_saturation".to_owned(),
+                "u_temperature".to_owned(),
+                "u_tint".to_owned(),
+                "u_tone_map".to_owned(),
                 "u_view".to_owned(),
+                "u_viewport".to_owned(),
+                "u_vignette".to_owned(),
             ];
             if use_texture {
                 expected_uniforms.push("u_texture".to_owned());
@@ -3745,13 +4662,14 @@ void main() {
             ] {
                 assert!(program.fragment.contains(token), "missing {token}");
             }
-            assert!(!program.fragment.contains("pow("));
+            assert!(program.fragment.contains("float c5 = c2 * c2 * c;"));
+            assert!(!program.fragment.contains("pow(1.0 - clamp("));
             if use_texture {
                 assert!(program.fragment.contains("texture2D(u_texture, v_uv)"));
                 assert!(program.fragment.contains("u_use_texture != 0"));
             } else {
-                assert!(!program.fragment.contains("texture2D"));
-                assert!(!program.fragment.contains("u_texture"));
+                assert!(!program.fragment.contains("texture2D(u_texture"));
+                assert!(!program.fragment.contains("sampler2D u_texture;"));
                 assert!(!program.fragment.contains("u_use_texture"));
             }
         }
@@ -3852,7 +4770,8 @@ void main() {
                 ] {
                     assert!(program.fragment.contains(token), "missing {token}");
                 }
-                assert!(!program.fragment.contains("pow("));
+                assert!(program.fragment.contains("float c5 = c2 * c2 * c;"));
+                assert!(!program.fragment.contains("pow(1.0 - clamp("));
                 let version_line = version.version_line();
                 assert!(program.vertex.starts_with(version_line));
                 assert!(program.fragment.starts_with(version_line));
@@ -3864,8 +4783,9 @@ void main() {
                             assert!(program.fragment.contains("texture2D(u_texture, v_uv)"));
                             assert!(program.fragment.contains("u_use_texture != 0"));
                         } else {
-                            assert!(!program.fragment.contains("texture2D"));
-                            assert!(!program.fragment.contains("u_texture"));
+                            assert!(!program.fragment.contains("texture2D(u_texture"));
+                            assert!(!program.fragment.contains("sampler2D u_texture;"));
+                            assert!(!program.fragment.contains("u_use_texture"));
                         }
                     }
                     SkinnedShaderGlslVersion::Glsl330 => {
@@ -3878,8 +4798,9 @@ void main() {
                             assert!(program.fragment.contains("texture(u_texture, v_uv)"));
                             assert!(program.fragment.contains("u_use_texture != 0"));
                         } else {
-                            assert!(!program.fragment.contains("texture("));
-                            assert!(!program.fragment.contains("u_texture"));
+                            assert!(!program.fragment.contains("texture(u_texture"));
+                            assert!(!program.fragment.contains("sampler2D u_texture;"));
+                            assert!(!program.fragment.contains("u_use_texture"));
                         }
                     }
                 }

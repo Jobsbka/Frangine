@@ -863,6 +863,16 @@ impl ScriptRuntime {
         Ok(runtime)
     }
 
+    /// Apply validated sandbox limits to an existing runtime.
+    pub fn with_configured_limits(
+        mut self,
+        limits: ScriptLimits,
+    ) -> Result<Self, ScriptRuntimeError> {
+        limits.validate()?;
+        self.limits = limits;
+        Ok(self)
+    }
+
     /// Replace the clock used for cooperative wall-time checkpoints.
     ///
     /// The clock is shared by all direct executions and registered registry
@@ -894,6 +904,27 @@ impl ScriptRuntime {
     /// Borrow a registered manifest.
     pub fn manifest(&self, name: &str) -> Option<&PluginManifest> {
         self.registry.manifest(name)
+    }
+
+    /// Return registered plugin names in deterministic sorted order.
+    pub fn plugin_names(&self) -> Vec<String> {
+        self.registry.plugin_names()
+    }
+
+    /// Return registered extension point names in deterministic sorted order.
+    pub fn extension_point_names(&self) -> Vec<String> {
+        self.registry.extension_point_names()
+    }
+
+    /// Return available scripts as `(plugin, script)` in deterministic sorted order.
+    pub fn available_scripts(&self) -> Vec<(String, String)> {
+        let mut names = Vec::new();
+        for (plugin_name, plugin) in &self.plugins {
+            for script_name in plugin.scripts.keys() {
+                names.push((plugin_name.clone(), script_name.clone()));
+            }
+        }
+        names
     }
 
     /// Grant one capability to scripts. Capabilities are validated identifiers.
@@ -2547,6 +2578,41 @@ mod tests {
                 .and_then(|mut rt| { rt.register_script_plugin(duplicate) }),
             Err(ScriptRuntimeError::Plugin(PluginError::DuplicatePlugin(_)))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_exposes_names_and_configured_limits() -> TestResult {
+        let mut runtime = ScriptRuntime::new();
+        let plugin = plugin_with_handler("calc", "math.add", "add2", arithmetic_source())?;
+        runtime.register_script_plugin(plugin)?;
+
+        assert_eq!(runtime.plugin_names(), vec!["calc".to_owned()]);
+        assert_eq!(runtime.extension_point_names(), vec!["math.add".to_owned()]);
+        assert_eq!(
+            runtime.available_scripts(),
+            vec![("calc".to_owned(), "add2".to_owned())]
+        );
+
+        let limits = ScriptLimits {
+            max_steps: 3,
+            ..ScriptLimits::default()
+        };
+        let limited = runtime.with_configured_limits(limits)?;
+        let result = limited.run_script_named("calc", "add2", None);
+        assert!(matches!(
+            result,
+            Err(ScriptRuntimeError::LimitExceeded { what: "steps", .. })
+        ));
+
+        let invalid = ScriptLimits {
+            max_steps: 0,
+            ..ScriptLimits::default()
+        };
+        let err = ScriptRuntime::new()
+            .with_configured_limits(invalid)
+            .expect_err("invalid limits must fail");
+        assert!(matches!(err, ScriptRuntimeError::InvalidLimits(_)));
         Ok(())
     }
 }

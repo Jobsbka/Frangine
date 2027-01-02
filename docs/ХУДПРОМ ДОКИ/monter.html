@@ -1,0 +1,853 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ХудПром - МОНТАЖЁР: Техническая документация</title>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@10.6.1/dist/mermaid.min.js"></script>
+    <script>
+        mermaid.initialize({startOnLoad:true, theme:'dark'});
+    </script>
+    <style>
+        :root {
+            --accent: #4CAF50;
+            --primary: #2a2a3a;
+            --secondary: #3a3a5a;
+            --text: #e0e0e0;
+            --background: #1e1e2e;
+            --card: #2d2d3e;
+            --header-height: 70px;
+        }
+                /* Общие стили из главной страницы */
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background);
+            color: var(--text);
+            line-height: 1.8;
+            padding: 20px;
+            background: linear-gradient(135deg, var(--background) 0%, var(--primary) 100%);
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding-top: var(--header-height);
+        }
+        
+        .tool-header {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            background: linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%);
+            padding: 15px 0;
+            z-index: 1000;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border-bottom: 2px solid var(--accent);
+        }
+        
+        .tool-header-content {
+            max-width: 1200px;
+            margin: 0 auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0 20px;
+        }
+        
+        .tool-title {
+            color: var(--accent);
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        .tool-title .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        .nav-links {
+            display: flex;
+            gap: 15px;
+            flex-wrap: wrap;
+        }
+        
+        .nav-links a {
+            color: #a0a0c0;
+            text-decoration: none;
+            font-weight: 500;
+            transition: all 0.3s;
+            padding: 5px 10px;
+            border-radius: 5px;
+        }
+        
+        .nav-links a:hover {
+            color: var(--accent);
+            background: rgba(255,255,255,0.1);
+        }
+        
+        .nav-links a.active {
+            background: var(--secondary);
+            color: var(--accent);
+        }
+        
+        h1 {
+            color: var(--accent);
+            font-size: 2.8rem;
+            margin-bottom: 20px;
+            text-shadow: 0 0 10px rgba(255, 152, 0, 0.3);
+        }
+        
+        h2 {
+            color: var(--accent);
+            padding-bottom: 15px;
+            margin: 40px 0 25px;
+            font-size: 2.2rem;
+            display: flex;
+            align-items: center;
+            border-bottom: 1px solid #444;
+        }
+        
+        h2 .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        h3 {
+            color: #FFCC80;
+            margin: 30px 0 20px;
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        h3 .emoji {
+            margin-right: 10px;
+        }
+        
+        h4 {
+            color: #FFB74D;
+            margin: 25px 0 15px;
+            font-size: 1.4rem;
+        }
+        
+        p {
+            margin: 18px 0;
+            line-height: 1.8;
+            font-size: 1.1rem;
+        }
+        
+        ul, ol {
+            padding-left: 30px;
+            margin: 18px 0;
+        }
+        
+        li {
+            margin: 14px 0;
+            position: relative;
+            font-size: 1.1rem;
+        }
+        
+        .code-block {
+            background-color: #1a1a2a;
+            border-left: 4px solid var(--accent);
+            padding: 20px;
+            margin: 25px 0;
+            border-radius: 0 5px 5px 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 1rem;
+            white-space: pre-wrap;
+            line-height: 1.6;
+        }
+        
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: 25px;
+            margin: 25px 0;
+        }
+        
+        .card {
+            background-color: var(--card);
+            border-radius: 8px;
+            padding: 25px;
+            border: 1px solid #444;
+            transition: transform 0.3s, box-shadow 0.3s;
+        }
+        
+        .card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.4);
+            border-color: var(--accent);
+        }
+        
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 30px 0;
+            font-size: 1.05rem;
+        }
+        
+        th, td {
+            border: 1px solid #444;
+            padding: 15px;
+            text-align: left;
+        }
+        
+        th {
+            background-color: var(--primary);
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .mermaid {
+            background-color: #1a1a2a;
+            padding: 25px;
+            margin: 30px 0;
+            border-radius: 5px;
+            text-align: center;
+            overflow: auto;
+        }
+        
+        .emoji {
+            font-size: 1.3rem;
+            margin-right: 8px;
+            vertical-align: middle;
+        }
+        
+        .section {
+            background-color: var(--card);
+            border-radius: 10px;
+            padding: 35px;
+            margin: 35px 0;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border: 1px solid #444;
+        }
+        
+        .module-structure {
+            background-color: #1a1a2a;
+            padding: 25px;
+            border-radius: 8px;
+            margin: 25px 0;
+            font-family: monospace;
+            line-height: 1.6;
+            overflow-x: auto;
+        }
+        
+        .prompt-box {
+            background: linear-gradient(135deg, #1a1a2a 0%, #2a2a3a 100%);
+            border: 1px solid var(--accent);
+            border-radius: 8px;
+            padding: 25px;
+            margin-top: 40px;
+        }
+        
+        .prompt-box h3 {
+            color: var(--accent);
+            border-bottom: 1px solid #444;
+            padding-bottom: 10px;
+        }
+        
+        .highlight {
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .features-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+            gap: 25px;
+        }
+        
+        @media (max-width: 768px) {
+            .grid, .features-grid {
+                grid-template-columns: 1fr;
+            }
+            
+            .section {
+                padding: 25px;
+            }
+            
+            h1 {
+                font-size: 2.2rem;
+            }
+            
+            h2 {
+                font-size: 1.9rem;
+            }
+        }
+ </style>
+</head>
+<body>
+    <div class="tool-header">
+        <div class="tool-header-content">
+            <div class="tool-title"><span class="emoji">🎬</span> МОНТАЖЁР</div>
+            <div class="nav-links">
+                <a href="index.html">Главная</a>
+                <a href="hub.html">Кластер</a>
+                <a href="scenarist.html">СЦЕНАРИСТ</a>
+                <a href="painter.html">ЖИВОПИСЕЦ</a>
+                <a href="monter.html" class="active">МОНТАЖЁР</a>
+                <a href="zvukar.html">ЗВУКАРЬ</a>
+                <a href="animator.html">АНИМАТОР</a>
+                <a href="decorator.html">ДЕКОРАТОР</a>
+            </div>
+        </div>
+    </div>
+    
+    <div class="container">
+        <h1>🎬 МОНТАЖЁР: Техническая документация</h1>
+        <p>Профессиональный нелинейный видеоредактор для кинопроизводства</p>
+        
+        <div class="section" id="overview">
+            <h2><span class="emoji">🔍</span> Обзор инструмента</h2>
+            <div class="mermaid">
+                graph TD
+                A[Импорт медиа] --> B[Таймлайн]
+                B --> C[Редактирование]
+                C --> D[Эффекты]
+                D --> E[Рендеринг]
+                B --> F[Аудиодорожки]
+                C --> G[Цветокоррекция]
+            </div>
+            
+            <h3>📌 Ключевые возможности</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>⏱️ Многодорожечный таймлайн</h4>
+                    <ul>
+                        <li>Неограниченное количество видео/аудио дорожек</li>
+                        <li>Поддержка разрешений до 8K</li>
+                        <li>Продвинутое управление ключевыми кадрами</li>
+                        <li>Многокамерный монтаж (до 16 источников)</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🎚️ Профессиональные эффекты</h4>
+                    <ul>
+                        <li>Библиотека из 200+ переходов</li>
+                        <li>Цветокоррекция по ГОСТ Р 56934-2016</li>
+                        <li>Стабилизация изображения Warp Stabilizer</li>
+                        <li>Треккинг объектов и лиц</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🤖 ИИ-ассистент монтажа</h4>
+                    <ul>
+                        <li>Автомонтаж по сценарию (импорт из СЦЕНАРИСТА)</li>
+                        <li>Автосинхронизация аудио по волновым формам</li>
+                        <li>Умное кадрирование для социальных сетей</li>
+                        <li>Автоматическое создание субтитров</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        
+        <div class="section" id="architecture">
+            <h2><span class="emoji">🏗️</span> Архитектура системы</h2>
+            <div class="mermaid">
+                graph TD
+                A[Ядро МОНТАЖЁРА] --> B[Модуль таймлайна]
+                A --> C[Модуль эффектов]
+                A --> D[Модуль рендеринга]
+                A --> E[Нейросетевой модуль]
+                A --> F[Аудиомодуль]
+                A --> G[Цветовой движок]
+                
+                B --> H[Управление клипами]
+                C --> I[Видеоэффекты]
+                D --> J[Аппаратное ускорение]
+                E --> K[Хронос-Вижн]
+                F --> L[Синхронизация]
+                G --> M[Обработка HDR]
+            </div>
+
+        <div class="section" id="data">
+            <h2><span class="emoji">💾</span> Модель данных</h2>
+            <h3>📝 Формат проекта (.hpvideo)</h3>
+            <div class="code-block">
+{
+  "version": "2.1",
+  "metadata": {
+    "title": "Проект",
+    "resolution": "3840x2160",
+    "frameRate": 25,
+    "colorSpace": "Rec.709"
+  },
+  "timeline": {
+    "tracks": [
+      {
+        "id": "v1",
+        "type": "video",
+        "clips": [
+          {
+            "id": "clip1",
+            "path": "/media/video1.mp4",
+            "in": 0.0,
+            "out": 10.5,
+            "start": 5.0,
+            "effects": [
+              {
+                "type": "color_correction",
+                "settings": {"exposure": 0.2, "contrast": 1.1}
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "renderSettings": {
+    "format": "MP4",
+    "codec": "H.265",
+    "bitrate": "50Mbps",
+    "resolution": "1920x1080"
+  }
+}
+            </div>
+            
+            <h3>🔗 Система элементов</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>🎞️ Видеоклипы</h4>
+                    <ul>
+                        <li>Поддержка форматов: MP4, MOV, AVI, R3D</li>
+                        <li>Метаданные: кодек, разрешение, частота кадров</li>
+                        <li>Прокси-версии для 4K/8K материалов</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🎵 Аудиодорожки</h4>
+                    <ul>
+                        <li>Многоканальный звук (до 7.1.4 Dolby Atmos)</li>
+                        <li>Автоматическая синхронизация дублей</li>
+                        <li>Форматы: WAV, FLAC, MP3</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🎚️ Эффекты</h4>
+                    <ul>
+                        <li>Параметрические настройки</li>
+                        <li>Ключевые кадры анимации</li>
+                        <li>Совместимость с VFX плагинами</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+            
+            <h3>📂 Структура проекта</h3>
+            <div class="module-structure">
+src/
+├── core/
+│   ├── VideoEngine.cpp         # Основной движок
+│   ├── ProjectManager.cpp      # Управление проектами
+│   └── ...
+├── modules/
+│   ├── timeline/               # Управление таймлайном
+│   │   ├── TrackManager.cpp
+│   │   ├── ClipModel.cpp
+│   │   └── ...
+│   ├── effects/                # Видеоэффекты
+│   │   ├── EffectLibrary.cpp
+│   │   ├── TransitionEngine.cpp
+│   │   └── ...
+│   ├── color/                  # Цветокоррекция
+│   │   ├── ColorGrading.cpp
+│   │   ├── ScopesManager.cpp
+│   │   └── ...
+│   ├── ai/                     # Нейросетевой модуль
+│   │   ├── ChronosVision.cpp
+│   │   ├── AutoEditor.cpp
+│   │   └── ...
+│   ├── audio/                  # Аудиообработка
+│   │   ├── AudioSync.cpp
+│   │   ├── Mixer.cpp
+│   │   └── ...
+│   ├── render/                 # Рендеринг
+│   │   ├── RenderEngine.cpp
+│   │   ├── ExportManager.cpp
+│   │   └── ...
+│   └── media/                  # Медиа управление
+│       ├── MediaManager.cpp
+│       ├── ProxyManager.cpp
+│       └── ...
+├── ui/                         # Интерфейс
+│   ├── TimelineWidget.cpp
+│   ├── PreviewWidget.cpp
+│   ├── EffectsPanel.cpp
+│   └── ...
+└── main.cpp                    # Точка входа
+            </div>
+            
+            <h3>🧱 Ключевые компоненты</h3>
+            <div class="code-block">
+class VideoClip {
+public:
+    QString path;
+    double duration;
+    QSize resolution;
+    int frameRate;
+    
+    void applyEffect(VideoEffect effect) {
+        // Применение эффекта к клипу
+        effectEngine->process(this, effect);
+    }
+    
+    void setInOutPoints(double in, double out) {
+        // Установка точек входа/выхода
+        if (in < 0) in = 0;
+        if (out > duration) out = duration;
+        this->inPoint = in;
+        this->outPoint = out;
+    }
+};
+
+class Timeline {
+private:
+    QList<Track> tracks;
+    double duration;
+    
+public:
+    void addTrack(Track track) {
+        tracks.append(track);
+        recalculateDuration();
+    }
+    
+    void renderTimeline(RenderSettings settings) {
+        // Рендеринг всей последовательности
+        RenderJob job(this, settings);
+        renderEngine->submitJob(job);
+    }
+    
+    bool autoSyncAudio() {
+        // Автоматическая синхронизация аудио
+        return AudioSyncEngine::syncTracks(tracks);
+    }
+};
+
+class ChronosVision {
+public:
+    AnalysisResult analyzeFootage(VideoClip clip) {
+        // Анализ видеоматериала
+        Tensor input = prepareInput(clip);
+        Tensor output = model->run(input);
+        return processOutput(output);
+    }
+    
+    void autoEdit(Project project) {
+        // Автоматический монтаж
+        AutoEditStrategy strategy = analyzeProject(project);
+        applyEditingStrategy(strategy);
+    }
+};
+            </div>
+        </div>
+        
+        <div class="section" id="data">
+            <h2><span class="emoji">💾</span> Модель данных</h2>
+            <div class="code-block">
+{
+  "version": "2.1",
+  "metadata": {
+    "title": "Проект",
+    "resolution": "3840x2160",
+    "frameRate": 25,
+    "colorSpace": "Rec.709"
+  },
+  "timeline": {
+    "tracks": [
+      {
+        "id": "v1",
+        "type": "video",
+        "clips": [
+          {
+            "id": "clip1",
+            "path": "/media/video1.mp4",
+            "in": 0.0,
+            "out": 10.5,
+            "start": 5.0,
+            "effects": [
+              {
+                "type": "color_correction",
+                "settings": {"exposure": 0.2, "contrast": 1.1}
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "a1",
+        "type": "audio",
+        "clips": [
+          {
+            "id": "audio1",
+            "path": "/media/sound.wav",
+            "in": 0.0,
+            "out": 15.0,
+            "start": 0.0
+          }
+        ]
+      }
+    ]
+  },
+  "renderSettings": {
+    "format": "MP4",
+    "codec": "H.265",
+    "bitrate": "50Mbps",
+    "resolution": "1920x1080"
+  }
+}
+            </div>
+        </div>
+        
+        <div class="section" id="ai">
+            <h2><span class="emoji">🤖</span> Нейросетевой модуль Хронос-Вижн</h2>
+            <div class="mermaid">
+                graph LR
+                A[Видеоматериал] --> B[Анализ контента]
+                B --> C[Хронос-Вижн]
+                C --> D[Автомонтаж]
+                C --> E[Стабилизация]
+                C --> F[Цветокоррекция]
+                C --> G[Обнаружение объектов]
+                D --> H[Результат]
+                E --> H
+                F --> H
+                G --> H
+            </div>
+            
+            <table>
+                <tr><th>Функция</th><th>Алгоритм</th><th>Точность</th></tr>
+                <tr><td>Автомонтаж</td><td>Transformer + LSTM</td><td>92%</td></tr>
+                <tr><td>Стабилизация</td><td>Optical Flow CNN</td><td>95%</td></tr>
+                <tr><td>Цветокоррекция</td><td>GAN</td><td>89%</td></tr>
+                <tr><td>Синхронизация</td><td>Audio-Visual Embeddings</td><td>97%</td></tr>
+            </table>
+        </div>
+
+        <div class="section" id="ui">
+            <h2><span class="emoji">💻</span> Пользовательский интерфейс</h2>
+            
+            <div class="mermaid">
+flowchart TD
+    A[Главное окно] --> B[Плеер предпросмотра]
+    A --> C[Таймлайн]
+    A --> D[Библиотека медиа]
+    A --> E[Инспектор эффектов]
+    A --> F[Панель инструментов]
+    
+    C --> G[Видеодорожки]
+    C --> H[Аудиодорожки]
+    C --> I[Эффекты]
+    E --> J[Параметры эффектов]
+    E --> K[Кривые анимации]
+    F --> L[Инструменты монтажа]
+            </div>
+            
+            <h3>🎛️ Основные компоненты</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>⏱️ Таймлайн</h4>
+                    <ul>
+                        <li>Неограниченное количество дорожек</li>
+                        <li>Группировка дорожек</li>
+                        <li>Маркеры и аннотации</li>
+                        <li>Масштабирование от кадров до часов</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>📺 Плеер предпросмотра</h4>
+                    <ul>
+                        <li>Поддержка HDR/4K/8K</li>
+                        <li>Векторные осциллограммы</li>
+                        <li>Режимы отображения: 100%, 50%, Fit</li>
+                        <li>Сравнение дублей</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>📊 Инспектор эффектов</h4>
+                    <ul>
+                        <li>Графические кривые параметров</li>
+                        <li>Ключевые кадры с интерполяцией</li>
+                        <li>Предустановки эффектов</li>
+                        <li>История изменений</li>
+                    </ul>
+                </div>
+            </div>
+            
+            <h3>🧪 Уникальные особенности</h3>
+            <div class="features-grid">
+                <div class="card">
+                    <h4>🎛️ Многокамерный монтаж</h4>
+                    <p>Автоматическая синхронизация до 16 источников видео по звуку или таймкоду</p>
+                </div>
+                <div class="card">
+                    <h4>🌈 Динамическая цветокоррекция</h4>
+                    <p>Инструменты коррекции цвета с поддержкой HDR и соответствием ГОСТ Р 56934-2016</p>
+                </div>
+                <div class="card">
+                    <h4>🔊 Аудиосинхронизация</h4>
+                    <p>Автоматическое выравнивание звука по волновым формам с точностью до 1 мс</p>
+                </div>
+                <div class="card">
+                    <h4>📊 Диспетчер прокси</h4>
+                    <p>Автоматическое создание и управление прокси-файлами для работы с 8K материалами</p>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 6. Интеграция (ДОБАВЛЕНО) -->
+        <div class="section" id="integration">
+            <h2><span class="emoji">🔗</span> Интеграция</h2>
+            
+            <div class="mermaid">
+graph LR
+    A[МОНТАЖЁР] -->|XML Timeline| B[СЦЕНАРИСТ]
+    A -->|Render Queue| C[Кластер рендеринга]
+    A -->|Color Data| D[ЖИВОПИСЕЦ]
+    A -->|Audio Mix| E[ЗВУКАРЬ]
+    A -->|3D Assets| F[ДЕКОРАТОР]
+    A -->|Character Animation| G[АНИМАТОР]
+            </div>
+            
+            <h3>🔄 Форматы экспорта</h3>
+            <table>
+                <tr>
+                    <th>Формат</th>
+                    <th>Назначение</th>
+                    <th>Поддержка</th>
+                </tr>
+                <tr>
+                    <td>HVP (ХудПром Video Project)</td>
+                    <td>Архив проекта со всеми медиа</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>XML Timeline</td>
+                    <td>Обмен монтажными решениями</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>EDL</td>
+                    <td>Совместимость с legacy-системами</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>AAF</td>
+                    <td>Профессиональный обмен проектами</td>
+                    <td>✅ Частичная</td>
+                </tr>
+                <tr>
+                    <td>MP4/H.265</td>
+                    <td>Просмотрные копии</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>ProRes/DNxHD</td>
+                    <td>Промежуточный рендеринг</td>
+                    <td>✅ Полная</td>
+                </tr>
+            </table>
+            
+            <h3>🧩 Пример интеграции с ЗВУКАРЕМ</h3>
+            <div class="code-block">
+// Экспорт аудиодорожек для финального сведения
+void exportAudioForMixing(Project project) {
+    // Создание микса для ЗВУКАРЯ
+    AudioMix mix;
+    
+    foreach(Track track in project.audioTracks()) {
+        AudioExportSettings settings;
+        settings.format = AudioFormat::WAV_24BIT;
+        settings.sampleRate = 48000;
+        
+        // Экспорт каждой дорожки отдельно
+        mix.addTrack(track.export(settings));
+    }
+    
+    // Экспорт метаданных
+    mix.setMetadata(project.metadata());
+    mix.setTimecode(project.timecodeStart());
+    
+    // Сохранение в формате HAP (ХудПром Audio Project)
+    HAPExporter exporter;
+    exporter.exportMix(mix, "audio_mix.hap");
+}
+            </div>
+        </div>
+        
+        <div class="prompt-box">
+    <h3>🧠 Промпт для LLM-разработчика</h3>
+    <p>Разработай профессиональную систему нелинейного видеомонтажа со следующими характеристиками:</p>
+    <ul>
+        <li>Модульная архитектура: ядро + плагины эффектов/импорта/экспорта</li>
+        <li>Поддержка форматов 4K/8K с аппаратным ускорением</li>
+        <li>Интеграция нейросетевых модулей для автоматизации задач</li>
+        <li>Полное соответствие ГОСТ Р 56934-2016 для профессионального видео</li>
+        <li>Система кеширования прокси для работы с тяжелыми материалами</li>
+    </ul>
+    <p>Архитектура системы должна включать:</p>
+    <div class="module-structure">
+src/
+├── core/                  # Ядро приложения
+│   ├── TimelineEngine.cpp # Движок таймлайна
+│   ├── ProjectManager.cpp # Управление проектами
+│   └── ...
+├── modules/
+│   ├── media/             # Работа с медиа
+│   │   ├── VideoDecoder.cpp
+│   │   ├── AudioProcessor.cpp
+│   │   └── ...
+│   ├── effects/           # Видеоэффекты
+│   │   ├── EffectLibrary.cpp
+│   │   ├── TransitionEngine.cpp
+│   │   └── ...
+│   ├── color/             # Цветокоррекция
+│   │   ├── ColorGrading.cpp
+│   │   ├── ScopesManager.cpp
+│   │   └── ...
+│   ├── ai/                # Нейросетевые модули
+│   │   ├── AutoEditor.cpp
+│   │   ├── Stabilization.cpp
+│   │   └── ...
+│   ├── export/            # Система экспорта
+│   │   ├── RenderEngine.cpp
+│   │   ├── FormatEncoders.cpp
+│   │   └── ...
+│   └── integration/       # Интеграция с другими инструментами
+│       ├── ScenaristImporter.cpp
+│       ├── PainterIntegration.cpp
+│       └── ...
+├── ui/                    # Пользовательский интерфейс
+│   ├── TimelineWidget.cpp
+│   ├── PreviewWidget.cpp
+│   ├── EffectsPanel.cpp
+│   └── ...
+└── main.cpp               # Точка входа
+    </div>
+    <p>Требования к реализации:</p>
+    <ol>
+        <li>Использовать C++17/Qt 6 для кроссплатформенности</li>
+        <li>Реализовать безопасное многопоточное выполнение рендеринга</li>
+        <li>Обеспечить поддержку GPU-ускорения через Vulkan API</li>
+        <li>Спроектировать формат проектов с криптографической защитой</li>
+        <li>Реализовать механизм автосохранения и контроля версий</li>
+        <li>Обеспечить обработку видео с задержкой менее 1 кадра</li>
+    </ol>
+</div>
+        
+        <footer>
+            <p>ХудПром - МОНТАЖЁР: Техническая документация, версия 2.1</p>
+            <p>© 2025 ХудПром. Профессиональные инструменты для профессионалов кино.</p>
+        </footer>
+    </div>
+</body>
+</html>

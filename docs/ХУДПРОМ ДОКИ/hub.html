@@ -1,0 +1,771 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Кластер: Центр управления</title>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@10.6.1/dist/mermaid.min.js"></script>
+    <script>
+        mermaid.initialize({ 
+            startOnLoad: true,
+            theme: 'dark',
+            securityLevel: 'loose'
+        });
+    </script>
+    <style>
+        :root {
+            --accent: #2196F3; /* Синий для Кластера */
+            --primary: #2a2a3a;
+            --secondary: #3a3a5a;
+            --text: #e0e0e0;
+            --background: #1e1e2e;
+            --card: #2d2d3e;
+            --header-height: 70px;
+        }
+        
+        /* Общие стили из главной страницы */
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background);
+            color: var(--text);
+            line-height: 1.8;
+            padding: 20px;
+            background: linear-gradient(135deg, var(--background) 0%, var(--primary) 100%);
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding-top: var(--header-height);
+        }
+        
+        .tool-header {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            background: linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%);
+            padding: 15px 0;
+            z-index: 1000;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border-bottom: 2px solid var(--accent);
+        }
+        
+        .tool-header-content {
+            max-width: 1200px;
+            margin: 0 auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0 20px;
+        }
+        
+        .tool-title {
+            color: var(--accent);
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        .tool-title .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        .nav-links {
+            display: flex;
+            gap: 15px;
+            flex-wrap: wrap;
+        }
+        
+        .nav-links a {
+            color: #a0a0c0;
+            text-decoration: none;
+            font-weight: 500;
+            transition: all 0.3s;
+            padding: 5px 10px;
+            border-radius: 5px;
+        }
+        
+        .nav-links a:hover {
+            color: var(--accent);
+            background: rgba(255,255,255,0.1);
+        }
+        
+        .nav-links a.active {
+            background: var(--secondary);
+            color: var(--accent);
+        }
+        
+        h1 {
+            color: var(--accent);
+            font-size: 2.8rem;
+            margin-bottom: 20px;
+            text-shadow: 0 0 10px rgba(33, 150, 243, 0.3);
+        }
+        
+        h2 {
+            color: var(--accent);
+            padding-bottom: 15px;
+            margin: 40px 0 25px;
+            font-size: 2.2rem;
+            display: flex;
+            align-items: center;
+            border-bottom: 1px solid #444;
+        }
+        
+        h2 .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        h3 {
+            color: #90caf9;
+            margin: 30px 0 20px;
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        h3 .emoji {
+            margin-right: 10px;
+        }
+        
+        h4 {
+            color: #64b5f6;
+            margin: 25px 0 15px;
+            font-size: 1.4rem;
+        }
+        
+        p {
+            margin: 18px 0;
+            line-height: 1.8;
+            font-size: 1.1rem;
+        }
+        
+        ul, ol {
+            padding-left: 30px;
+            margin: 18px 0;
+        }
+        
+        li {
+            margin: 14px 0;
+            position: relative;
+            font-size: 1.1rem;
+        }
+        
+        .code-block {
+            background-color: #1a1a2a;
+            border-left: 4px solid var(--accent);
+            padding: 20px;
+            margin: 25px 0;
+            border-radius: 0 5px 5px 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 1rem;
+            white-space: pre-wrap;
+            line-height: 1.6;
+        }
+        
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: 25px;
+            margin: 25px 0;
+        }
+        
+        .card {
+            background-color: var(--card);
+            border-radius: 8px;
+            padding: 25px;
+            border: 1px solid #444;
+            transition: transform 0.3s, box-shadow 0.3s;
+        }
+        
+        .card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.4);
+            border-color: var(--accent);
+        }
+        
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 30px 0;
+            font-size: 1.05rem;
+        }
+        
+        th, td {
+            border: 1px solid #444;
+            padding: 15px;
+            text-align: left;
+        }
+        
+        th {
+            background-color: var(--primary);
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .mermaid {
+            background-color: #1a1a2a;
+            padding: 25px;
+            margin: 30px 0;
+            border-radius: 5px;
+            text-align: center;
+            overflow: auto;
+        }
+        
+        .emoji {
+            font-size: 1.3rem;
+            margin-right: 8px;
+            vertical-align: middle;
+        }
+        
+        .section {
+            background-color: var(--card);
+            border-radius: 10px;
+            padding: 35px;
+            margin: 35px 0;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border: 1px solid #444;
+        }
+        
+        .module-structure {
+            background-color: #1a1a2a;
+            padding: 25px;
+            border-radius: 8px;
+            margin: 25px 0;
+            font-family: monospace;
+            line-height: 1.6;
+            overflow-x: auto;
+        }
+        
+        .prompt-box {
+            background: linear-gradient(135deg, #1a1a2a 0%, #2a2a3a 100%);
+            border: 1px solid var(--accent);
+            border-radius: 8px;
+            padding: 25px;
+            margin-top: 40px;
+        }
+        
+        .prompt-box h3 {
+            color: var(--accent);
+            border-bottom: 1px solid #444;
+            padding-bottom: 10px;
+        }
+        
+        .ascii-art {
+            font-family: monospace;
+            white-space: pre;
+            margin: 20px auto;
+            text-align: center;
+            font-size: 0.7rem;
+            line-height: 1.2;
+            color: #90caf9;
+        }
+        
+        footer {
+            text-align: center;
+            padding: 50px 0 30px;
+            color: #a0a0c0;
+            border-top: 1px solid #444;
+            margin-top: 50px;
+            font-size: 1.1rem;
+        }
+        
+        .highlight {
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .hub-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: 20px;
+            margin: 30px 0;
+        }
+        
+        .hub-card {
+            background: linear-gradient(135deg, var(--card) 0%, var(--primary) 100%);
+            border-radius: 10px;
+            padding: 25px;
+            text-align: center;
+            border: 1px solid #444;
+            transition: all 0.3s;
+        }
+        
+        .hub-card:hover {
+            transform: translateY(-5px);
+            border-color: var(--accent);
+            box-shadow: 0 10px 20px rgba(33, 150, 243, 0.2);
+        }
+        
+        .hub-card h3 {
+            color: var(--accent);
+            margin-top: 15px;
+        }
+        
+        @media (max-width: 768px) {
+            .grid, .hub-grid {
+                grid-template-columns: 1fr;
+            }
+            
+            .section {
+                padding: 25px;
+            }
+            
+            h1 {
+                font-size: 2.2rem;
+            }
+            
+            h2 {
+                font-size: 1.9rem;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="tool-header">
+        <div class="tool-header-content">
+            <div class="tool-title">
+                <span class="emoji">🚀</span> Кластер
+            </div>
+            <div class="nav-links">
+                <a href="index.html">Главная</a>
+                <a href="hub.html" class="active">Кластер</a>
+                <a href="scenarist.html">СЦЕНАРИСТ</a>
+                <a href="painter.html">ЖИВОПИСЕЦ</a>
+                <a href="monter.html">МОНТАЖЁР</a>
+                <a href="zvukar.html">ЗВУКАРЬ</a>
+                <a href="animator.html">АНИМАТОР</a>
+                <a href="decorator.html">ДЕКОРАТОР</a>
+            </div>
+        </div>
+    </div>
+    
+    <div class="container">
+        <h1>🚀 ХудПром Кластер: Центр управления экосистемой</h1>
+        <p>Единая точка управления обновлениями, плагинами и ресурсами для всего пакета</p>
+        
+        <div class="section">
+            <h2><span class="emoji">🔍</span> Обзор системы</h2>
+            
+            <div class="mermaid">
+                graph TD
+                A[ХудПром Кластер] --> B[Обновления]
+                A --> C[Плагины]
+                A --> D[Ресурсы]
+                A --> E[Утилиты]
+                A --> F[Хранилище]
+                
+                B --> G[Патчи безопасности]
+                B --> H[Функциональные обновления]
+                C --> I[Инструменты]
+                C --> J[Фильтры]
+                D --> K[Текстуры]
+                D --> L[Шрифты]
+                E --> M[Конвертеры]
+                E --> N[Оптимизаторы]
+                F --> O[Проекты]
+                F --> P[Настройки]
+            </div>
+            
+            <p><span class="highlight">ХудПром Кластер</span> — централизованная система для управления всеми аспектами экосистемы ХудПром. Это единственный компонент без нейросетевых модулей, выполняющий роль центра управления для всего пакета.</p>
+            
+            <h3>📌 Ключевые возможности</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>🔄 Централизованные обновления</h4>
+                    <ul>
+                        <li>Автоматическая проверка обновлений</li>
+                        <li>Дельта-патчи для экономии трафика</li>
+                        <li>История изменений и откат версий</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🧩 Менеджер расширений</h4>
+                    <ul>
+                        <li>Установка плагинов для всех инструментов</li>
+                        <li>Проверка совместимости версий</li>
+                        <li>Управление зависимостями</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>📦 Ресурсный центр</h4>
+                    <ul>
+                        <li>Библиотека текстур и материалов</li>
+                        <li>Коллекция шрифтов и элементов UI</li>
+                        <li>Готовые ассеты для проектов</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        
+        <div class="section">
+            <h2><span class="emoji">🏗️</span> Архитектура системы</h2>
+            
+            <div class="mermaid">
+                graph TD
+                A[Хаб-клиент] --> B[Локальное хранилище]
+                A --> C[Сервер обновлений]
+                A --> D[Репозиторий плагинов]
+                A --> E[Облачное хранилище]
+                
+                B --> F[Кэш обновлений]
+                B --> G[Установленные плагины]
+                C --> H[Распространение патчей]
+                D --> I[Каталог расширений]
+                E --> J[Пользовательские ресурсы]
+                
+                A --> K[Инструмент 1]
+                A --> L[Инструмент 2]
+                A --> M[Инструмент N]
+            </div>
+            
+            <h3>📂 Структура проекта</h3>
+            <div class="module-structure">
+src/
+├── core/                  # Ядро системы
+│   ├── HubCore.cpp        # Основная логика
+│   ├── UpdateManager.cpp  # Управление обновлениями
+│   ├── ConfigManager.cpp  # Управление конфигурацией
+│   └── ...
+├── modules/
+│   ├── plugin/            # Менеджер плагинов
+│   │   ├── PluginLoader.cpp
+│   │   ├── DependencyResolver.cpp
+│   │   ├── PluginSandbox.cpp
+│   │   └── ...
+│   ├── resource/          # Управление ресурсами
+│   │   ├── ResourceManager.cpp
+│   │   ├── AssetBrowser.cpp
+│   │   └── ...
+│   ├── security/          # Проверка безопасности
+│   │   ├── SignatureVerifier.cpp
+│   │   ├── SecurityAudit.cpp
+│   │   └── ...
+│   ├── storage/           # Локальное хранилище
+│   │   ├── LocalCache.cpp
+│   │   ├── ProjectStorage.cpp
+│   │   └── ...
+│   └── network/           # Сетевое взаимодействие
+│       ├── UpdateServer.cpp
+│       ├── CloudSync.cpp
+│       └── ...
+├── ui/                    # Пользовательский интерфейс
+│   ├── HubWindow.cpp
+│   ├── UpdateView.cpp
+│   ├── PluginBrowser.cpp
+│   ├── ResourceView.cpp
+│   └── ...
+└── main.cpp               # Точка входа
+            </div>
+            
+            <h3>🧱 Ключевые компоненты</h3>
+            <div class="code-block">
+class HubCore {
+private:
+    std::vector&lt;ToolIntegration&gt; tools;
+    UpdateManager updateManager;
+    PluginManager pluginManager;
+    ResourceManager resourceManager;
+    
+public:
+    void registerTool(ToolIntegration tool) {
+        tools.push_back(tool);
+        // Автоматическая проверка обновлений для инструмента
+        updateManager.checkForUpdates(tool);
+    }
+    
+    void installPlugin(PluginInfo plugin) {
+        // Проверка совместимости
+        CompatibilityReport report = pluginManager.checkCompatibility(plugin);
+        
+        if (!report.isCompatible) {
+            throw HubException("Плагин несовместим: " + report.message);
+        }
+        
+        // Установка в песочнице
+        pluginManager.install(plugin);
+        
+        // Интеграция с инструментами
+        for (auto& tool : tools) {
+            if (tool.supportsPlugin(plugin)) {
+                tool.integratePlugin(plugin);
+            }
+        }
+    }
+    
+    void applyUpdate(Update update) {
+        updateManager.downloadAndApply(update);
+    }
+};
+            </div>
+        </div>
+        
+        <div class="section">
+            <h2><span class="emoji">⚙️</span> Рабочие процессы</h2>
+            
+            <h3>🔄 Процесс обновления</h3>
+            <div class="mermaid">
+                sequenceDiagram
+                participant User
+                participant Hub
+                participant Server
+                
+                User->>Hub: Запускает проверку обновлений
+                Hub->>Server: Запрос доступных обновлений
+                Server-->>Hub: Список обновлений
+                Hub->>User: Показывает доступные обновления
+                User->>Hub: Выбирает обновления для установки
+                Hub->>Server: Запрос дельта-патчей
+                Server-->>Hub: Отправляет патчи
+                Hub->>Hub: Применяет обновления
+                Hub->>User: Уведомление об успешном обновлении
+            </div>
+            
+            <h3>🧩 Установка плагина</h3>
+            <div class="code-block">
+// Пример API для установки плагина
+void PluginManager::installPlugin(QString pluginId) {
+    // Проверка совместимости
+    CompatibilityReport report = checkCompatibility(pluginId);
+    
+    if (!report.isCompatible()) {
+        showWarning(report.message());
+        return;
+    }
+    
+    // Загрузка плагина из репозитория
+    Plugin plugin = repository().downloadPlugin(pluginId);
+    
+    // Проверка цифровой подписи
+    if (!verifySignature(plugin)) {
+        showError("Недействительная подпись плагина");
+        return;
+    }
+    
+    // Установка в песочнице
+    installInSandbox(plugin);
+    
+    // Регистрация в системе
+    registerPlugin(plugin);
+    
+    // Интеграция с инструментами
+    integrateWithTools(plugin);
+    
+    showSuccess("Плагин успешно установлен!");
+}
+            </div>
+        </div>
+        
+        <div class="section">
+            <h2><span class="emoji">🔗</span> Интеграция с инструментами</h2>
+            
+            <div class="mermaid">
+                graph LR
+                A[ХудПром Кластер] --> B[ЖИВОПИСЕЦ]
+                A --> C[СЦЕНАРИСТ]
+                A --> D[МОНТАЖЁР]
+                A --> E[ЗВУКАРЬ]
+                A --> F[АНИМАТОР]
+                A --> G[ДЕКОРАТОР]
+                
+                B --> H[Новые кисти]
+                C --> I[Шаблоны сценариев]
+                D --> J[Эффекты переходов]
+                E --> K[Аудиофильтры]
+                F --> L[Риги для анимации]
+                G --> M[3D модели]
+            </div>
+            
+            <h3>📦 Формат расширений</h3>
+            <div class="code-block">
+{
+  "plugin": {
+    "id": "watercolor-brushes",
+    "name": "Акварельные кисти",
+    "version": "1.2.0",
+    "targetTool": "ЖИВОПИСЕЦ",
+    "minHubVersion": "2.1.0",
+    "dependencies": ["core-brushes>=1.5.0"],
+    "files": [
+      "brushes/watercolor.json",
+      "textures/watercolor_01.png",
+      "textures/watercolor_02.png"
+    ],
+    "installScript": "install_watercolor.js",
+    "signature": "a1b2c3d4e5...",  // Цифровая подпись
+    "checksum": "sha256:9f86d081...",  // Контрольная сумма
+  }
+}
+            </div>
+            
+            <h3>🔒 Безопасность обновлений</h3>
+            <ul>
+                <li>Цифровая подпись всех пакетов ГОСТ Р 34.10-2012</li>
+                <li>Проверка хешей SHA-256</li>
+                <li>Сертификаты разработчиков</li>
+                <li>Песочница для установки плагинов</li>
+                <li>Автоматический аудит безопасности</li>
+            </ul>
+        </div>
+        
+        <div class="section">
+            <h2><span class="emoji">📱</span> Пользовательский интерфейс</h2>
+            
+            <div class="mermaid">
+                flowchart TD
+                A[Главное окно] --> B[Панель инструментов]
+                A --> C[Панель состояния]
+                B --> D[Обновления]
+                B --> E[Плагины]
+                B --> F[Ресурсы]
+                B --> G[Настройки]
+                
+                D --> H[Доступные обновления]
+                D --> I[История обновлений]
+                E --> J[Установленные плагины]
+                E --> K[Доступные плагины]
+                F --> L[Библиотека ресурсов]
+                F --> M[Импорт ресурсов]
+            </div>
+            
+            <h3>🎛️ Основные компоненты интерфейса</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>🔄 Панель обновлений</h4>
+                    <ul>
+                        <li>Список доступных обновлений</li>
+                        <li>Статус текущей версии</li>
+                        <li>История изменений</li>
+                        <li>Настройки автообновления</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🧩 Браузер плагинов</h4>
+                    <ul>
+                        <li>Каталог доступных расширений</li>
+                        <li>Фильтры по категориям и совместимости</li>
+                        <li>Управление установленными плагинами</li>
+                        <li>Система оценок и отзывов</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>📦 Менеджер ресурсов</h4>
+                    <ul>
+                        <li>Библиотека текстур и материалов</li>
+                        <li>Коллекция 3D-моделей</li>
+                        <li>Шаблоны проектов</li>
+                        <li>Инструменты импорта/экспорта</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        
+        <div class="section">
+            <h2><span class="emoji">📡</span> Сетевая инфраструктура</h2>
+            
+            <div class="mermaid">
+                graph TB
+                A[Клиент Хаб] --> B[Региональный CDN]
+                B --> C[Центральный сервер обновлений]
+                C --> D[Репозиторий плагинов]
+                C --> E[Хранилище ресурсов]
+                
+                F[Корпоративный сервер] --> G[Локальное зеркало]
+                G --> H[Кэш обновлений]
+                G --> I[Локальный репозиторий]
+                
+                A --> F[Для корпоративных клиентов]
+            </div>
+            
+            <h3>🌐 Топология сети</h3>
+            <div class="ascii-art">
+                          +---------------------+
+                          | Центральный сервер |
+                          +---------+---------+
+                                    |
+                +-------------------v-------------------+
+                |                 CDN                  |
+                +--+-------------------------------+----+
+                   |                               |
+        +----------v---------+         +-----------v---------+
+        |   Европейский узел |         |   Азиатский узел    |
+        +----------+---------+         +-----------+---------+
+                   |                               |
+        +----------v---------+         +-----------v---------+
+        |  Клиенты (Россия)  |         | Клиенты (СНГ/Азия)  |
+        +---------------------+         +---------------------+
+            </div>
+            
+            <h3>⚙️ Оффлайн-режим</h3>
+            <ul>
+                <li>Полная работа без интернета</li>
+                <li>Локальный кэш обновлений и ресурсов</li>
+                <li>Импорт обновлений с USB-носителей</li>
+                <li>Создание оффлайн-репозиториев</li>
+            </ul>
+        </div>
+        
+        <div class="prompt-box">
+            <h3>🧠 Промпт для LLM-разработчика</h3>
+            <p>Разработай модульную систему управления плагинами для ХудПром Кластер со следующими характеристиками:</p>
+            <ul>
+                <li>Поддержка семантического версионирования (semver)</li>
+                <li>Автоматическое разрешение зависимостей</li>
+                <li>Песочница для исполнения плагинов с изоляцией</li>
+                <li>Механизм горячей перезагрузки плагинов</li>
+                <li>API для взаимодействия с основными приложениями</li>
+                <li>Система цифровой подписи и проверки целостности</li>
+            </ul>
+            <p>Код должен быть максимально модульным, с разделением на:</p>
+            <div class="module-structure">
+src/
+├── core/                 # Ядро системы
+│   ├── HubCore.cpp
+│   └── HubCore.h
+├── plugin-manager/       # Менеджер плагинов
+│   ├── PluginLoader.cpp
+│   ├── PluginRegistry.cpp
+│   └── ...
+├── dependency-resolver/  # Разрешение зависимостей
+│   ├── DependencyGraph.cpp
+│   ├── VersionResolver.cpp
+│   └── ...
+├── sandbox/              # Песочница исполнения
+│   ├── PluginSandbox.cpp
+│   ├── SecurityPolicy.cpp
+│   └── ...
+├── api/                  # Системное API
+│   ├── ToolIntegrationAPI.cpp
+│   ├── ResourceAPI.cpp
+│   └── ...
+└── network/              # Сетевое взаимодействие
+    ├── PluginRepository.cpp
+    └── UpdateChecker.cpp
+            </div>
+            <p>Требования к реализации:</p>
+            <ol>
+                <li>Использовать C++17 и CMake для сборки</li>
+                <li>Минимизировать зависимости от внешних библиотек</li>
+                <li>Обеспечить кроссплатформенность (Windows/Linux)</li>
+                <li>Реализовать механизм изоляции с использованием namespace (Linux) и job objects (Windows)</li>
+                <li>Поддержка плагинов на C++ и Python через FFI</li>
+            </ol>
+        </div>
+        
+        <footer>
+            <p>ХудПром Кластер: Центр управления экосистемой, версия 2.1</p>
+            <p>© 2025 ХудПром. Единая точка контроля для ваших творческих инструментов.</p>
+        </footer>
+    </div>
+</body>
+</html>

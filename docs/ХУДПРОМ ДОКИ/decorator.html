@@ -1,0 +1,895 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ХудПром - ДЕКОРАТОР: Техническая документация</title>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@10.6.1/dist/mermaid.min.js"></script>
+    <script>
+        mermaid.initialize({startOnLoad:true, theme:'dark'});
+    </script>
+    <style>
+        :root {
+            --accent: #795548;
+            --primary: #2a2a3a;
+            --secondary: #3a3a5a;
+            --text: #e0e0e0;
+            --background: #1e1e2e;
+            --card: #2d2d3e;
+            --header-height: 70px;
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background);
+            color: var(--text);
+            line-height: 1.8;
+            padding: 20px;
+            background: linear-gradient(135deg, var(--background) 0%, var(--primary) 100%);
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding-top: var(--header-height);
+        }
+        
+        .tool-header {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            background: linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%);
+            padding: 15px 0;
+            z-index: 1000;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border-bottom: 2px solid var(--accent);
+        }
+        
+        .tool-header-content {
+            max-width: 1200px;
+            margin: 0 auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0 20px;
+        }
+        
+        .tool-title {
+            color: var(--accent);
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        .tool-title .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        .nav-links {
+            display: flex;
+            gap: 15px;
+            flex-wrap: wrap;
+        }
+        
+        .nav-links a {
+            color: #a0a0c0;
+            text-decoration: none;
+            font-weight: 500;
+            transition: all 0.3s;
+            padding: 5px 10px;
+            border-radius: 5px;
+        }
+        
+        .nav-links a:hover {
+            color: var(--accent);
+            background: rgba(255,255,255,0.1);
+        }
+        
+        .nav-links a.active {
+            background: var(--secondary);
+            color: var(--accent);
+        }
+        
+        h1 {
+            color: var(--accent);
+            font-size: 2.8rem;
+            margin-bottom: 20px;
+            text-shadow: 0 0 10px rgba(100, 181, 246, 0.3);
+        }
+        
+        h2 {
+            color: var(--accent);
+            padding-bottom: 15px;
+            margin: 40px 0 25px;
+            font-size: 2.2rem;
+            display: flex;
+            align-items: center;
+            border-bottom: 1px solid #444;
+        }
+        
+        h2 .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        h3 {
+            color: #90caf9;
+            margin: 30px 0 20px;
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        h3 .emoji {
+            margin-right: 10px;
+        }
+        
+        h4 {
+            color: #64b5f6;
+            margin: 25px 0 15px;
+            font-size: 1.4rem;
+        }
+        
+        p {
+            margin: 18px 0;
+            line-height: 1.8;
+            font-size: 1.1rem;
+        }
+        
+        ul, ol {
+            padding-left: 30px;
+            margin: 18px 0;
+        }
+        
+        li {
+            margin: 14px 0;
+            position: relative;
+            font-size: 1.1rem;
+        }
+        
+        .code-block {
+            background-color: #1a1a2a;
+            border-left: 4px solid var(--accent);
+            padding: 20px;
+            margin: 25px 0;
+            border-radius: 0 5px 5px 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 1rem;
+            white-space: pre-wrap;
+            line-height: 1.6;
+        }
+        
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: 25px;
+            margin: 25px 0;
+        }
+        
+        .card {
+            background-color: var(--card);
+            border-radius: 8px;
+            padding: 25px;
+            border: 1px solid #444;
+            transition: transform 0.3s, box-shadow 0.3s;
+        }
+        
+        .card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.4);
+            border-color: var(--accent);
+        }
+        
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 30px 0;
+            font-size: 1.05rem;
+        }
+        
+        th, td {
+            border: 1px solid #444;
+            padding: 15px;
+            text-align: left;
+        }
+        
+        th {
+            background-color: var(--primary);
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .mermaid {
+            background-color: #1a1a2a;
+            padding: 25px;
+            margin: 30px 0;
+            border-radius: 5px;
+            text-align: center;
+            overflow: auto;
+        }
+        
+        .emoji {
+            font-size: 1.3rem;
+            margin-right: 8px;
+            vertical-align: middle;
+        }
+        
+        .section {
+            background-color: var(--card);
+            border-radius: 10px;
+            padding: 35px;
+            margin: 35px 0;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border: 1px solid #444;
+        }
+        
+        .module-structure {
+            background-color: #1a1a2a;
+            padding: 25px;
+            border-radius: 8px;
+            margin: 25px 0;
+            font-family: monospace;
+            line-height: 1.6;
+            overflow-x: auto;
+        }
+        
+        .prompt-box {
+            background: linear-gradient(135deg, #1a1a2a 0%, #2a2a3a 100%);
+            border: 1px solid var(--accent);
+            border-radius: 8px;
+            padding: 25px;
+            margin-top: 40px;
+        }
+        
+        .prompt-box h3 {
+            color: var(--accent);
+            border-bottom: 1px solid #444;
+            padding-bottom: 10px;
+        }
+        
+        .ascii-art {
+            font-family: monospace;
+            white-space: pre;
+            margin: 20px auto;
+            text-align: center;
+            font-size: 0.7rem;
+            line-height: 1.2;
+            color: #90caf9;
+        }
+        
+        footer {
+            text-align: center;
+            padding: 50px 0 30px;
+            color: #a0a0c0;
+            border-top: 1px solid #444;
+            margin-top: 50px;
+            font-size: 1.1rem;
+        }
+        
+        .highlight {
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .package-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(450px, 1fr));
+            gap: 25px;
+        }
+        
+        .hub-card {
+            background: linear-gradient(135deg, var(--card) 0%, var(--primary) 100%);
+            border-radius: 10px;
+            padding: 30px;
+            text-align: center;
+            border: 1px solid var(--accent);
+            transition: all 0.3s;
+        }
+        
+        .hub-card:hover {
+            transform: scale(1.03);
+            box-shadow: 0 0 20px rgba(100, 181, 246, 0.3);
+        }
+        
+        .hub-card h3 {
+            color: var(--accent);
+            margin-top: 15px;
+        }
+        
+        @media (max-width: 768px) {
+            .grid, .package-grid {
+                grid-template-columns: 1fr;
+            }
+            
+            .section {
+                padding: 25px;
+            }
+            
+            h1 {
+                font-size: 2.2rem;
+            }
+            
+            h2 {
+                font-size: 1.9rem;
+            }
+            
+            .tool-header-content {
+                flex-direction: column;
+                gap: 15px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="tool-header">
+        <div class="tool-header-content">
+            <div class="tool-title"><span class="emoji">🏛️</span> ДЕКОРАТОР</div>
+            <div class="nav-links">
+                <a href="index.html">Главная</a>
+                <a href="hub.html">Кластер</a>
+                <a href="scenarist.html">СЦЕНАРИСТ</a>
+                <a href="painter.html">ЖИВОПИСЕЦ</a>
+                <a href="monter.html">МОНТАЖЁР</a>
+                <a href="zvukar.html">ЗВУКАРЬ</a>
+                <a href="animator.html">АНИМАТОР</a>
+                <a href="decorator.html" class="active">ДЕКОРАТОР</a>
+            </div>
+        </div>
+    </div>
+    
+    <div class="container">
+        <h1>🏛️ ДЕКОРАТОР: Техническая документация</h1>
+        <p>Профессиональный инструмент для 3D моделирования, скульптинга и сценографии</p>
+        
+        <!-- 1. Обзор инструмента -->
+        <div class="section" id="overview">
+            <h2><span class="emoji">🔍</span> Обзор инструмента</h2>
+            <div class="mermaid">
+                graph TD
+                A[Создание сцены] --> B[Моделирование]
+                B --> C[Текстурирование]
+                C --> D[Освещение]
+                D --> E[Рендеринг]
+                E --> F[Экспорт]
+                A --> G[Скульптинг]
+                B --> H[Анимация]
+                C --> I[Шейдеры]
+            </div>
+            
+            <h3>📌 Ключевые возможности</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>🔄 Полигональное моделирование</h4>
+                    <ul>
+                        <li>Полный набор инструментов: экструзия, скос, петли</li>
+                        <li>NURBS и SubD поверхности</li>
+                        <li>Параметрические примитивы</li>
+                        <li>Ретопология и оптимизация сеток</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🧱 Скульптинг и детализация</h4>
+                    <ul>
+                        <li>Динамический тесселяйшн</li>
+                        <li>20+ скульптурных кистей</li>
+                        <li>Многослойный деталинг</li>
+                        <li>Авторетопология</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🎨 Материалы и рендеринг</h4>
+                    <ul>
+                        <li>Физически корректный рендеринг (PBR)</li>
+                        <li>Нодовая система шейдеров</li>
+                        <li>Трассировка лучей в реальном времени</li>
+                        <li>Поддержка OpenPBR и MDL</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 2. Архитектура системы -->
+        <div class="section" id="architecture">
+            <h2><span class="emoji">🏗️</span> Архитектура системы</h2>
+            <div class="mermaid">
+                graph TD
+                A[Ядро ДЕКОРАТОРА] --> B[Геометрический движок]
+                A --> C[Рендер-движок]
+                A --> D[Физический движок]
+                A --> E[Нейросетевой модуль]
+                A --> F[Анимационная система]
+                
+                B --> G[Моделирование]
+                B --> H[Скульптинг]
+                C --> I[Path Tracing]
+                C --> J[Realtime]
+                D --> K[Динамика]
+                D --> L[Симуляция]
+                E --> M[Объём-Генератор]
+                F --> N[Риггинг]
+            </div>
+            
+            <h3>📂 Структура проекта</h3>
+            <div class="module-structure">
+src/
+├── core/
+│   ├── SceneEngine.cpp       # Управление сценой
+│   ├── ObjectSystem.cpp      # Иерархия объектов
+│   └── ...
+├── modules/
+│   ├── modeling/             # Полигональное моделирование
+│   │   ├── MeshOps.cpp
+│   │   ├── Retopology.cpp
+│   │   └── ...
+│   ├── sculpting/            # Цифровой скульптинг
+│   │   ├── SculptCore.cpp
+│   │   ├── BrushSystem.cpp
+│   │   └── ...
+│   ├── materials/            # Материалы и текстуры
+│   │   ├── PBRSystem.cpp
+│   │   ├── ShaderGraph.cpp
+│   │   └── ...
+│   ├── lighting/             # Освещение
+│   │   ├── LightSystem.cpp
+│   │   ├── HDRI.cpp
+│   │   └── ...
+│   ├── rendering/            # Рендеринг
+│   │   ├── RenderEngine.cpp
+│   │   ├── Viewport.cpp
+│   │   └── ...
+│   ├── physics/              # Физика и симуляция
+│   │   ├── PhysicsEngine.cpp
+│   │   ├── ClothSim.cpp
+│   │   └── ...
+│   ├── animation/            # Анимация
+│   │   ├── RiggingSystem.cpp
+│   │   ├── KeyframeAnim.cpp
+│   │   └── ...
+│   ├── ai/                   # Нейросетевые инструменты
+│   │   ├── VolumeGenerator.cpp
+│   │   ├── TextureSynthesis.cpp
+│   │   └── ...
+│   └── fx/                   # Визуальные эффекты
+│       ├── ParticleSystem.cpp
+│       ├── FluidSim.cpp
+│       └── ...
+├── ui/                       # Интерфейс
+│   ├── Viewport3D.cpp
+│   ├── MaterialEditor.cpp
+│   ├── Outliner.cpp
+│   └── ...
+└── main.cpp                  # Точка входа
+            </div>
+            
+            <h3>🧱 Ключевые компоненты</h3>
+            <div class="code-block">
+class Mesh {
+public:
+    std::vector<Vertex> vertices;
+    std::vector<Face> faces;
+    Material material;
+    
+    void applyTransform(Matrix4 transform) {
+        for (auto& vertex : vertices) {
+            vertex.position = transform * vertex.position;
+        }
+    }
+    
+    void subdivide(int levels) {
+        // Реализация алгоритма Catmull-Clark
+        CatmullClarkSubdivider::subdivide(this, levels);
+    }
+};
+
+class Scene {
+public:
+    std::vector<Object> objects;
+    Camera camera;
+    Environment environment;
+    
+    void render(RenderSettings settings) {
+        RenderJob job(this, settings);
+        renderEngine->submit(job);
+    }
+    
+    Object* findObjectByName(const std::string& name) {
+        for (auto& obj : objects) {
+            if (obj.name == name) return &obj;
+        }
+        return nullptr;
+    }
+};
+
+class VolumeGenerator {
+public:
+    Mesh generateFromText(const std::string& prompt) {
+        // Генерация 3D модели по текстовому описанию
+        Tensor input = encodePrompt(prompt);
+        Tensor output = model->generate(input);
+        return decodeMesh(output);
+    }
+    
+    void optimizeMesh(Mesh& mesh) {
+        // Оптимизация топологии
+        mesh = Retopology::process(mesh);
+    }
+};
+            </div>
+        </div>
+        
+        <!-- 3. Модель данных -->
+        <div class="section" id="data">
+            <h2><span class="emoji">💾</span> Модель данных</h2>
+            <h3>📝 Формат файла проекта (.hp3d)</h3>
+            <div class="code-block">
+{
+  "version": "2.1",
+  "metadata": {
+    "title": "Архитектурная сцена",
+    "author": "Дизайнер",
+    "units": "meters",
+    "created": "2025-06-22T10:00:00Z"
+  },
+  "scene": {
+    "objects": [
+      {
+        "id": "obj1",
+        "name": "Здание",
+        "type": "mesh",
+        "transform": {
+          "position": [0, 0, 0],
+          "rotation": [0, 0, 0],
+          "scale": [1, 1, 1]
+        },
+        "geometry": {
+          "vertices": [[0,0,0], [5,0,0], [5,3,0], [0,3,0], ...],
+          "faces": [[0,1,2,3], ...],
+          "uvs": [[0,0], [1,0], [1,1], [0,1], ...],
+          "normals": [[0,0,1], ...]
+        },
+        "material": {
+          "name": "Кирпич",
+          "type": "PBR",
+          "albedo": [0.8, 0.4, 0.3],
+          "roughness": 0.7,
+          "metallic": 0.1,
+          "normal_map": "brick_normal.jpg"
+        }
+      },
+      {
+        "id": "obj2",
+        "name": "Камера",
+        "type": "camera",
+        "transform": {...},
+        "settings": {
+          "fov": 60,
+          "focus_distance": 10,
+          "aperture": 2.8
+        }
+      }
+    ],
+    "environment": {
+      "hdri": "city_night.hdr",
+      "intensity": 1.2
+    },
+    "render_settings": {
+      "resolution": [1920, 1080],
+      "samples": 1024,
+      "denoise": true
+    }
+  }
+}
+            </div>
+            
+            <h3>🔗 Система объектов</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>📦 Геометрические объекты</h4>
+                    <ul>
+                        <li>Меши (полигоны, NURBS, SubD)</li>
+                        <li>Кривые и поверхности</li>
+                        <li>Объемные данные (VDB)</li>
+                        <li>Текстовые объекты</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>💡 Источники освещения</h4>
+                    <ul>
+                        <li>Точечные, направленные, прожекторы</li>
+                        <li>HDRI окружение</li>
+                        <li>Физический свет (люмены)</li>
+                        <li>Измеренные IES профили</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🎭 Вспомогательные объекты</h4>
+                    <ul>
+                        <li>Камеры (перспектива/ортография)</li>
+                        <li>Пустышки и группы</li>
+                        <li>Системы частиц</li>
+                        <li>Силовые поля</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 4. Нейросетевой модуль -->
+        <div class="section" id="ai">
+            <h2><span class="emoji">🤖</span> Нейросетевой модуль Объём-Генератор</h2>
+            <div class="mermaid">
+                graph LR
+                A[Входные данные] --> B[Предобработка]
+                B --> C[Объём-Генератор]
+                C --> D[Генерация моделей]
+                C --> E[Синтез текстур]
+                C --> F[Оптимизация]
+                D --> G[Результат]
+                E --> G
+                F --> G
+            </div>
+            
+            <table>
+                <tr><th>Функция</th><th>Технология</th><th>Размер модели</th></tr>
+                <tr><td>Генерация по описанию</td><td>ShapeGAN-4</td><td>2.8 ГБ</td></tr>
+                <tr><td>Ретопология</td><td>MeshCNN</td><td>1.1 ГБ</td></tr>
+                <tr><td>Синтез текстур</td><td>CLIP+Diffusion</td><td>1.5 ГБ</td></tr>
+                <tr><td>АвтоUV развертка</td><td>U-Net</td><td>780 МБ</td></tr>
+            </table>
+            
+            <h3>🔧 Пример использования ИИ</h3>
+            <div class="code-block">
+// Генерация здания по описанию
+void generateBuilding(const std::string& description) {
+    VolumeGenerator generator;
+    Mesh building = generator.generateFromText(description);
+    
+    // Оптимизация топологии
+    generator.optimizeMesh(building);
+    
+    // Автоматическая UV развертка
+    UVUnwrapper::unwrap(building);
+    
+    // Генерация материалов
+    Material material = TextureSynthesizer::createMaterial("кирпичная стена");
+    building.material = material;
+    
+    // Добавление в сцену
+    scene.addObject(building);
+}
+            </div>
+        </div>
+        
+        <!-- 5. Пользовательский интерфейс -->
+        <div class="section" id="ui">
+            <h2><span class="emoji">💻</span> Пользовательский интерфейс</h2>
+            
+            <div class="mermaid">
+flowchart TD
+    A[Главное окно] --> B[3D вьюпорт]
+    A --> C[Аутлайнер]
+    A --> D[Редактор свойств]
+    A --> E[Шейдерный редактор]
+    A --> F[Панель инструментов]
+    
+    B --> G[Навигация в сцене]
+    B --> H[Режимы отображения]
+    C --> I[Иерархия объектов]
+    D --> J[Параметры объектов]
+    E --> K[Нодовые шейдеры]
+    F --> L[Инструменты моделирования]
+            </div>
+            
+            <h3>🎛️ Основные компоненты</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>👁️ 3D вьюпорт</h4>
+                    <ul>
+                        <li>Режимы: каркас, сплошной, материалы</li>
+                        <li>Навигация: орбита, панорамирование, зум</li>
+                        <li>Режимы рендеринга: Eevee, Cycles, Path Tracing</li>
+                        <li>Визуализация: нормали, UV, веса</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🗂️ Аутлайнер</h4>
+                    <ul>
+                        <li>Иерархический список объектов</li>
+                        <li>Группировка и слои</li>
+                        <li>Фильтрация по типам объектов</li>
+                        <li>Управление видимостью и выбором</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🎚️ Редактор свойств</h4>
+                    <ul>
+                        <li>Параметры трансформации</li>
+                        <li>Настройки геометрии</li>
+                        <li>Параметры материалов</li>
+                        <li>Физические свойства</li>
+                    </ul>
+                </div>
+            </div>
+            
+            <h3>🧪 Уникальные особенности</h3>
+            <div class="features-grid">
+                <div class="card">
+                    <h4>🌐 Нодовый шейдерный редактор</h4>
+                    <p>Визуальное программирование сложных материалов с поддержкой PBR и физических свойств</p>
+                </div>
+                <div class="card">
+                    <h4>🪄 Продвинутый скульптинг</h4>
+                    <p>Инструменты цифрового лепки с динамической топологией и многоуровневой детализацией</p>
+                </div>
+                <div class="card">
+                    <h4>⚡ Физический движок</h4>
+                    <p>Реалистичная симуляция тканей, жидкостей, волос и твердых тел в реальном времени</p>
+                </div>
+                <div class="card">
+                    <h4>🤖 ИИ-оптимизация</h4>
+                    <p>Автоматическая ретопология, генерация LOD и оптимизация сцен для игровых движков</p>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 6. Интеграция -->
+        <div class="section" id="integration">
+            <h2><span class="emoji">🔗</span> Интеграция</h2>
+            
+            <div class="mermaid">
+graph LR
+    A[ДЕКОРАТОР] -->|Экспорт моделей| B[АНИМАТОР]
+    A -->|Текстуры и материалы| C[ЖИВОПИСЕЦ]
+    A -->|3D сцены| D[МОНТАЖЁР]
+    A -->|Окружение| E[СЦЕНАРИСТ]
+    A -->|Аудио-реактивные объекты| F[ЗВУКАРЬ]
+            </div>
+            
+            <h3>🔄 Форматы экспорта</h3>
+            <table>
+                <tr>
+                    <th>Формат</th>
+                    <th>Назначение</th>
+                    <th>Поддержка</th>
+                </tr>
+                <tr>
+                    <td>HP3D (ХудПром 3D)</td>
+                    <td>Нативный формат со всеми данными</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>glTF 2.0</td>
+                    <td>Веб и современные движки</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>FBX</td>
+                    <td>Индустриальный стандарт</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>USD</td>
+                    <td>Композинг и большие сцены</td>
+                    <td>✅ Частичная</td>
+                </tr>
+                <tr>
+                    <td>OBJ</td>
+                    <td>Универсальный меш-формат</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>STL</td>
+                    <td>3D печать</td>
+                    <td>✅ Полная</td>
+                </tr>
+            </table>
+            
+            <h3>🧩 Пример интеграции с АНИМАТОРОМ</h3>
+            <div class="code-block">
+// Экспорт персонажа для анимации
+void exportCharacterForAnimation(const Character& character) {
+    // Экспорт геометрии
+    Mesh mesh = character.getMesh();
+    FBXExporter::exportMesh(mesh, "character.fbx");
+    
+    // Экспорт материалов
+    for (const auto& material : character.materials) {
+        MaterialExporter::exportPBRMaterial(material, "materials/");
+    }
+    
+    // Экспорт рига
+    Rig rig = character.getRig();
+    FBXExporter::exportRig(rig, "character_rig.fbx");
+    
+    // Экспорт метаданных
+    CharacterMetadata meta = character.getMetadata();
+    MetadataExporter::exportMetadata(meta, "character_meta.json");
+}
+            </div>
+        </div>
+        
+        <!-- 7. Промпт для LLM -->
+        <div class="prompt-box">
+            <h3>🧠 Промпт для LLM-разработчика</h3>
+            <p>Разработай профессиональную систему 3D-моделирования и сценографии со следующими характеристиками:</p>
+            <ul>
+                <li>Модульная архитектура с поддержкой полигонального моделирования, скульптинга и процедурной генерации</li>
+                <li>Физически корректный рендеринг с трассировкой лучей</li>
+                <li>Интегрированные нейросетевые инструменты для генерации и оптимизации контента</li>
+                <li>Полное соответствие ГОСТ Р 57755-2017 для компьютерной графики</li>
+                <li>Поддержка коллаборативной работы над проектами</li>
+            </ul>
+            <p>Архитектура системы должна включать:</p>
+            <div class="module-structure">
+src/
+├── core/                  # Ядро приложения
+│   ├── SceneEngine.cpp    # Движок сцены
+│   ├── ObjectSystem.cpp   # Управление объектами
+│   └── ...
+├── modules/
+│   ├── modeling/          # Моделирование
+│   │   ├── MeshOps.cpp
+│   │   ├── BooleanOps.cpp
+│   │   └── ...
+│   ├── sculpting/         # Скульптинг
+│   │   ├── SculptCore.cpp
+│   │   ├── DynamicTopology.cpp
+│   │   └── ...
+│   ├── materials/         # Материалы
+│   │   ├── PBRSystem.cpp
+│   │   ├── ShaderGraph.cpp
+│   │   └── ...
+│   ├── rendering/         # Рендеринг
+│   │   ├── RaytracingEngine.cpp
+│   │   ├── RealtimeRenderer.cpp
+│   │   └── ...
+│   ├── physics/           # Физика
+│   │   ├── PhysicsEngine.cpp
+│   │   ├── ClothSimulation.cpp
+│   │   └── ...
+│   ├── animation/         # Анимация
+│   │   ├── RiggingSystem.cpp
+│   │   ├── SkinDeformer.cpp
+│   │   └── ...
+│   ├── ai/                # Нейросетевые модули
+│   │   ├── ModelGenerator.cpp
+│   │   ├── TextureSynthesis.cpp
+│   │   └── ...
+│   └── fx/                # Визуальные эффекты
+│       ├── ParticleSystem.cpp
+│       ├── FluidSim.cpp
+│       └── ...
+├── ui/                    # Пользовательский интерфейс
+│   ├── Viewport3D.cpp
+│   ├── NodeEditor.cpp
+│   ├── Outliner.cpp
+│   └── ...
+└── main.cpp               # Точка входа
+            </div>
+            <p>Требования к реализации:</p>
+            <ol>
+                <li>Использовать C++17 с Vulkan API для рендеринга</li>
+                <li>Реализовать поддержку RTX-ускорения для трассировки лучей</li>
+                <li>Обеспечить многопоточную обработку сложных сцен</li>
+                <li>Разработать систему неразрушающего редактирования</li>
+                <li>Реализовать процедурную генерацию геометрии</li>
+                <li>Обеспечить экспорт в форматы ГОСТ Р 57755-2017</li>
+                <li>Поддержка VR-устройств для иммерсивного моделирования</li>
+            </ol>
+        </div>
+        
+        <footer>
+            <p>ХудПром - ДЕКОРАТОР: Техническая документация, версия 2.1</p>
+            <p>© 2025 ХудПром. Создание миров начинается здесь.</p>
+        </footer>
+    </div>
+</body>
+</html>

@@ -6,6 +6,7 @@ use std::fmt;
 use crate::assets::{MeshAsset, TextureAsset};
 use crate::ga::{GaError, Motor};
 use crate::material::PbrMaterialParams;
+use crate::ogon::{OgonDocument, OgonError, OgonMetadata, OgonNode, OgonValue, OGON_VERSION};
 use crate::particles::ParticleInstance;
 use crate::resource::ResourceHandle;
 use crate::shader::{SKINNED_MAX_INFLUENCES, SKINNED_MAX_JOINTS};
@@ -17,24 +18,6 @@ use crate::ui_core::UiDrawList;
 /// This matches the CPU pool ceiling (`particles::MAX_PARTICLES`) but is owned by the
 /// render contract so backends can validate without depending on simulation internals.
 pub const MAX_PARTICLE_BATCH_CAPACITY: usize = 65_536;
-
-/// Number of `f32` values per expanded particle vertex:
-/// center(3) + corner(2) + color(4) + params(3) = 12.
-pub(crate) const PARTICLE_VERTEX_FLOATS: usize = 12;
-/// Two triangles per billboard quad.
-pub(crate) const PARTICLE_VERTICES_PER_INSTANCE: usize = 6;
-/// Floats per particle instance in the expanded vertex buffer.
-pub(crate) const PARTICLE_INSTANCE_FLOATS: usize =
-    PARTICLE_VERTEX_FLOATS * PARTICLE_VERTICES_PER_INSTANCE;
-/// Quad corners in local billboard space, two triangles.
-pub(crate) const PARTICLE_CORNERS: [[f32; 2]; 6] = [
-    [-1.0, -1.0],
-    [1.0, -1.0],
-    [1.0, 1.0],
-    [-1.0, -1.0],
-    [1.0, 1.0],
-    [-1.0, 1.0],
-];
 
 /// Validate a particle batch capacity (`1..=MAX_PARTICLE_BATCH_CAPACITY`).
 pub(crate) fn validate_particle_batch_capacity(capacity: usize) -> Result<(), String> {
@@ -78,57 +61,90 @@ pub(crate) fn normalize_particle_instance(
     })
 }
 
-/// Expand particle instances into an interleaved billboard vertex buffer.
+/// Number of `f32` values per instance in the GPU instancing buffer:
+/// center(3) + color(4) + params(size, rotation, reserved=0) = 10.
+pub(crate) const PARTICLE_INSTANCE_ATTR_FLOATS: usize = 10;
+
+/// Pack particle instances into a per-instance GPU attribute buffer.
 ///
-/// Layout per vertex: `[center.xyz, corner.xy, color.rgba, params(size, rotation, 0)]`.
-/// `out` must have length `particles.len() * PARTICLE_INSTANCE_FLOATS`. Validation is
-/// performed before any write so callers can keep the previous buffer on error.
-pub(crate) fn fill_particle_vertices(
+/// Layout per instance: `[center.xyz, color.rgba, params(size, rotation, 0.0)]`.
+/// This is the buffer consumed by the instanced billboard shader with
+/// `glVertexAttribDivisor(..., 1)`. Validation is performed before any write so
+/// callers can keep the previous buffer on error. Returns the number of floats
+/// written (`particles.len() * PARTICLE_INSTANCE_ATTR_FLOATS`).
+pub(crate) fn fill_particle_instance_attributes(
     out: &mut [f32],
     particles: &[ParticleInstance],
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let required = particles
         .len()
-        .checked_mul(PARTICLE_INSTANCE_FLOATS)
-        .ok_or_else(|| "particle vertex buffer size overflow".to_string())?;
+        .checked_mul(PARTICLE_INSTANCE_ATTR_FLOATS)
+        .ok_or_else(|| "particle instance buffer size overflow".to_string())?;
     if out.len() < required {
         return Err(format!(
-            "particle vertex buffer is too small: need {required} floats, got {}",
+            "particle instance buffer is too small: need {required} floats, got {}",
             out.len()
         ));
     }
-    // Validate first (transactional).
-    // We avoid allocating a second Vec; validate per element then write.
-    // But we must not partially write on error: do a validation pass first.
+    // Validation pass first (transactional).
     for (index, instance) in particles.iter().enumerate() {
         let _ = normalize_particle_instance(instance, index)?;
     }
     let mut cursor = 0usize;
     for (index, instance) in particles.iter().enumerate() {
         let normalized = normalize_particle_instance(instance, index)?;
-        for corner in PARTICLE_CORNERS {
-            out[cursor] = normalized.position[0];
-            out[cursor + 1] = normalized.position[1];
-            out[cursor + 2] = normalized.position[2];
-            out[cursor + 3] = corner[0];
-            out[cursor + 4] = corner[1];
-            out[cursor + 5] = normalized.color[0];
-            out[cursor + 6] = normalized.color[1];
-            out[cursor + 7] = normalized.color[2];
-            out[cursor + 8] = normalized.color[3];
-            out[cursor + 9] = normalized.size;
-            out[cursor + 10] = normalized.rotation;
-            out[cursor + 11] = 0.0;
-            cursor += PARTICLE_VERTEX_FLOATS;
-        }
+        out[cursor] = normalized.position[0];
+        out[cursor + 1] = normalized.position[1];
+        out[cursor + 2] = normalized.position[2];
+        out[cursor + 3] = normalized.color[0];
+        out[cursor + 4] = normalized.color[1];
+        out[cursor + 5] = normalized.color[2];
+        out[cursor + 6] = normalized.color[3];
+        out[cursor + 7] = normalized.size;
+        out[cursor + 8] = normalized.rotation;
+        out[cursor + 9] = 0.0;
+        cursor += PARTICLE_INSTANCE_ATTR_FLOATS;
     }
-    Ok(())
+    Ok(required)
 }
 
 /// Column-major 4x4 matrix with 16 elements.
 pub type Mat4 = [f32; 16];
 /// 3D vector or point in mesh/world space.
 pub type Vec3 = [f32; 3];
+
+/// Optional glTF-compatible PBR texture maps attached to a [`Material`].
+///
+/// Channel conventions follow glTF 2.0: `metallic_roughness` samples roughness from the
+/// green channel and metallic from the blue channel, `emissive` samples RGB radiance, and
+/// `occlusion` samples ambient occlusion from the red channel. A non-empty slot set is only
+/// valid together with [`Material::pbr`]; backends reject maps on a material without
+/// validated PBR parameters and reject handles that were not uploaded beforehand. Normal
+/// maps are not part of this contract because tangent generation is not available.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PbrTextureSlots {
+    /// glTF metallic-roughness map (`G = roughness`, `B = metallic`).
+    pub metallic_roughness: Option<ResourceHandle>,
+    /// glTF emissive map (`RGB` emissive radiance).
+    pub emissive: Option<ResourceHandle>,
+    /// glTF occlusion map (`R` ambient occlusion).
+    pub occlusion: Option<ResourceHandle>,
+}
+
+impl PbrTextureSlots {
+    /// Whether no PBR texture map is bound.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.metallic_roughness.is_none() && self.emissive.is_none() && self.occlusion.is_none()
+    }
+
+    /// All configured handles in deterministic `(metallic_roughness, emissive, occlusion)`
+    /// order.
+    #[must_use]
+    pub fn handles(self) -> [Option<ResourceHandle>; 3] {
+        [self.metallic_roughness, self.emissive, self.occlusion]
+    }
+}
 
 /// CPU-side material description uploaded to a renderer backend by handle. Backends own
 /// the corresponding device objects and must reject stale handles on draw. When a texture
@@ -143,6 +159,10 @@ pub type Vec3 = [f32; 3];
 /// returns an explicit typed error instead of silently shading as Lambert. `albedo`
 /// mirrors `params.base_color` for the legacy fields and fallback command paths
 /// (`DrawPlanarReflection`, `DrawParticles`).
+///
+/// [`Material::pbr_textures`] optionally binds glTF-style metallic-roughness, emissive
+/// and occlusion maps on top of the PBR parameters. Non-empty maps require `pbr` to be
+/// present; the per-channel formulas are documented on the PBR shader constructors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     /// Linear RGBA albedo colour.
@@ -151,6 +171,8 @@ pub struct Material {
     pub texture: Option<ResourceHandle>,
     /// Optional validated metallic-roughness PBR parameters.
     pub pbr: Option<PbrMaterialParams>,
+    /// Optional glTF-compatible PBR texture maps (requires `pbr` when non-empty).
+    pub pbr_textures: PbrTextureSlots,
 }
 
 impl Material {
@@ -163,6 +185,7 @@ impl Material {
             albedo,
             texture: None,
             pbr: None,
+            pbr_textures: PbrTextureSlots::default(),
         })
     }
 
@@ -185,6 +208,7 @@ impl Material {
             albedo: params.base_color,
             texture: None,
             pbr: Some(params),
+            pbr_textures: PbrTextureSlots::default(),
         })
     }
 
@@ -206,6 +230,57 @@ impl Material {
         self.albedo = params.base_color;
         self.pbr = Some(params);
         Ok(self)
+    }
+
+    /// Attach glTF-compatible PBR texture maps to an existing PBR material.
+    ///
+    /// Empty slots are accepted on any material (matching the default state); a non-empty
+    /// slot set requires [`Material::pbr`] to be present and otherwise returns an error
+    /// without mutating the material. The backend validates that every handle was uploaded
+    /// before the material.
+    pub fn with_pbr_textures(mut self, textures: PbrTextureSlots) -> Result<Self, String> {
+        if !textures.is_empty() && self.pbr.is_none() {
+            return Err("PBR texture maps require material pbr parameters".into());
+        }
+        self.pbr_textures = textures;
+        Ok(self)
+    }
+
+    /// Attach a glTF metallic-roughness map (`G = roughness`, `B = metallic`).
+    ///
+    /// Requires [`Material::pbr`] to be present.
+    pub fn with_pbr_metallic_roughness_texture(
+        mut self,
+        texture: ResourceHandle,
+    ) -> Result<Self, String> {
+        self.require_pbr_for_texture_map()?;
+        self.pbr_textures.metallic_roughness = Some(texture);
+        Ok(self)
+    }
+
+    /// Attach a glTF emissive map (`RGB` emissive factor multiplier).
+    ///
+    /// Requires [`Material::pbr`] to be present.
+    pub fn with_pbr_emissive_texture(mut self, texture: ResourceHandle) -> Result<Self, String> {
+        self.require_pbr_for_texture_map()?;
+        self.pbr_textures.emissive = Some(texture);
+        Ok(self)
+    }
+
+    /// Attach a glTF occlusion map (`R` ambient occlusion multiplier).
+    ///
+    /// Requires [`Material::pbr`] to be present.
+    pub fn with_pbr_occlusion_texture(mut self, texture: ResourceHandle) -> Result<Self, String> {
+        self.require_pbr_for_texture_map()?;
+        self.pbr_textures.occlusion = Some(texture);
+        Ok(self)
+    }
+
+    fn require_pbr_for_texture_map(&self) -> Result<(), String> {
+        if self.pbr.is_none() {
+            return Err("PBR texture maps require material pbr parameters".into());
+        }
+        Ok(())
     }
 }
 
@@ -1635,6 +1710,20 @@ pub enum DrawCommand {
     /// when the command is constructed (`Box::new`); command validation, recording,
     /// and renderer submission only read the lighting state without allocating.
     SetLighting(Box<RenderLighting>),
+    /// Enable PBR color grading and tone mapping for subsequent PBR draws.
+    ///
+    /// `settings` are validated with [`ColorGradeSettings::validate`]; an invalid
+    /// command is rejected without changing the active grade state. Backends apply
+    /// the grade in the PBR fragment programs (non-skinned and skinned LBS/DQ);
+    /// legacy Lambert/unlit materials ignore it. The default state is disabled so
+    /// output remains byte-identical until this command is submitted.
+    SetColorGrade(ColorGradeSettings),
+    /// Disable PBR color grading and tone mapping.
+    ///
+    /// Restores the previous ungraded PBR fragment output exactly. Backends keep
+    /// the grade state until the next `SetColorGrade`/`ClearColorGrade` command and
+    /// do not reset it on `begin_frame`.
+    ClearColorGrade,
     /// Draw a GPU-skinned mesh with a joint palette handle.
     ///
     /// `mesh` and `palette` must have been uploaded with the skinned resource methods;
@@ -1724,6 +1813,8 @@ pub enum CommandBufferError {
     InvalidIndexCount,
     /// Lighting parameters failed validation.
     InvalidLighting,
+    /// Color grade settings failed validation.
+    InvalidColorGrade,
     /// Reflection surface parameters failed validation.
     InvalidReflectionParams,
     /// Reflection clip plane is non-finite or has a zero normal.
@@ -1742,6 +1833,7 @@ impl fmt::Display for CommandBufferError {
             }
             Self::InvalidIndexCount => f.write_str("недопустимое число индексов"),
             Self::InvalidLighting => f.write_str("недопустимые параметры освещения"),
+            Self::InvalidColorGrade => f.write_str("недопустимые параметры цветокоррекции"),
             Self::InvalidReflectionParams => f.write_str("invalid reflection parameters"),
             Self::InvalidClipPlane => f.write_str("invalid reflection clip plane"),
         }
@@ -1854,10 +1946,15 @@ impl CommandBuffer {
                     return Err(CommandBufferError::InvalidDepth);
                 }
             }
-            DrawCommand::SetRenderTarget(_) => {}
+            DrawCommand::SetRenderTarget(_) | DrawCommand::ClearColorGrade => {}
             DrawCommand::SetLighting(lighting) => {
                 if lighting.validate().is_err() {
                     return Err(CommandBufferError::InvalidLighting);
+                }
+            }
+            DrawCommand::SetColorGrade(settings) => {
+                if settings.validate().is_err() {
+                    return Err(CommandBufferError::InvalidColorGrade);
                 }
             }
         }
@@ -1879,6 +1976,1009 @@ impl CommandBuffer {
         let ended = renderer.end_frame();
         submitted.and(ended)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Color grading / tone mapping (LIGHT-001a, T-322a)
+// ---------------------------------------------------------------------------
+
+/// Maximum image dimension (width or height) accepted by CPU color grading.
+pub const MAX_COLOR_GRADE_DIMENSION: u32 = 16_384;
+/// Maximum pixel count (`width * height`) accepted by CPU color grading.
+pub const MAX_COLOR_GRADE_PIXELS: usize = 16 * 1024 * 1024;
+/// Maximum OGON source size accepted by [`ColorGradeSettings`] codec.
+pub const MAX_COLOR_GRADE_OGON_BYTES: usize = 16 * 1024;
+
+/// OGON node type for a serialized [`ColorGradeSettings`] document.
+pub const COLOR_GRADE_OGON_NODE_TYPE: &str = "ColorGradeSettings";
+/// OGON node id for a serialized [`ColorGradeSettings`] document.
+pub const COLOR_GRADE_OGON_NODE_ID: &str = "color_grade";
+/// OGON metadata `format` for a [`ColorGradeSettings`] document.
+pub const COLOR_GRADE_OGON_FORMAT: &str = "3tone.render.color_grade";
+/// OGON metadata `schema` version for a [`ColorGradeSettings`] document.
+pub const COLOR_GRADE_OGON_SCHEMA: &str = "1";
+
+const COLOR_GRADE_SCHEMA_U64: u64 = 1;
+
+/// Typed error for color grading settings and CPU color-grading operations.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColorGradeError {
+    /// Width or height is zero.
+    InvalidDimensions {
+        /// Provided width.
+        width: u32,
+        /// Provided height.
+        height: u32,
+    },
+    /// Pixel buffer length does not match `width * height`.
+    PixelCountMismatch {
+        /// Expected pixel count.
+        expected: usize,
+        /// Actual pixel count.
+        actual: usize,
+    },
+    /// `width * height` overflows `usize`.
+    PixelCountOverflow,
+    /// Pixel count exceeds [`MAX_COLOR_GRADE_PIXELS`] or a dimension exceeds
+    /// [`MAX_COLOR_GRADE_DIMENSION`].
+    LimitExceeded {
+        /// Provided width.
+        width: u32,
+        /// Provided height.
+        height: u32,
+        /// Computed pixel count (or 0 when overflow happened before counting).
+        pixels: usize,
+        /// Configured maximum pixel count.
+        max_pixels: usize,
+    },
+    /// An input pixel component is non-finite (NaN or infinity).
+    NonFiniteInput {
+        /// Pixel index.
+        index: usize,
+        /// Channel name (`r`, `g`, `b`, or `a`).
+        channel: &'static str,
+    },
+    /// A setting value is non-finite or outside its documented range.
+    InvalidSetting {
+        /// Setting field name.
+        field: &'static str,
+        /// Provided value.
+        value: f32,
+        /// Minimum inclusive bound.
+        min: f32,
+        /// Maximum inclusive bound.
+        max: f32,
+    },
+    /// OGON source is larger than [`MAX_COLOR_GRADE_OGON_BYTES`].
+    OgonTooLarge {
+        /// Actual UTF-8 byte size.
+        size: usize,
+        /// Configured limit.
+        limit: usize,
+    },
+    /// JSON input is not accepted by the OGON codec.
+    JsonNotAllowed,
+    /// OGON parser/serializer error.
+    Ogon(OgonError),
+    /// OGON document shape/content is invalid for a color grade.
+    InvalidOgon(String),
+    /// OGON metadata `format` is unsupported.
+    UnsupportedFormat(String),
+    /// OGON metadata `schema` is unsupported.
+    UnsupportedSchema(String),
+}
+
+impl fmt::Display for ColorGradeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDimensions { width, height } => {
+                write!(
+                    f,
+                    "color grade image dimensions must be non-zero, got {width}x{height}"
+                )
+            }
+            Self::PixelCountMismatch { expected, actual } => write!(
+                f,
+                "color grade pixel buffer length mismatch: expected {expected}, got {actual}"
+            ),
+            Self::PixelCountOverflow => f.write_str("color grade pixel count overflow"),
+            Self::LimitExceeded {
+                width,
+                height,
+                pixels,
+                max_pixels,
+            } => write!(
+                f,
+                "color grade image {width}x{height} ({pixels} pixels) exceeds limit {max_pixels}"
+            ),
+            Self::NonFiniteInput { index, channel } => write!(
+                f,
+                "color grade input pixel {index} channel {channel} is not finite"
+            ),
+            Self::InvalidSetting {
+                field,
+                value,
+                min,
+                max,
+            } => write!(
+                f,
+                "color grade setting {field}={value} is out of range [{min}, {max}] or not finite"
+            ),
+            Self::OgonTooLarge { size, limit } => write!(
+                f,
+                "color grade OGON payload is too large: {size} bytes (limit {limit})"
+            ),
+            Self::JsonNotAllowed => f.write_str("color grade JSON input is not allowed; use OGON"),
+            Self::Ogon(error) => write!(f, "color grade OGON error: {error}"),
+            Self::InvalidOgon(message) => write!(f, "invalid color grade OGON: {message}"),
+            Self::UnsupportedFormat(format) => {
+                write!(f, "unsupported color grade OGON format: {format}")
+            }
+            Self::UnsupportedSchema(schema) => {
+                write!(f, "unsupported color grade OGON schema: {schema}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ColorGradeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ogon(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<OgonError> for ColorGradeError {
+    fn from(value: OgonError) -> Self {
+        Self::Ogon(value)
+    }
+}
+
+fn color_grade_invalid_ogon(message: impl Into<String>) -> ColorGradeError {
+    ColorGradeError::InvalidOgon(message.into())
+}
+
+fn validate_color_grade_dimensions(width: u32, height: u32) -> Result<usize, ColorGradeError> {
+    if width == 0 || height == 0 {
+        return Err(ColorGradeError::InvalidDimensions { width, height });
+    }
+    if width > MAX_COLOR_GRADE_DIMENSION || height > MAX_COLOR_GRADE_DIMENSION {
+        return Err(ColorGradeError::LimitExceeded {
+            width,
+            height,
+            pixels: 0,
+            max_pixels: MAX_COLOR_GRADE_PIXELS,
+        });
+    }
+    let pixels = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or(ColorGradeError::PixelCountOverflow)?;
+    if pixels > MAX_COLOR_GRADE_PIXELS {
+        return Err(ColorGradeError::LimitExceeded {
+            width,
+            height,
+            pixels,
+            max_pixels: MAX_COLOR_GRADE_PIXELS,
+        });
+    }
+    Ok(pixels)
+}
+
+fn validate_color_grade_setting(
+    field: &'static str,
+    value: f32,
+    min: f32,
+    max: f32,
+) -> Result<(), ColorGradeError> {
+    if !value.is_finite() || value < min || value > max {
+        return Err(ColorGradeError::InvalidSetting {
+            field,
+            value,
+            min,
+            max,
+        });
+    }
+    Ok(())
+}
+
+fn srgb_u8_to_linear_f32(value: u8) -> f32 {
+    let c = f32::from(value) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn clamp01(value: f32) -> f32 {
+    if value <= 0.0 {
+        0.0
+    } else if value >= 1.0 {
+        1.0
+    } else if value.is_nan() {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn luminance_rec709(rgb: [f32; 3]) -> f32 {
+    rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
+}
+
+/// Tone mapping operator applied after linear color grading.
+///
+/// Operators take linear HDR radiance (after exposure/grade) and map it to
+/// display-referred linear values. The final display encoding (gamma/OETF) is
+/// controlled separately by [`ColorGradeSettings::gamma`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToneMapOperator {
+    /// No tone curve: clamp linear HDR to `[0, 1]`.
+    None,
+    /// Reinhard curve: `x / (1 + x)`.
+    Reinhard,
+    /// ACES fitted curve (Narkowicz 2015 fit), a common cinematic contract.
+    AcesFitted,
+    /// Neutral/sigmoid shoulder curve with gentle highlight rolloff.
+    Neutral,
+    /// Filmic S-curve (Hable/Uncharted2-style reduced fit).
+    Filmic,
+}
+
+impl ToneMapOperator {
+    /// Canonical OGON/string name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Reinhard => "reinhard",
+            Self::AcesFitted => "aces_fitted",
+            Self::Neutral => "neutral",
+            Self::Filmic => "filmic",
+        }
+    }
+
+    fn from_name(name: &str) -> Result<Self, ColorGradeError> {
+        match name {
+            "none" | "linear" => Ok(Self::None),
+            "reinhard" => Ok(Self::Reinhard),
+            "aces_fitted" | "aces" => Ok(Self::AcesFitted),
+            "neutral" => Ok(Self::Neutral),
+            "filmic" => Ok(Self::Filmic),
+            _ => Err(ColorGradeError::InvalidOgon(format!(
+                "unknown tone map operator {name:?}"
+            ))),
+        }
+    }
+}
+
+/// Color grading and tone-mapping settings (LIGHT-001a core).
+///
+/// # Contract
+///
+/// * All numeric fields must be finite and inside their documented ranges.
+/// * `Default` is neutral: no exposure shift, ACES-fitted tonemap, gamma 2.2,
+///   identity contrast/saturation, no temperature/tint, no vignette.
+/// * Processing order for [`Self::apply_linear_rgb`]:
+///   1. validate input RGB is finite,
+///   2. exposure (`rgb * 2^exposure_ev`) in linear HDR,
+///   3. temperature/tint white-balance gains in linear HDR,
+///   4. contrast around Rec.709 mid-gray (0.18) in linear HDR,
+///   5. saturation against Rec.709 luma in linear HDR,
+///   6. vignette darkening in linear HDR when `uv` is provided,
+///   7. tone mapping to display-referred linear `[0, 1]`,
+///   8. gamma encoding as `pow(clamp(x,0,1), 1/gamma)` (power-law, not the
+///      piecewise sRGB OETF), clamp to `[0, 1]`.
+/// * [`Self::grade_linear_rgb`] performs steps 1-6 and returns linear HDR.
+/// * [`Self::tonemap_linear_rgb`] performs step 7 and returns linear display `[0, 1]`.
+/// * [`Self::encode_display_rgb`] performs step 8 and returns gamma-encoded `[0, 1]`.
+/// * Alpha is never color-graded; buffer helpers preserve/clamp alpha separately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorGradeSettings {
+    /// Exposure in EV stops, applied as `2^exposure_ev`. Range `[-10.0, 10.0]`.
+    pub exposure_ev: f32,
+    /// Tone mapping operator.
+    pub tone_map: ToneMapOperator,
+    /// Output display gamma exponent. Range `[0.1, 4.0]`, default `2.2`.
+    /// The value is used as `pow(linear, 1.0 / gamma)`.
+    pub gamma: f32,
+    /// Contrast multiplier around mid-gray (0.18). Range `[0.0, 2.0]`, default `1.0`.
+    pub contrast: f32,
+    /// Saturation multiplier. Range `[0.0, 2.0]`, default `1.0`.
+    pub saturation: f32,
+    /// Temperature shift. Range `[-1.0, 1.0]`, default `0.0`.
+    /// Positive warms (more red, less blue), negative cools.
+    pub temperature: f32,
+    /// Tint shift. Range `[-1.0, 1.0]`, default `0.0`.
+    /// Positive adds green, negative adds magenta.
+    pub tint: f32,
+    /// Vignette intensity. Range `[0.0, 1.0]`, default `0.0`.
+    pub vignette_intensity: f32,
+}
+
+impl Default for ColorGradeSettings {
+    fn default() -> Self {
+        Self {
+            exposure_ev: 0.0,
+            tone_map: ToneMapOperator::AcesFitted,
+            gamma: 2.2,
+            contrast: 1.0,
+            saturation: 1.0,
+            temperature: 0.0,
+            tint: 0.0,
+            vignette_intensity: 0.0,
+        }
+    }
+}
+
+impl ColorGradeSettings {
+    /// Validate all settings. Returns a typed error for non-finite or out-of-range values.
+    pub fn validate(&self) -> Result<(), ColorGradeError> {
+        validate_color_grade_setting("exposure_ev", self.exposure_ev, -10.0, 10.0)?;
+        validate_color_grade_setting("gamma", self.gamma, 0.1, 4.0)?;
+        validate_color_grade_setting("contrast", self.contrast, 0.0, 2.0)?;
+        validate_color_grade_setting("saturation", self.saturation, 0.0, 2.0)?;
+        validate_color_grade_setting("temperature", self.temperature, -1.0, 1.0)?;
+        validate_color_grade_setting("tint", self.tint, -1.0, 1.0)?;
+        validate_color_grade_setting("vignette_intensity", self.vignette_intensity, 0.0, 1.0)?;
+        Ok(())
+    }
+
+    /// Apply exposure, white balance, contrast, saturation and optional vignette
+    /// in linear HDR space. Does not tonemap or gamma-encode.
+    ///
+    /// `uv` is a normalized `[u, v]` coordinate in `[0, 1]` used for vignette.
+    /// When `uv` is `None`, vignette is not applied. Non-finite `rgb` or `uv`
+    /// components are rejected.
+    pub fn grade_linear_rgb(
+        &self,
+        rgb: [f32; 3],
+        uv: Option<[f32; 2]>,
+    ) -> Result<[f32; 3], ColorGradeError> {
+        self.validate()?;
+        for (channel, name) in rgb.iter().zip(["r", "g", "b"]) {
+            if !channel.is_finite() {
+                return Err(ColorGradeError::NonFiniteInput {
+                    index: 0,
+                    channel: name,
+                });
+            }
+        }
+        let uv = match uv {
+            Some([u, v]) => {
+                if !u.is_finite() || !v.is_finite() {
+                    return Err(ColorGradeError::InvalidSetting {
+                        field: "uv",
+                        value: if u.is_finite() { v } else { u },
+                        min: 0.0,
+                        max: 1.0,
+                    });
+                }
+                Some([u, v])
+            }
+            None => None,
+        };
+
+        let exposure_scale = 2.0_f32.powf(self.exposure_ev);
+        let mut r = rgb[0] * exposure_scale;
+        let mut g = rgb[1] * exposure_scale;
+        let mut b = rgb[2] * exposure_scale;
+
+        // Temperature/tint: simple linear white-balance gains.
+        // temperature: + warms (more red, less blue), - cools.
+        // tint: + greener, - magenta (more red/blue, less green).
+        let temp = self.temperature;
+        let tint = self.tint;
+        let r_gain = 1.0 + temp * 0.25 - tint * 0.1;
+        let g_gain = 1.0 + tint * 0.25;
+        let b_gain = 1.0 - temp * 0.25 - tint * 0.1;
+        r *= r_gain.max(0.0);
+        g *= g_gain.max(0.0);
+        b *= b_gain.max(0.0);
+
+        // Contrast around 0.18 mid-gray.
+        let contrast = self.contrast;
+        r = (r - 0.18) * contrast + 0.18;
+        g = (g - 0.18) * contrast + 0.18;
+        b = (b - 0.18) * contrast + 0.18;
+
+        // Saturation (Rec.709 luma).
+        let luma = luminance_rec709([r, g, b]);
+        r = luma + (r - luma) * self.saturation;
+        g = luma + (g - luma) * self.saturation;
+        b = luma + (b - luma) * self.saturation;
+
+        // Vignette in linear space.
+        if let Some([u, v]) = uv {
+            if self.vignette_intensity > 0.0 {
+                let dx = u - 0.5;
+                let dy = v - 0.5;
+                let dist = (dx * dx + dy * dy).sqrt() * std::f32::consts::SQRT_2;
+                let factor = (1.0 - self.vignette_intensity * dist * dist).clamp(0.0, 1.0);
+                r *= factor;
+                g *= factor;
+                b *= factor;
+            }
+        }
+
+        // Keep finite; negative values are allowed in linear HDR pre-tonemap but
+        // clamp NaN/inf defensively (should not happen after validated inputs).
+        if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+            return Err(ColorGradeError::InvalidSetting {
+                field: "result",
+                value: f32::NAN,
+                min: f32::NEG_INFINITY,
+                max: f32::INFINITY,
+            });
+        }
+        Ok([r.max(0.0), g.max(0.0), b.max(0.0)])
+    }
+
+    /// Apply the configured tone map operator to linear HDR RGB and return
+    /// display-referred linear RGB in `[0, 1]`.
+    pub fn tonemap_linear_rgb(&self, linear_hdr: [f32; 3]) -> Result<[f32; 3], ColorGradeError> {
+        self.validate()?;
+        for (channel, name) in linear_hdr.iter().zip(["r", "g", "b"]) {
+            if !channel.is_finite() {
+                return Err(ColorGradeError::NonFiniteInput {
+                    index: 0,
+                    channel: name,
+                });
+            }
+        }
+        let mut out = [0.0_f32; 3];
+        for (i, &c) in linear_hdr.iter().enumerate() {
+            let x = c.max(0.0);
+            let mapped = match self.tone_map {
+                ToneMapOperator::None => x.clamp(0.0, 1.0),
+                ToneMapOperator::Reinhard => {
+                    if x.is_infinite() {
+                        1.0
+                    } else {
+                        x / (1.0 + x)
+                    }
+                }
+                ToneMapOperator::AcesFitted => tonemap_aces_fitted(x),
+                ToneMapOperator::Neutral => tonemap_neutral(x),
+                ToneMapOperator::Filmic => tonemap_filmic(x),
+            };
+            out[i] = clamp01(mapped);
+        }
+        Ok(out)
+    }
+
+    /// Encode linear display RGB (`[0, 1]`) to gamma-encoded RGB (`[0, 1]`)
+    /// using the configured power-law gamma (`pow(x, 1/gamma)`).
+    pub fn encode_display_rgb(
+        &self,
+        linear_display: [f32; 3],
+    ) -> Result<[f32; 3], ColorGradeError> {
+        self.validate()?;
+        let inv_gamma = 1.0 / self.gamma;
+        let mut out = [0.0_f32; 3];
+        for (i, &c) in linear_display.iter().enumerate() {
+            if !c.is_finite() {
+                return Err(ColorGradeError::NonFiniteInput {
+                    index: 0,
+                    channel: match i {
+                        0 => "r",
+                        1 => "g",
+                        _ => "b",
+                    },
+                });
+            }
+            out[i] = clamp01(c.max(0.0).powf(inv_gamma));
+        }
+        Ok(out)
+    }
+
+    /// Convenience pipeline: grade linear HDR input, tonemap, then gamma-encode.
+    ///
+    /// Returns gamma-encoded RGB in `[0, 1]`. This is the single-sample
+    /// equivalent of the buffer helpers.
+    pub fn apply_linear_rgb(
+        &self,
+        rgb: [f32; 3],
+        uv: Option<[f32; 2]>,
+    ) -> Result<[f32; 3], ColorGradeError> {
+        let graded = self.grade_linear_rgb(rgb, uv)?;
+        let mapped = self.tonemap_linear_rgb(graded)?;
+        self.encode_display_rgb(mapped)
+    }
+
+    /// Apply the color grade to an HDR linear RGBA buffer and return sRGB-encoded RGBA8.
+    ///
+    /// Contract:
+    /// - `pixels` is row-major, length must equal `width * height`.
+    /// - Input RGB is linear HDR and must be finite (non-finite returns
+    ///   [`ColorGradeError::NonFiniteInput`]); alpha must also be finite.
+    /// - Order: grade (exposure/WB/contrast/saturation/vignette) -> tonemap -> gamma encode.
+    /// - Output RGB is gamma-encoded (power-law, `1/gamma`) and clamped to `[0,255]`.
+    /// - Alpha is preserved by clamping the source alpha to `[0, 1]` then scaling to `[0,255]`.
+    /// - Dimensions/limits are validated before processing; no partial output is returned on error.
+    pub fn apply_to_hdr_rgba(
+        &self,
+        pixels: &[[f32; 4]],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<[u8; 4]>, ColorGradeError> {
+        self.validate()?;
+        let expected = validate_color_grade_dimensions(width, height)?;
+        if pixels.len() != expected {
+            return Err(ColorGradeError::PixelCountMismatch {
+                expected,
+                actual: pixels.len(),
+            });
+        }
+        // Validate inputs first (transactional).
+        for (index, px) in pixels.iter().enumerate() {
+            for (channel, name) in px.iter().zip(["r", "g", "b", "a"]) {
+                if !channel.is_finite() {
+                    return Err(ColorGradeError::NonFiniteInput {
+                        index,
+                        channel: name,
+                    });
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(expected);
+        let w = width as usize;
+        let h = height as usize;
+        for (index, px) in pixels.iter().enumerate() {
+            let x = index % w;
+            let y = index / w;
+            let u = if w <= 1 {
+                0.5
+            } else {
+                (x as f32 + 0.5) / w as f32
+            };
+            let v = if h <= 1 {
+                0.5
+            } else {
+                (y as f32 + 0.5) / h as f32
+            };
+            let graded = self.grade_linear_rgb([px[0], px[1], px[2]], Some([u, v]))?;
+            let mapped = self.tonemap_linear_rgb(graded)?;
+            let encoded = self.encode_display_rgb(mapped)?;
+            let alpha_u8 = float_to_u8(px[3]);
+            out.push([
+                float_to_u8(encoded[0]),
+                float_to_u8(encoded[1]),
+                float_to_u8(encoded[2]),
+                alpha_u8,
+            ]);
+        }
+        Ok(out)
+    }
+
+    /// Apply the color grade to an LDR sRGB RGBA8 buffer and return sRGB-encoded RGBA8.
+    ///
+    /// Contract:
+    /// - `pixels` is row-major, length must equal `width * height`.
+    /// - Input RGB is decoded from sRGB to linear, then graded/tonemapped/gamma-encoded.
+    /// - Alpha is preserved as the original byte (not color-graded).
+    /// - Dimensions/limits are validated before processing; no partial output is returned on error.
+    pub fn apply_to_rgba8(
+        &self,
+        pixels: &[[u8; 4]],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<[u8; 4]>, ColorGradeError> {
+        self.validate()?;
+        let expected = validate_color_grade_dimensions(width, height)?;
+        if pixels.len() != expected {
+            return Err(ColorGradeError::PixelCountMismatch {
+                expected,
+                actual: pixels.len(),
+            });
+        }
+        let mut out = Vec::with_capacity(expected);
+        let w = width as usize;
+        let h = height as usize;
+        for (index, px) in pixels.iter().enumerate() {
+            let x = index % w;
+            let y = index / w;
+            let u = if w <= 1 {
+                0.5
+            } else {
+                (x as f32 + 0.5) / w as f32
+            };
+            let v = if h <= 1 {
+                0.5
+            } else {
+                (y as f32 + 0.5) / h as f32
+            };
+            let linear = [
+                srgb_u8_to_linear_f32(px[0]),
+                srgb_u8_to_linear_f32(px[1]),
+                srgb_u8_to_linear_f32(px[2]),
+            ];
+            let graded = self.grade_linear_rgb(linear, Some([u, v]))?;
+            let mapped = self.tonemap_linear_rgb(graded)?;
+            let encoded = self.encode_display_rgb(mapped)?;
+            out.push([
+                float_to_u8(encoded[0]),
+                float_to_u8(encoded[1]),
+                float_to_u8(encoded[2]),
+                px[3],
+            ]);
+        }
+        Ok(out)
+    }
+
+    /// Apply the color grade to an RGBA8 [`TextureAsset`], returning a new asset.
+    pub fn apply_to_image_asset(
+        &self,
+        texture: &TextureAsset,
+    ) -> Result<TextureAsset, ColorGradeError> {
+        let pixels = rgba8_flat_to_pixels(&texture.rgba8)?;
+        let graded = self.apply_to_rgba8(&pixels, texture.width, texture.height)?;
+        let mut rgba8 = Vec::with_capacity(graded.len() * 4);
+        for px in graded {
+            rgba8.extend_from_slice(&px);
+        }
+        TextureAsset::new(texture.width, texture.height, rgba8).map_err(|_| {
+            ColorGradeError::InvalidOgon("graded texture could not be constructed".into())
+        })
+    }
+
+    /// Serialize to a canonical deterministic schema-1 OGON string.
+    pub fn to_ogon_string(&self) -> Result<String, ColorGradeError> {
+        let document = self.to_ogon_document()?;
+        let text = document.to_ogon().map_err(ColorGradeError::Ogon)?;
+        if text.len() > MAX_COLOR_GRADE_OGON_BYTES {
+            return Err(ColorGradeError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_COLOR_GRADE_OGON_BYTES,
+            });
+        }
+        Ok(text)
+    }
+
+    /// Parse a strict schema-1 OGON string.
+    pub fn from_ogon_string(text: &str) -> Result<Self, ColorGradeError> {
+        if text.len() > MAX_COLOR_GRADE_OGON_BYTES {
+            return Err(ColorGradeError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_COLOR_GRADE_OGON_BYTES,
+            });
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(color_grade_invalid_ogon("color grade OGON is empty"));
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err(ColorGradeError::JsonNotAllowed);
+        }
+        let document = OgonDocument::parse(text).map_err(ColorGradeError::Ogon)?;
+        Self::from_ogon_document(&document)
+    }
+
+    fn to_ogon_document(self) -> Result<OgonDocument, ColorGradeError> {
+        self.validate()?;
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_owned(), COLOR_GRADE_OGON_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), COLOR_GRADE_OGON_SCHEMA.to_owned());
+        let metadata = OgonMetadata {
+            version: Some(OGON_VERSION.to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+
+        let mut node = OgonNode::new(COLOR_GRADE_OGON_NODE_TYPE, COLOR_GRADE_OGON_NODE_ID);
+        node.attributes.insert(
+            "schema".to_owned(),
+            OgonValue::Int(COLOR_GRADE_SCHEMA_U64 as i64),
+        );
+        node.attributes.insert(
+            "exposure_ev".to_owned(),
+            OgonValue::Float(f64::from(self.exposure_ev)),
+        );
+        node.attributes.insert(
+            "tone_map".to_owned(),
+            OgonValue::String(self.tone_map.as_str().to_owned()),
+        );
+        node.attributes
+            .insert("gamma".to_owned(), OgonValue::Float(f64::from(self.gamma)));
+        node.attributes.insert(
+            "contrast".to_owned(),
+            OgonValue::Float(f64::from(self.contrast)),
+        );
+        node.attributes.insert(
+            "saturation".to_owned(),
+            OgonValue::Float(f64::from(self.saturation)),
+        );
+        node.attributes.insert(
+            "temperature".to_owned(),
+            OgonValue::Float(f64::from(self.temperature)),
+        );
+        node.attributes
+            .insert("tint".to_owned(), OgonValue::Float(f64::from(self.tint)));
+        node.attributes.insert(
+            "vignette_intensity".to_owned(),
+            OgonValue::Float(f64::from(self.vignette_intensity)),
+        );
+
+        let mut document = OgonDocument::new();
+        document.metadata = metadata;
+        document
+            .graph
+            .add_node(node)
+            .map_err(ColorGradeError::Ogon)?;
+        Ok(document)
+    }
+
+    fn from_ogon_document(document: &OgonDocument) -> Result<Self, ColorGradeError> {
+        Self::validate_color_grade_ogon_envelope(document)?;
+        let node = document
+            .graph
+            .nodes
+            .first()
+            .ok_or_else(|| color_grade_invalid_ogon("missing color grade node"))?;
+        Self::validate_color_grade_ogon_node(node)?;
+
+        let schema_value = node
+            .attributes
+            .get("schema")
+            .and_then(OgonValue::as_int)
+            .ok_or_else(|| color_grade_invalid_ogon("schema must be an integer"))?;
+        if schema_value < 0 || (schema_value as u64) != COLOR_GRADE_SCHEMA_U64 {
+            return Err(ColorGradeError::UnsupportedSchema(schema_value.to_string()));
+        }
+
+        let tone_map = node
+            .attributes
+            .get("tone_map")
+            .and_then(OgonValue::as_str)
+            .ok_or_else(|| color_grade_invalid_ogon("tone_map must be a string"))?;
+        let tone_map = ToneMapOperator::from_name(tone_map)?;
+
+        let settings = Self {
+            exposure_ev: ogon_float_attr(node, "exposure_ev")?,
+            tone_map,
+            gamma: ogon_float_attr(node, "gamma")?,
+            contrast: ogon_float_attr(node, "contrast")?,
+            saturation: ogon_float_attr(node, "saturation")?,
+            temperature: ogon_float_attr(node, "temperature")?,
+            tint: ogon_float_attr(node, "tint")?,
+            vignette_intensity: ogon_float_attr(node, "vignette_intensity")?,
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    fn validate_color_grade_ogon_envelope(document: &OgonDocument) -> Result<(), ColorGradeError> {
+        let format = document
+            .metadata
+            .custom
+            .get("format")
+            .ok_or_else(|| color_grade_invalid_ogon("missing metadata.custom.format"))?;
+        if format != COLOR_GRADE_OGON_FORMAT {
+            return Err(ColorGradeError::UnsupportedFormat(format.clone()));
+        }
+        let schema = document
+            .metadata
+            .custom
+            .get("schema")
+            .ok_or_else(|| color_grade_invalid_ogon("missing metadata.custom.schema"))?;
+        if schema != COLOR_GRADE_OGON_SCHEMA {
+            return Err(ColorGradeError::UnsupportedSchema(schema.clone()));
+        }
+        if !document.schemas.is_empty() {
+            return Err(color_grade_invalid_ogon(
+                "color grade OGON document must not contain schemas",
+            ));
+        }
+        if !document.graph.edges.is_empty() {
+            return Err(color_grade_invalid_ogon(
+                "color grade OGON document must not contain edges",
+            ));
+        }
+        if !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(color_grade_invalid_ogon(
+                "color grade OGON document must not contain data/table/template blocks",
+            ));
+        }
+        if document.graph.nodes.len() != 1 {
+            return Err(color_grade_invalid_ogon(format!(
+                "color grade OGON document must contain exactly one node, got {}",
+                document.graph.nodes.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_color_grade_ogon_node(node: &OgonNode) -> Result<(), ColorGradeError> {
+        if node.type_name != COLOR_GRADE_OGON_NODE_TYPE {
+            return Err(color_grade_invalid_ogon(format!(
+                "node type must be {:?}, got {:?}",
+                COLOR_GRADE_OGON_NODE_TYPE, node.type_name
+            )));
+        }
+        if node.id != COLOR_GRADE_OGON_NODE_ID {
+            return Err(color_grade_invalid_ogon(format!(
+                "node id must be {:?}, got {:?}",
+                COLOR_GRADE_OGON_NODE_ID, node.id
+            )));
+        }
+        if !node.tags.is_empty() {
+            return Err(color_grade_invalid_ogon(
+                "color grade node must not have tags",
+            ));
+        }
+
+        let expected_keys = [
+            "contrast",
+            "exposure_ev",
+            "gamma",
+            "saturation",
+            "schema",
+            "temperature",
+            "tint",
+            "tone_map",
+            "vignette_intensity",
+        ];
+        for key in node.attributes.keys() {
+            if !expected_keys
+                .iter()
+                .any(|expected| expected == &key.as_str())
+            {
+                return Err(color_grade_invalid_ogon(format!(
+                    "unknown color grade attribute {key:?}"
+                )));
+            }
+        }
+        for key in expected_keys {
+            if !node.attributes.contains_key(key) {
+                return Err(color_grade_invalid_ogon(format!(
+                    "missing color grade attribute {key:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ogon_float_attr(node: &OgonNode, key: &str) -> Result<f32, ColorGradeError> {
+    let value = node.attributes.get(key).ok_or_else(|| {
+        color_grade_invalid_ogon(format!("missing color grade attribute {key:?}"))
+    })?;
+    let number = match value {
+        OgonValue::Float(number) => *number,
+        OgonValue::Int(number) => *number as f64,
+        _ => {
+            return Err(color_grade_invalid_ogon(format!(
+                "color grade attribute {key:?} must be a number"
+            )))
+        }
+    };
+    if !number.is_finite() {
+        return Err(color_grade_invalid_ogon(format!(
+            "color grade attribute {key:?} must be finite"
+        )));
+    }
+    let as_f32 = number as f32;
+    if !as_f32.is_finite() {
+        return Err(color_grade_invalid_ogon(format!(
+            "color grade attribute {key:?} is out of f32 range"
+        )));
+    }
+    // Reject values that cannot round-trip through f32 without becoming infinity/NaN.
+    // Also reject obvious overflow magnitude outside plausible setting ranges by later validate().
+    Ok(as_f32)
+}
+
+fn float_to_u8(value: f32) -> u8 {
+    let clamped = clamp01(value);
+    let scaled = (clamped * 255.0 + 0.5).floor();
+    if scaled >= 255.0 {
+        return 255;
+    }
+    if scaled <= 0.0 {
+        return 0;
+    }
+    let mut n: u8 = 0;
+    let mut rem = scaled;
+    if rem >= 128.0 {
+        n += 128;
+        rem -= 128.0;
+    }
+    if rem >= 64.0 {
+        n += 64;
+        rem -= 64.0;
+    }
+    if rem >= 32.0 {
+        n += 32;
+        rem -= 32.0;
+    }
+    if rem >= 16.0 {
+        n += 16;
+        rem -= 16.0;
+    }
+    if rem >= 8.0 {
+        n += 8;
+        rem -= 8.0;
+    }
+    if rem >= 4.0 {
+        n += 4;
+        rem -= 4.0;
+    }
+    if rem >= 2.0 {
+        n += 2;
+        rem -= 2.0;
+    }
+    if rem >= 1.0 {
+        n += 1;
+    }
+    n
+}
+
+fn tonemap_aces_fitted(x: f32) -> f32 {
+    // ACES fitted curve (Krzysztof Narkowicz approximation).
+    let a = 2.51_f32;
+    let b = 0.03_f32;
+    let c = 2.43_f32;
+    let d = 0.59_f32;
+    let e = 0.14_f32;
+    let numerator = x * (a * x + b);
+    let denominator = x * (c * x + d) + e;
+    if denominator.abs() <= f32::EPSILON {
+        0.0
+    } else {
+        (numerator / denominator).clamp(0.0, 1.0)
+    }
+}
+
+fn tonemap_neutral(x: f32) -> f32 {
+    // Gentle shoulder curve: x*(1 + x/k) / (1 + x), k controls shoulder.
+    // Monotonic, maps 0->0, approaches 1 as x->inf.
+    let k = 4.0_f32;
+    let numerator = x * (1.0 + x / k);
+    let denominator = 1.0 + x;
+    if denominator <= 0.0 {
+        0.0
+    } else {
+        (numerator / denominator).clamp(0.0, 1.0)
+    }
+}
+
+fn tonemap_filmic(x: f32) -> f32 {
+    // Hable/Uncharted2-style curve fit (reduced), then normalized.
+    fn uncharted2(x: f32) -> f32 {
+        let a = 0.15_f32;
+        let b = 0.50_f32;
+        let c = 0.10_f32;
+        let d = 0.20_f32;
+        let e = 0.02_f32;
+        let f = 0.30_f32;
+        ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f
+    }
+    let exposure_bias = 2.0_f32;
+    let curr = uncharted2(exposure_bias * x);
+    let white_scale = 1.0 / uncharted2(11.2_f32);
+    (curr * white_scale).clamp(0.0, 1.0)
+}
+
+fn rgba8_flat_to_pixels(rgba8: &[u8]) -> Result<Vec<[u8; 4]>, ColorGradeError> {
+    if rgba8.len() % 4 != 0 {
+        return Err(ColorGradeError::PixelCountMismatch {
+            expected: rgba8.len() / 4 * 4,
+            actual: rgba8.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(rgba8.len() / 4);
+    for chunk in rgba8.chunks_exact(4) {
+        out.push([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3117,6 +4217,44 @@ mod tests {
     }
 
     #[test]
+    fn command_buffer_validates_color_grade_and_clear_commands() {
+        let mut buffer = CommandBuffer::default();
+        assert_eq!(buffer.begin(), Ok(()));
+        let invalid_gamma = ColorGradeSettings {
+            gamma: 0.0,
+            ..ColorGradeSettings::default()
+        };
+        assert_eq!(
+            buffer.push(DrawCommand::SetColorGrade(invalid_gamma)),
+            Err(CommandBufferError::InvalidColorGrade)
+        );
+        assert!(buffer.commands().is_empty());
+        let non_finite = ColorGradeSettings {
+            exposure_ev: f32::NAN,
+            ..ColorGradeSettings::default()
+        };
+        assert_eq!(
+            buffer.push(DrawCommand::SetColorGrade(non_finite)),
+            Err(CommandBufferError::InvalidColorGrade)
+        );
+        assert!(buffer.commands().is_empty());
+
+        let valid = ColorGradeSettings {
+            exposure_ev: 1.0,
+            tone_map: ToneMapOperator::Reinhard,
+            ..ColorGradeSettings::default()
+        };
+        assert!(buffer.push(DrawCommand::SetColorGrade(valid)).is_ok());
+        assert!(buffer.push(DrawCommand::ClearColorGrade).is_ok());
+        assert_eq!(buffer.commands().len(), 2);
+        assert!(matches!(
+            buffer.commands()[0],
+            DrawCommand::SetColorGrade(settings) if settings == valid
+        ));
+        assert!(matches!(buffer.commands()[1], DrawCommand::ClearColorGrade));
+    }
+
+    #[test]
     fn command_buffer_accepts_draw_particles_and_rejects_invalid_model() {
         let mut arena = ResourceArena::<()>::new();
         let buffer_handle = arena.insert(()).unwrap();
@@ -3309,7 +4447,7 @@ mod tests {
     }
 
     #[test]
-    fn fill_particle_vertices_writes_quads_and_is_transactional() {
+    fn fill_particle_instance_attributes_writes_layout_and_is_transactional() {
         let p0 = ParticleInstance {
             position: [10.0, 20.0, 30.0],
             size: 2.0,
@@ -3320,46 +4458,42 @@ mod tests {
             position: [1.0, 2.0, 3.0],
             size: 0.0,
             rotation: -1.0,
-            color: [1.0, 1.0, 1.0, 1.0],
+            color: [2.0, -1.0, 0.5, 1.0], // clamped to [1,0,0.5,1]
         };
-        let mut out = vec![f32::NAN; PARTICLE_INSTANCE_FLOATS * 2];
-        fill_particle_vertices(&mut out, &[p0, p1]).unwrap();
-        // First vertex of first particle: center, corner (-1,-1), color, params.
+        let mut out = vec![f32::NAN; PARTICLE_INSTANCE_ATTR_FLOATS * 2];
+        let written = fill_particle_instance_attributes(&mut out, &[p0, p1]).unwrap();
+        assert_eq!(written, PARTICLE_INSTANCE_ATTR_FLOATS * 2);
+        // Instance 0: center.xyz, color.rgba, params(size, rotation, 0)
         assert_eq!(&out[0..3], &[10.0, 20.0, 30.0]);
-        assert_eq!(&out[3..5], &[-1.0, -1.0]);
-        assert_eq!(&out[5..9], &[0.1, 0.2, 0.3, 0.4]);
-        assert_eq!(&out[9..12], &[2.0, 0.5, 0.0]);
-        // Corners for first particle are the 6 quad corners.
-        for (i, corner) in PARTICLE_CORNERS.iter().enumerate() {
-            let base = i * PARTICLE_VERTEX_FLOATS;
-            assert_eq!(&out[base..base + 3], &[10.0, 20.0, 30.0]);
-            assert_eq!(&out[base + 3..base + 5], corner);
-            assert_eq!(&out[base + 9..base + 12], &[2.0, 0.5, 0.0]);
-        }
-        // Second particle starts at offset.
-        let base = PARTICLE_INSTANCE_FLOATS;
+        assert_eq!(&out[3..7], &[0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(&out[7..10], &[2.0, 0.5, 0.0]);
+        // Instance 1: color clamped.
+        let base = PARTICLE_INSTANCE_ATTR_FLOATS;
         assert_eq!(&out[base..base + 3], &[1.0, 2.0, 3.0]);
-        assert_eq!(&out[base + 9..base + 12], &[0.0, -1.0, 0.0]);
+        assert_eq!(&out[base + 3..base + 7], &[1.0, 0.0, 0.5, 1.0]);
+        assert_eq!(&out[base + 7..base + 10], &[0.0, -1.0, 0.0]);
 
         // Buffer too small is rejected.
-        let mut small = vec![0.0f32; PARTICLE_INSTANCE_FLOATS - 1];
-        assert!(fill_particle_vertices(&mut small, &[p0]).is_err());
+        let mut small = vec![0.0f32; PARTICLE_INSTANCE_ATTR_FLOATS - 1];
+        assert!(fill_particle_instance_attributes(&mut small, &[p0]).is_err());
 
-        // Invalid particle does not partially write (transactional): validate-only first pass means
-        // we never write if any instance is bad.
-        let mut untouched = vec![9.0f32; PARTICLE_INSTANCE_FLOATS * 2];
+        // Invalid particle does not partially write (transactional).
+        let mut untouched = vec![9.0f32; PARTICLE_INSTANCE_ATTR_FLOATS * 2];
         let bad = ParticleInstance {
             position: [f32::NAN, 0.0, 0.0],
             size: 1.0,
             rotation: 0.0,
             color: [1.0; 4],
         };
-        assert!(fill_particle_vertices(&mut untouched, &[p0, bad]).is_err());
+        assert!(fill_particle_instance_attributes(&mut untouched, &[p0, bad]).is_err());
         assert!(untouched.iter().all(|v| *v == 9.0));
 
         // Empty is ok.
         let mut empty: [f32; 0] = [];
-        fill_particle_vertices(&mut empty, &[]).unwrap();
+        assert_eq!(
+            fill_particle_instance_attributes(&mut empty, &[]).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -3577,6 +4711,652 @@ mod tests {
             let texture = arena.insert(()).unwrap();
             assert!(Material::with_pbr_texture(params, texture).is_err());
             assert!(Material::new([1.0; 4]).unwrap().with_pbr(params).is_err());
+        }
+    }
+
+    #[test]
+    fn material_pbr_texture_slots_default_empty_and_builders_require_pbr() {
+        let legacy = Material::new([0.2, 0.3, 0.4, 1.0]).unwrap();
+        assert_eq!(legacy.pbr_textures, PbrTextureSlots::default());
+        assert!(legacy.pbr_textures.is_empty());
+
+        let mut arena = ResourceArena::new();
+        let base = arena.insert(()).unwrap();
+        let mr = arena.insert(()).unwrap();
+        let emissive = arena.insert(()).unwrap();
+        let occlusion = arena.insert(()).unwrap();
+
+        let params = PbrMaterialParams {
+            base_color: [0.25, 0.5, 0.75, 1.0],
+            metallic: 0.6,
+            roughness: 0.4,
+            emissive: [0.1, 0.0, 0.0],
+            normal_scale: None,
+            occlusion_strength: Some(0.75),
+        };
+        let base_material = Material::with_pbr_texture(params, base).unwrap();
+        assert!(base_material.pbr_textures.is_empty());
+
+        let slots = PbrTextureSlots {
+            metallic_roughness: Some(mr),
+            emissive: Some(emissive),
+            occlusion: Some(occlusion),
+        };
+        assert_eq!(slots.handles(), [Some(mr), Some(emissive), Some(occlusion)]);
+        assert!(!slots.is_empty());
+
+        let configured = base_material.with_pbr_textures(slots).unwrap();
+        assert_eq!(configured.pbr_textures, slots);
+        assert_eq!(configured.texture, Some(base));
+        assert_eq!(configured.pbr, Some(params));
+        // `Material` and `PbrTextureSlots` remain `Copy`.
+        let copied = configured;
+        assert_eq!(copied, configured);
+        assert_eq!(copied.pbr_textures, slots);
+
+        let built = Material::pbr(params)
+            .unwrap()
+            .with_pbr_metallic_roughness_texture(mr)
+            .unwrap()
+            .with_pbr_emissive_texture(emissive)
+            .unwrap()
+            .with_pbr_occlusion_texture(occlusion)
+            .unwrap();
+        assert_eq!(built.pbr_textures, slots);
+
+        // Empty slots on a non-PBR material are accepted as a no-op default.
+        let empty_on_legacy = Material::new([0.5; 4])
+            .unwrap()
+            .with_pbr_textures(PbrTextureSlots::default())
+            .unwrap();
+        assert!(empty_on_legacy.pbr_textures.is_empty());
+
+        // Non-empty slots on a non-PBR material are rejected without partial state.
+        for slots_case in [
+            PbrTextureSlots {
+                metallic_roughness: Some(mr),
+                ..PbrTextureSlots::default()
+            },
+            PbrTextureSlots {
+                emissive: Some(emissive),
+                ..PbrTextureSlots::default()
+            },
+            PbrTextureSlots {
+                occlusion: Some(occlusion),
+                ..PbrTextureSlots::default()
+            },
+        ] {
+            let error = Material::new([0.5; 4])
+                .unwrap()
+                .with_pbr_textures(slots_case)
+                .unwrap_err();
+            assert!(error.contains("pbr"), "{error}");
+            assert!(Material::new([0.5; 4])
+                .unwrap()
+                .with_pbr_metallic_roughness_texture(mr)
+                .is_err());
+            assert!(Material::new([0.5; 4])
+                .unwrap()
+                .with_pbr_emissive_texture(emissive)
+                .is_err());
+            assert!(Material::new([0.5; 4])
+                .unwrap()
+                .with_pbr_occlusion_texture(occlusion)
+                .is_err());
+        }
+    }
+
+    mod color_grade_tests {
+        use super::super::*;
+
+        fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+            (a - b).abs() <= eps
+        }
+
+        fn assert_rgb_close(actual: [f32; 3], expected: [f32; 3], eps: f32) {
+            for i in 0..3 {
+                assert!(
+                    approx_eq(actual[i], expected[i], eps),
+                    "rgb[{i}] actual={} expected={} (eps={eps})",
+                    actual[i],
+                    expected[i]
+                );
+            }
+        }
+
+        #[test]
+        fn color_grade_default_is_neutral_and_valid() {
+            let settings = ColorGradeSettings::default();
+            assert_eq!(settings.exposure_ev, 0.0);
+            assert_eq!(settings.tone_map, ToneMapOperator::AcesFitted);
+            assert_eq!(settings.gamma, 2.2);
+            assert_eq!(settings.contrast, 1.0);
+            assert_eq!(settings.saturation, 1.0);
+            assert_eq!(settings.temperature, 0.0);
+            assert_eq!(settings.tint, 0.0);
+            assert_eq!(settings.vignette_intensity, 0.0);
+            settings.validate().unwrap();
+        }
+
+        #[test]
+        fn color_grade_validate_rejects_out_of_range_and_non_finite() {
+            let s = ColorGradeSettings {
+                exposure_ev: 10.1,
+                ..ColorGradeSettings::default()
+            };
+            assert!(matches!(
+                s.validate(),
+                Err(ColorGradeError::InvalidSetting {
+                    field: "exposure_ev",
+                    ..
+                })
+            ));
+            let s = ColorGradeSettings {
+                exposure_ev: -10.1,
+                ..ColorGradeSettings::default()
+            };
+            assert!(s.validate().is_err());
+            let s = ColorGradeSettings {
+                exposure_ev: f32::NAN,
+                ..ColorGradeSettings::default()
+            };
+            assert!(s.validate().is_err());
+
+            let s = ColorGradeSettings {
+                gamma: 0.09,
+                ..ColorGradeSettings::default()
+            };
+            assert!(s.validate().is_err());
+            let s = ColorGradeSettings {
+                gamma: 4.01,
+                ..ColorGradeSettings::default()
+            };
+            assert!(s.validate().is_err());
+            let s = ColorGradeSettings {
+                gamma: f32::INFINITY,
+                ..ColorGradeSettings::default()
+            };
+            assert!(s.validate().is_err());
+
+            for (field, bad) in [
+                ("contrast", -0.1_f32),
+                ("contrast", 2.1),
+                ("saturation", -0.01),
+                ("saturation", 2.01),
+                ("temperature", -1.01),
+                ("temperature", 1.01),
+                ("tint", -1.01),
+                ("tint", 1.01),
+                ("vignette_intensity", -0.01),
+                ("vignette_intensity", 1.01),
+            ] {
+                let s = match field {
+                    "contrast" => ColorGradeSettings {
+                        contrast: bad,
+                        ..ColorGradeSettings::default()
+                    },
+                    "saturation" => ColorGradeSettings {
+                        saturation: bad,
+                        ..ColorGradeSettings::default()
+                    },
+                    "temperature" => ColorGradeSettings {
+                        temperature: bad,
+                        ..ColorGradeSettings::default()
+                    },
+                    "tint" => ColorGradeSettings {
+                        tint: bad,
+                        ..ColorGradeSettings::default()
+                    },
+                    "vignette_intensity" => ColorGradeSettings {
+                        vignette_intensity: bad,
+                        ..ColorGradeSettings::default()
+                    },
+                    _ => unreachable!("{field}"),
+                };
+                assert!(s.validate().is_err(), "{field}={bad} should fail");
+            }
+
+            // Boundaries are accepted.
+            let s = ColorGradeSettings {
+                exposure_ev: -10.0,
+                gamma: 0.1,
+                contrast: 0.0,
+                saturation: 2.0,
+                temperature: -1.0,
+                tint: 1.0,
+                vignette_intensity: 1.0,
+                ..ColorGradeSettings::default()
+            };
+            s.validate().unwrap();
+            let s = ColorGradeSettings {
+                exposure_ev: 10.0,
+                gamma: 4.0,
+                contrast: 2.0,
+                ..s
+            };
+            s.validate().unwrap();
+        }
+
+        fn tonemap_case(op: ToneMapOperator) -> ColorGradeSettings {
+            ColorGradeSettings {
+                tone_map: op,
+                gamma: 1.0, // keep linear for easier assertions
+                ..ColorGradeSettings::default()
+            }
+        }
+
+        #[test]
+        fn tone_map_operators_zero_maps_to_zero_and_finite() {
+            for op in [
+                ToneMapOperator::None,
+                ToneMapOperator::Reinhard,
+                ToneMapOperator::AcesFitted,
+                ToneMapOperator::Neutral,
+                ToneMapOperator::Filmic,
+            ] {
+                let s = tonemap_case(op);
+                let out = s.tonemap_linear_rgb([0.0, 0.0, 0.0]).unwrap();
+                assert_rgb_close(out, [0.0, 0.0, 0.0], 1e-6);
+                let hi = s.tonemap_linear_rgb([10.0, 10.0, 10.0]).unwrap();
+                assert!(
+                    hi.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0),
+                    "{op:?} {hi:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn tone_map_operators_monotonic_and_compress_hdr() {
+            let samples = [0.0_f32, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0];
+            for op in [
+                ToneMapOperator::None,
+                ToneMapOperator::Reinhard,
+                ToneMapOperator::AcesFitted,
+                ToneMapOperator::Neutral,
+                ToneMapOperator::Filmic,
+            ] {
+                let s = tonemap_case(op);
+                let mut prev = -1.0_f32;
+                for x in samples {
+                    let out = s.tonemap_linear_rgb([x, x, x]).unwrap()[0];
+                    assert!(out.is_finite());
+                    assert!(out >= -1e-6, "{op:?} x={x} out={out}");
+                    assert!(out <= 1.0 + 1e-6, "{op:?} x={x} out={out}");
+                    assert!(
+                        out + 1e-5 >= prev,
+                        "{op:?} not monotonic at {x}: {prev} -> {out}"
+                    );
+                    prev = out;
+                }
+                // >1 compresses to <= 1
+                let out = s.tonemap_linear_rgb([2.0, 5.0, 100.0]).unwrap();
+                assert!(out[0] <= 1.0 + 1e-6);
+                assert!(out[1] <= 1.0 + 1e-6);
+                assert!(out[2] <= 1.0 + 1e-6);
+                // for non-None operators, strong HDR should be compressed below/near 1 but <=1
+                if op != ToneMapOperator::None {
+                    assert!(out[0] < 1.0 + 1e-6);
+                }
+            }
+        }
+
+        #[test]
+        fn tone_map_linear_none_clamps() {
+            let s = tonemap_case(ToneMapOperator::None);
+            assert_rgb_close(
+                s.tonemap_linear_rgb([1.5, -0.2, 0.5]).unwrap(),
+                [1.0, 0.0, 0.5],
+                1e-6,
+            );
+        }
+
+        #[test]
+        fn exposure_ev_changes_brightness() {
+            let base = ColorGradeSettings {
+                tone_map: ToneMapOperator::None,
+                gamma: 1.0,
+                ..ColorGradeSettings::default()
+            };
+            let mut up = base;
+            up.exposure_ev = 1.0;
+            let mut down = base;
+            down.exposure_ev = -1.0;
+            let v = [0.2_f32, 0.2, 0.2];
+            let b = base.apply_linear_rgb(v, None).unwrap();
+            let bu = up.apply_linear_rgb(v, None).unwrap();
+            let bd = down.apply_linear_rgb(v, None).unwrap();
+            assert!(bu[0] > b[0]);
+            assert!(bd[0] < b[0]);
+        }
+
+        #[test]
+        fn contrast_saturation_temperature_tint_and_vignette_behave() {
+            let neutral = ColorGradeSettings {
+                tone_map: ToneMapOperator::None,
+                gamma: 1.0,
+                ..ColorGradeSettings::default()
+            };
+
+            // Contrast: darker below mid-gray, brighter above mid-gray.
+            let mut hi_contrast = neutral;
+            hi_contrast.contrast = 2.0;
+            let dark = [0.05, 0.05, 0.05];
+            let bright = [0.5, 0.5, 0.5];
+            let dark_c = hi_contrast.apply_linear_rgb(dark, None).unwrap();
+            let bright_c = hi_contrast.apply_linear_rgb(bright, None).unwrap();
+            let dark_n = neutral.apply_linear_rgb(dark, None).unwrap();
+            let bright_n = neutral.apply_linear_rgb(bright, None).unwrap();
+            assert!(dark_c[0] < dark_n[0]);
+            assert!(bright_c[0] > bright_n[0]);
+
+            // Saturation 0 makes color gray (R==G==B).
+            let mut desat = neutral;
+            desat.saturation = 0.0;
+            let color = [0.8_f32, 0.2, 0.1];
+            let gray = desat.grade_linear_rgb(color, None).unwrap();
+            assert!(approx_eq(gray[0], gray[1], 1e-5) && approx_eq(gray[1], gray[2], 1e-5));
+
+            // Saturation 2 increases distance from luma.
+            let mut sat2 = neutral;
+            sat2.saturation = 2.0;
+            let more = sat2.grade_linear_rgb(color, None).unwrap();
+            let base = neutral.grade_linear_rgb(color, None).unwrap();
+            let luma = 0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+            let dist_base =
+                (base[0] - luma).abs() + (base[1] - luma).abs() + (base[2] - luma).abs();
+            let dist_more =
+                (more[0] - luma).abs() + (more[1] - luma).abs() + (more[2] - luma).abs();
+            assert!(dist_more > dist_base);
+
+            // Temperature warms/cools.
+            let mut warm = neutral;
+            warm.temperature = 1.0;
+            let mut cool = neutral;
+            cool.temperature = -1.0;
+            let mid = [0.5, 0.5, 0.5];
+            let w = warm.grade_linear_rgb(mid, None).unwrap();
+            let c = cool.grade_linear_rgb(mid, None).unwrap();
+            assert!(w[0] > w[2]);
+            assert!(c[2] > c[0]);
+
+            // Tint green/magenta.
+            let mut green = neutral;
+            green.tint = 1.0;
+            let mut magenta = neutral;
+            magenta.tint = -1.0;
+            let g = green.grade_linear_rgb(mid, None).unwrap();
+            let m = magenta.grade_linear_rgb(mid, None).unwrap();
+            assert!(g[1] > g[0] && g[1] > g[2]);
+            assert!(m[1] < m[0] && m[1] < m[2]);
+
+            // Vignette: center brighter than corner.
+            let mut vig = neutral;
+            vig.vignette_intensity = 1.0;
+            let center = vig
+                .grade_linear_rgb([0.5, 0.5, 0.5], Some([0.5, 0.5]))
+                .unwrap();
+            let corner = vig
+                .grade_linear_rgb([0.5, 0.5, 0.5], Some([0.0, 0.0]))
+                .unwrap();
+            assert!(center[0] > corner[0]);
+            assert!((center[0] - 0.5).abs() < 1e-4);
+            assert!(corner[0] < 0.5);
+        }
+
+        #[test]
+        fn apply_to_hdr_rgba_basic_black_white_gray_and_alpha() {
+            let settings = ColorGradeSettings {
+                tone_map: ToneMapOperator::None,
+                gamma: 1.0,
+                ..ColorGradeSettings::default()
+            };
+            let pixels = vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0, 0.5],
+                [0.5, 0.5, 0.5, 0.0],
+                [2.0, 0.0, 0.0, 1.0],
+            ];
+            let out = settings.apply_to_hdr_rgba(&pixels, 2, 2).unwrap();
+            assert_eq!(out[0], [0, 0, 0, 255]);
+            assert_eq!(out[1], [255, 255, 255, 128]);
+            assert_eq!(out[2][0], out[2][1]);
+            assert_eq!(out[2][1], out[2][2]);
+            assert_eq!(out[2][3], 0);
+            assert_eq!(out[3], [255, 0, 0, 255]); // clamped by None
+        }
+
+        #[test]
+        fn apply_to_hdr_rgba_rejects_bad_size_limits_and_non_finite() {
+            let settings = ColorGradeSettings::default();
+            let one = vec![[0.0, 0.0, 0.0, 1.0]];
+            assert!(matches!(
+                settings.apply_to_hdr_rgba(&one, 0, 1),
+                Err(ColorGradeError::InvalidDimensions { .. })
+            ));
+            assert!(matches!(
+                settings.apply_to_hdr_rgba(&one, 2, 1),
+                Err(ColorGradeError::PixelCountMismatch { .. })
+            ));
+            assert!(matches!(
+                settings.apply_to_hdr_rgba(&[], MAX_COLOR_GRADE_DIMENSION + 1, 1),
+                Err(ColorGradeError::LimitExceeded { .. })
+            ));
+            let nan = vec![[f32::NAN, 0.0, 0.0, 1.0]];
+            assert!(matches!(
+                settings.apply_to_hdr_rgba(&nan, 1, 1),
+                Err(ColorGradeError::NonFiniteInput { channel: "r", .. })
+            ));
+            let inf = vec![[0.0, f32::INFINITY, 0.0, 1.0]];
+            assert!(matches!(
+                settings.apply_to_hdr_rgba(&inf, 1, 1),
+                Err(ColorGradeError::NonFiniteInput { channel: "g", .. })
+            ));
+            let bad_alpha = vec![[0.0, 0.0, 0.0, f32::NAN]];
+            assert!(matches!(
+                settings.apply_to_hdr_rgba(&bad_alpha, 1, 1),
+                Err(ColorGradeError::NonFiniteInput { channel: "a", .. })
+            ));
+        }
+
+        #[test]
+        fn apply_to_rgba8_roundtrip_neutral_like_and_deterministic() {
+            let settings = ColorGradeSettings {
+                tone_map: ToneMapOperator::None,
+                gamma: 2.2, // matches sRGB-ish gamma encoding we use
+                exposure_ev: 0.0,
+                contrast: 1.0,
+                saturation: 1.0,
+                temperature: 0.0,
+                tint: 0.0,
+                vignette_intensity: 0.0,
+            };
+            let pixels = vec![
+                [0, 0, 0, 255],
+                [255, 255, 255, 255],
+                [128, 128, 128, 128],
+                [200, 100, 50, 10],
+            ];
+            let a = settings.apply_to_rgba8(&pixels, 2, 2).unwrap();
+            let b = settings.apply_to_rgba8(&pixels, 2, 2).unwrap();
+            assert_eq!(a, b, "deterministic");
+            // black/white/alpha preserved
+            assert_eq!(a[0], [0, 0, 0, 255]);
+            assert_eq!(a[1], [255, 255, 255, 255]);
+            assert_eq!(a[2][3], 128);
+            assert_eq!(a[3][3], 10);
+            // gray stays gray
+            assert_eq!(a[2][0], a[2][1]);
+            assert_eq!(a[2][1], a[2][2]);
+        }
+
+        #[test]
+        fn apply_to_rgba8_rejects_bad_sizes() {
+            let settings = ColorGradeSettings::default();
+            let one = vec![[0_u8, 0, 0, 255]];
+            assert!(matches!(
+                settings.apply_to_rgba8(&one, 2, 1),
+                Err(ColorGradeError::PixelCountMismatch { .. })
+            ));
+            assert!(matches!(
+                settings.apply_to_rgba8(&[], 0, 1),
+                Err(ColorGradeError::InvalidDimensions { .. })
+            ));
+        }
+
+        #[test]
+        fn apply_to_image_asset_works() {
+            let tex = crate::assets::TextureAsset::new(1, 2, vec![255, 0, 0, 255, 0, 255, 0, 128])
+                .unwrap();
+            let settings = ColorGradeSettings {
+                tone_map: ToneMapOperator::None,
+                gamma: 2.2,
+                ..ColorGradeSettings::default()
+            };
+            let out = settings.apply_to_image_asset(&tex).unwrap();
+            assert_eq!(out.width, 1);
+            assert_eq!(out.height, 2);
+            assert_eq!(out.rgba8.len(), 8);
+            assert_eq!(out.rgba8[3], 255);
+            assert_eq!(out.rgba8[7], 128);
+        }
+
+        #[test]
+        fn ogon_round_trip_and_canonical() {
+            let settings = ColorGradeSettings {
+                exposure_ev: -1.5,
+                tone_map: ToneMapOperator::Filmic,
+                gamma: 2.4,
+                contrast: 1.1,
+                saturation: 0.9,
+                temperature: 0.25,
+                tint: -0.1,
+                vignette_intensity: 0.3,
+            };
+            let a = settings.to_ogon_string().unwrap();
+            let b = settings.to_ogon_string().unwrap();
+            assert_eq!(a, b, "canonical");
+            assert!(a.contains("3tone.render.color_grade"));
+            let parsed = ColorGradeSettings::from_ogon_string(&a).unwrap();
+            assert_eq!(parsed, settings);
+        }
+
+        #[test]
+        fn ogon_rejects_json_empty_and_bad_shapes() {
+            assert!(matches!(
+                ColorGradeSettings::from_ogon_string(""),
+                Err(ColorGradeError::InvalidOgon(_))
+            ));
+            assert!(matches!(
+                ColorGradeSettings::from_ogon_string("{\"a\":1}"),
+                Err(ColorGradeError::JsonNotAllowed)
+            ));
+            assert!(matches!(
+                ColorGradeSettings::from_ogon_string("[1]"),
+                Err(ColorGradeError::JsonNotAllowed)
+            ));
+        }
+
+        #[test]
+        fn ogon_rejects_broken_values_and_limits() {
+            let ok = ColorGradeSettings::default().to_ogon_string().unwrap();
+            // Unknown attribute
+            let bad = ok.replace("vignette_intensity=0.0", "vignette_intensity=0.0, extra=1");
+            assert_ne!(bad, ok, "unknown-attribute replacement must mutate OGON");
+            assert!(ColorGradeSettings::from_ogon_string(&bad).is_err());
+
+            // Missing field
+            let missing = ok.replace(", vignette_intensity=0.0", "");
+            assert_ne!(missing, ok, "missing-field replacement must mutate OGON");
+            assert!(ColorGradeSettings::from_ogon_string(&missing).is_err());
+
+            // Bad tone map
+            let bad_tm = ok.replace("tone_map=\"aces_fitted\"", "tone_map=\"wat\"");
+            assert_ne!(bad_tm, ok, "tone-map replacement must mutate OGON");
+            assert!(ColorGradeSettings::from_ogon_string(&bad_tm).is_err());
+
+            // Invalid number
+            let bad_num = ok.replace("exposure_ev=0.0", "exposure_ev=999.0");
+            assert_ne!(bad_num, ok, "invalid-number replacement must mutate OGON");
+            assert!(matches!(
+                ColorGradeSettings::from_ogon_string(&bad_num),
+                Err(ColorGradeError::InvalidSetting {
+                    field: "exposure_ev",
+                    ..
+                })
+            ));
+
+            // NaN/Inf rejected by parser/value path
+            let bad_nan = ok.replace("gamma=2.2", "gamma=NaN");
+            assert_ne!(bad_nan, ok, "NaN replacement must mutate OGON");
+            assert!(ColorGradeSettings::from_ogon_string(&bad_nan).is_err());
+
+            // Size limit
+            let huge = "x".repeat(MAX_COLOR_GRADE_OGON_BYTES + 1);
+            assert!(matches!(
+                ColorGradeSettings::from_ogon_string(&huge),
+                Err(ColorGradeError::OgonTooLarge { .. })
+            ));
+
+            // Wrong format/schema
+            let wrong_format = ok.replace("3tone.render.color_grade", "3tone.other");
+            assert_ne!(wrong_format, ok, "format replacement must mutate OGON");
+            assert!(matches!(
+                ColorGradeSettings::from_ogon_string(&wrong_format),
+                Err(ColorGradeError::UnsupportedFormat(_))
+            ));
+            let wrong_schema = ok.replace("#!schema \"1\"", "#!schema \"2\"");
+            assert_ne!(wrong_schema, ok, "schema replacement must mutate OGON");
+            assert!(matches!(
+                ColorGradeSettings::from_ogon_string(&wrong_schema),
+                Err(ColorGradeError::UnsupportedSchema(_))
+            ));
+        }
+
+        #[test]
+        fn ogon_rejects_duplicate_and_wrong_shape() {
+            // Duplicate attribute (OGON parser should catch or our shape checks)
+            let dup = r#"#!ogon { version = "1.0" format = "3tone.render.color_grade" schema = "1" }
+@ColorGradeSettings color_grade (
+  schema = 1
+  exposure_ev = 0
+  exposure_ev = 1
+  tone_map = "none"
+  gamma = 2.2
+  contrast = 1
+  saturation = 1
+  temperature = 0
+  tint = 0
+  vignette_intensity = 0
+)
+"#;
+            assert!(ColorGradeSettings::from_ogon_string(dup).is_err());
+
+            // Extra node
+            let two_nodes = r#"#!ogon { version = "1.0" format = "3tone.render.color_grade" schema = "1" }
+@ColorGradeSettings color_grade (
+  schema = 1
+  exposure_ev = 0
+  tone_map = "none"
+  gamma = 2.2
+  contrast = 1
+  saturation = 1
+  temperature = 0
+  tint = 0
+  vignette_intensity = 0
+)
+@ColorGradeSettings other (
+  schema = 1
+  exposure_ev = 0
+  tone_map = "none"
+  gamma = 2.2
+  contrast = 1
+  saturation = 1
+  temperature = 0
+  tint = 0
+  vignette_intensity = 0
+)
+"#;
+            assert!(ColorGradeSettings::from_ogon_string(two_nodes).is_err());
         }
     }
 }

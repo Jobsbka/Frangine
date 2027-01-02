@@ -18,9 +18,15 @@ use crate::pack::{PackError, PackKind, PackReader};
 const TEXTURE_MAGIC: &[u8; 8] = b"3TEX\0\0\0\x01";
 const MESH_MAGIC_V2: &[u8; 8] = b"3MSH\0\0\0\x02";
 const MESH_MAGIC_V3: &[u8; 8] = b"3MSH\0\0\0\x03";
+const MESH_MAGIC_V4: &[u8; 8] = b"3MSH\0\0\0\x04";
 const MESH_HEADER_BYTES_V2: usize = 16;
 const MESH_HEADER_BYTES_V3: usize = 20;
+const MESH_HEADER_BYTES_V4: usize = 20;
 const MESH_FLAG_NORMALS: u32 = 1;
+const MESH_FLAG_COLORS: u32 = 2;
+const MESH_FLAG_TANGENTS: u32 = 4;
+const MESH_FLAGS_V3: u32 = MESH_FLAG_NORMALS;
+const MESH_FLAGS_V4: u32 = MESH_FLAG_NORMALS | MESH_FLAG_COLORS | MESH_FLAG_TANGENTS;
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const MAX_MESH_VERTICES: usize = MAX_ASSET_BYTES / 20;
 pub(crate) const MAX_MESH_INDICES: usize = MAX_ASSET_BYTES / 4;
@@ -111,16 +117,21 @@ impl Vertex3 {
     }
 }
 
-/// Validated mesh geometry with optional per-vertex normals.
+/// Validated mesh geometry with optional per-vertex normals, colors, and tangents.
 ///
-/// `vertices` and `indices` stay public for compatibility; use [`Self::with_normals`]
-/// to attach normals so the one-normal-per-vertex invariant is checked. The native
-/// binary format is `3MSH` version 3; version 2 files without normals remain readable.
+/// `vertices` and `indices` stay public for compatibility; per-vertex attributes
+/// are attached through [`Self::with_normals`], [`Self::with_colors`], and
+/// [`Self::with_tangents`] so the one-value-per-vertex invariants are checked.
+/// The native binary format is `3MSH` version 4 when colors or tangents are
+/// present; version 3 is still written for meshes without them, and version 2,
+/// 3, and 4 files remain readable.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MeshAsset {
     /// Mesh vertices in order.
     pub vertices: Vec<Vertex3>,
     normals: Option<Vec<[f32; 3]>>,
+    colors: Option<Vec<[f32; 4]>>,
+    tangents: Option<Vec<[f32; 4]>>,
     /// Triangle index list.
     pub indices: Vec<u32>,
 }
@@ -135,6 +146,8 @@ impl MeshAsset {
         Ok(Self {
             vertices,
             normals: None,
+            colors: None,
+            tangents: None,
             indices,
         })
     }
@@ -146,6 +159,31 @@ impl MeshAsset {
     pub fn with_normals(mut self, normals: Vec<[f32; 3]>) -> Result<Self, AssetError> {
         validate_normals(&normals, self.vertices.len())?;
         self.normals = Some(normals);
+        Ok(self)
+    }
+
+    /// Attach one RGBA color per vertex.
+    ///
+    /// `colors.len()` must equal `self.vertices.len()`; every component must be
+    /// finite and lie in `[0, 1]` (out-of-range or non-finite values are rejected
+    /// with `AssetError::InvalidMesh`, never clamped). The mesh is returned
+    /// unchanged if validation fails.
+    pub fn with_colors(mut self, colors: Vec<[f32; 4]>) -> Result<Self, AssetError> {
+        validate_colors(&colors, self.vertices.len())?;
+        self.colors = Some(colors);
+        Ok(self)
+    }
+
+    /// Attach one tangent vector per vertex.
+    ///
+    /// `tangents.len()` must equal `self.vertices.len()`. Every component must be
+    /// finite, the `xyz` part must have length strictly greater than
+    /// `GA_EPSILON` (1.0e-6), and `w` must be exactly `1.0` or `-1.0` (the glTF
+    /// handedness sign); any violation returns `AssetError::InvalidMesh` without
+    /// producing a mesh. Components are stored verbatim, not normalized.
+    pub fn with_tangents(mut self, tangents: Vec<[f32; 4]>) -> Result<Self, AssetError> {
+        validate_tangents(&tangents, self.vertices.len())?;
+        self.tangents = Some(tangents);
         Ok(self)
     }
 
@@ -161,19 +199,45 @@ impl MeshAsset {
         self.normals.is_some()
     }
 
+    /// Per-vertex RGBA colors, if the mesh carries them.
+    #[must_use]
+    pub fn colors(&self) -> Option<&[[f32; 4]]> {
+        self.colors.as_deref()
+    }
+
+    /// Whether the mesh carries per-vertex colors.
+    #[must_use]
+    pub fn has_colors(&self) -> bool {
+        self.colors.is_some()
+    }
+
+    /// Per-vertex tangents (`xyz` + handedness sign `w`), if the mesh carries them.
+    #[must_use]
+    pub fn tangents(&self) -> Option<&[[f32; 4]]> {
+        self.tangents.as_deref()
+    }
+
+    /// Whether the mesh carries per-vertex tangents.
+    #[must_use]
+    pub fn has_tangents(&self) -> bool {
+        self.tangents.is_some()
+    }
+
     /// Return a transformed copy of this mesh using a `PGA3D` motor.
     ///
     /// Positions are transformed as affine points (`rotation + translation`).
     /// Normals, when present, are rotated as free directions (translation has no
     /// effect) and renormalized to unit length, so a zero or near-zero normal
     /// (`|n| <= GA_EPSILON`) is rejected with [`AssetError::Ga`] wrapping
-    /// [`GaError::DegenerateNorm`]. UV coordinates and indices are copied
-    /// verbatim. The source mesh is never mutated, and the result is validated
-    /// as a complete [`MeshAsset`].
+    /// [`GaError::DegenerateNorm`]. Tangents, when present, have their `xyz`
+    /// rotated as free directions and renormalized while `w` is preserved; colors,
+    /// UV coordinates, and indices are copied verbatim. The source mesh is never
+    /// mutated, and the result is validated as a complete [`MeshAsset`].
     ///
-    /// Invalid source mesh data (non-finite positions/UVs/normals, out-of-range
-    /// indices), meshes or indices over the asset size limits, and non-finite or
-    /// out-of-range transformed values return typed errors without producing a
+    /// Invalid source mesh data (non-finite positions/UVs/normals/colors/tangents,
+    /// out-of-range indices, out-of-range colors, zero tangents, or invalid
+    /// tangent `w`), meshes or indices over the asset size limits, and non-finite
+    /// or out-of-range transformed values return typed errors without producing a
     /// partial mesh.
     pub fn transformed(&self, motor: &Motor) -> Result<MeshAsset, AssetError> {
         if self.vertices.len() > MAX_MESH_VERTICES || self.indices.len() > MAX_MESH_INDICES {
@@ -182,6 +246,12 @@ impl MeshAsset {
         validate_mesh_data(&self.vertices, &self.indices)?;
         if let Some(normals) = self.normals.as_deref() {
             validate_normals(normals, self.vertices.len())?;
+        }
+        if let Some(colors) = self.colors.as_deref() {
+            validate_colors(colors, self.vertices.len())?;
+        }
+        if let Some(tangents) = self.tangents.as_deref() {
+            validate_tangents(tangents, self.vertices.len())?;
         }
 
         let mut vertices = Vec::new();
@@ -211,11 +281,39 @@ impl MeshAsset {
             transformed_normals = Some(out);
         }
 
-        let mesh = MeshAsset::new(vertices, indices)?;
-        match transformed_normals {
-            Some(normals) => mesh.with_normals(normals),
-            None => Ok(mesh),
+        let mut transformed_colors = None;
+        if let Some(colors) = self.colors.as_deref() {
+            let mut out = Vec::new();
+            out.try_reserve(colors.len())
+                .map_err(|_| AssetError::SizeLimit)?;
+            out.extend_from_slice(colors);
+            transformed_colors = Some(out);
         }
+
+        let mut transformed_tangents = None;
+        if let Some(tangents) = self.tangents.as_deref() {
+            let mut out = Vec::new();
+            out.try_reserve(tangents.len())
+                .map_err(|_| AssetError::SizeLimit)?;
+            for tangent in tangents {
+                let rotated = motor.transform_direction([tangent[0], tangent[1], tangent[2]])?;
+                let normalized = normalize_direction(rotated)?;
+                out.push([normalized[0], normalized[1], normalized[2], tangent[3]]);
+            }
+            transformed_tangents = Some(out);
+        }
+
+        let mut mesh = MeshAsset::new(vertices, indices)?;
+        if let Some(normals) = transformed_normals {
+            mesh = mesh.with_normals(normals)?;
+        }
+        if let Some(colors) = transformed_colors {
+            mesh = mesh.with_colors(colors)?;
+        }
+        if let Some(tangents) = transformed_tangents {
+            mesh = mesh.with_tangents(tangents)?;
+        }
+        Ok(mesh)
     }
 
     /// Replace this mesh with its motor-transformed copy.
@@ -337,20 +435,44 @@ impl MeshAsset {
         Self::decode(bytes)
     }
 
-    /// Encode the mesh into native `3MSH` version 3.
-    ///
-    /// Version 3 is always written, with the normal flag set when the mesh has normals
-    /// and clear otherwise. Version 2 files remain readable by [`Self::from_bytes`].
-    fn encode(&self) -> Result<Vec<u8>, AssetError> {
+    fn validate_for_encode(&self) -> Result<(), AssetError> {
         validate_mesh_data(&self.vertices, &self.indices)?;
         if let Some(normals) = self.normals.as_deref() {
             validate_normals(normals, self.vertices.len())?;
         }
+        if let Some(colors) = self.colors.as_deref() {
+            validate_colors(colors, self.vertices.len())?;
+        }
+        if let Some(tangents) = self.tangents.as_deref() {
+            validate_tangents(tangents, self.vertices.len())?;
+        }
+        Ok(())
+    }
+
+    /// Encode the mesh into native `3MSH` version 4 (or version 3 when the mesh
+    /// has neither colors nor tangents).
+    ///
+    /// Version 4 carries flag bits for normals, colors, and tangents; version 3
+    /// is byte-identical to the historical layout and is emitted whenever colors
+    /// and tangents are absent so existing consumers keep reading the same
+    /// documents. Version 2 files remain readable by [`Self::from_bytes`].
+    fn encode(&self) -> Result<Vec<u8>, AssetError> {
+        self.validate_for_encode()?;
         let vertex_count = u32::try_from(self.vertices.len()).map_err(|_| AssetError::SizeLimit)?;
         let index_count = u32::try_from(self.indices.len()).map_err(|_| AssetError::SizeLimit)?;
         let has_normals = self.normals.is_some();
-        let flags = if has_normals { MESH_FLAG_NORMALS } else { 0 };
-        let byte_len = MESH_HEADER_BYTES_V3
+        let has_colors = self.colors.is_some();
+        let has_tangents = self.tangents.is_some();
+        let use_v4 = has_colors || has_tangents;
+        let flags = (if has_normals { MESH_FLAG_NORMALS } else { 0 })
+            | (if has_colors { MESH_FLAG_COLORS } else { 0 })
+            | (if has_tangents { MESH_FLAG_TANGENTS } else { 0 });
+        let header_len = if use_v4 {
+            MESH_HEADER_BYTES_V4
+        } else {
+            MESH_HEADER_BYTES_V3
+        };
+        let mut byte_len = header_len
             .checked_add(
                 self.vertices
                     .len()
@@ -358,19 +480,42 @@ impl MeshAsset {
                     .ok_or(AssetError::SizeLimit)?,
             )
             .and_then(|n| n.checked_add(self.indices.len().checked_mul(4)?))
-            .and_then(|n| {
-                if has_normals {
-                    n.checked_add(self.vertices.len().checked_mul(12)?)
-                } else {
-                    Some(n)
-                }
-            })
             .ok_or(AssetError::SizeLimit)?;
+        if has_normals {
+            byte_len = byte_len
+                .checked_add(
+                    self.vertices
+                        .len()
+                        .checked_mul(12)
+                        .ok_or(AssetError::SizeLimit)?,
+                )
+                .ok_or(AssetError::SizeLimit)?;
+        }
+        if has_colors {
+            byte_len = byte_len
+                .checked_add(
+                    self.vertices
+                        .len()
+                        .checked_mul(16)
+                        .ok_or(AssetError::SizeLimit)?,
+                )
+                .ok_or(AssetError::SizeLimit)?;
+        }
+        if has_tangents {
+            byte_len = byte_len
+                .checked_add(
+                    self.vertices
+                        .len()
+                        .checked_mul(16)
+                        .ok_or(AssetError::SizeLimit)?,
+                )
+                .ok_or(AssetError::SizeLimit)?;
+        }
         if byte_len > MAX_ASSET_BYTES {
             return Err(AssetError::SizeLimit);
         }
         let mut bytes = Vec::with_capacity(byte_len);
-        bytes.extend_from_slice(MESH_MAGIC_V3);
+        bytes.extend_from_slice(if use_v4 { MESH_MAGIC_V4 } else { MESH_MAGIC_V3 });
         bytes.extend_from_slice(&vertex_count.to_le_bytes());
         bytes.extend_from_slice(&index_count.to_le_bytes());
         bytes.extend_from_slice(&flags.to_le_bytes());
@@ -389,6 +534,20 @@ impl MeshAsset {
                 }
             }
         }
+        if let Some(colors) = self.colors.as_deref() {
+            for color in colors {
+                for component in color {
+                    bytes.extend_from_slice(&component.to_le_bytes());
+                }
+            }
+        }
+        if let Some(tangents) = self.tangents.as_deref() {
+            for tangent in tangents {
+                for component in tangent {
+                    bytes.extend_from_slice(&component.to_le_bytes());
+                }
+            }
+        }
         Ok(bytes)
     }
 
@@ -400,24 +559,35 @@ impl MeshAsset {
         if magic != b"3MSH" {
             return Err(AssetError::InvalidFormat);
         }
-        let (header_len, has_normals) = parse_mesh_header(bytes)?;
+        let header = parse_mesh_header(bytes)?;
         let vertices_len =
             usize::try_from(read_u32_le(bytes, 8)?).map_err(|_| AssetError::SizeLimit)?;
         let indices_len =
             usize::try_from(read_u32_le(bytes, 12)?).map_err(|_| AssetError::SizeLimit)?;
-        let mut expected = header_len
+        let mut expected = header
+            .header_len
             .checked_add(vertices_len.checked_mul(20).ok_or(AssetError::SizeLimit)?)
             .and_then(|n| n.checked_add(indices_len.checked_mul(4)?))
             .ok_or(AssetError::SizeLimit)?;
-        if has_normals {
+        if header.has_normals {
             expected = expected
                 .checked_add(vertices_len.checked_mul(12).ok_or(AssetError::SizeLimit)?)
+                .ok_or(AssetError::SizeLimit)?;
+        }
+        if header.has_colors {
+            expected = expected
+                .checked_add(vertices_len.checked_mul(16).ok_or(AssetError::SizeLimit)?)
+                .ok_or(AssetError::SizeLimit)?;
+        }
+        if header.has_tangents {
+            expected = expected
+                .checked_add(vertices_len.checked_mul(16).ok_or(AssetError::SizeLimit)?)
                 .ok_or(AssetError::SizeLimit)?;
         }
         if expected != bytes.len() {
             return Err(AssetError::InvalidFormat);
         }
-        let mut offset = header_len;
+        let mut offset = header.header_len;
         let mut vertices = Vec::with_capacity(vertices_len);
         for _ in 0..vertices_len {
             let mut position = [0.0; 3];
@@ -437,8 +607,8 @@ impl MeshAsset {
             indices.push(read_u32_le(bytes, offset)?);
             offset = offset.checked_add(4).ok_or(AssetError::InvalidFormat)?;
         }
-        let mesh = Self::new(vertices, indices)?;
-        if has_normals {
+        let mut mesh = Self::new(vertices, indices)?;
+        if header.has_normals {
             let mut normals = Vec::with_capacity(vertices_len);
             for _ in 0..vertices_len {
                 let mut normal = [0.0; 3];
@@ -448,32 +618,73 @@ impl MeshAsset {
                 }
                 normals.push(normal);
             }
-            mesh.with_normals(normals)
-        } else {
-            Ok(mesh)
+            mesh = mesh.with_normals(normals)?;
         }
+        if header.has_colors {
+            let mut colors = Vec::with_capacity(vertices_len);
+            for _ in 0..vertices_len {
+                let mut color = [0.0; 4];
+                for component in &mut color {
+                    *component = read_f32_le(bytes, offset)?;
+                    offset = offset.checked_add(4).ok_or(AssetError::InvalidFormat)?;
+                }
+                colors.push(color);
+            }
+            mesh = mesh.with_colors(colors)?;
+        }
+        if header.has_tangents {
+            let mut tangents = Vec::with_capacity(vertices_len);
+            for _ in 0..vertices_len {
+                let mut tangent = [0.0; 4];
+                for component in &mut tangent {
+                    *component = read_f32_le(bytes, offset)?;
+                    offset = offset.checked_add(4).ok_or(AssetError::InvalidFormat)?;
+                }
+                tangents.push(tangent);
+            }
+            mesh = mesh.with_tangents(tangents)?;
+        }
+        Ok(mesh)
     }
 }
 
-fn parse_mesh_header(bytes: &[u8]) -> Result<(usize, bool), AssetError> {
+struct MeshHeader {
+    header_len: usize,
+    has_normals: bool,
+    has_colors: bool,
+    has_tangents: bool,
+}
+
+fn parse_mesh_header(bytes: &[u8]) -> Result<MeshHeader, AssetError> {
     let magic = bytes.get(..8).ok_or(AssetError::InvalidFormat)?;
     if magic == MESH_MAGIC_V2 {
-        return Ok((MESH_HEADER_BYTES_V2, false));
+        return Ok(MeshHeader {
+            header_len: MESH_HEADER_BYTES_V2,
+            has_normals: false,
+            has_colors: false,
+            has_tangents: false,
+        });
     }
-    if magic != MESH_MAGIC_V3 {
+    let (header_len, allowed_flags) = if magic == MESH_MAGIC_V3 {
+        (MESH_HEADER_BYTES_V3, MESH_FLAGS_V3)
+    } else if magic == MESH_MAGIC_V4 {
+        (MESH_HEADER_BYTES_V4, MESH_FLAGS_V4)
+    } else {
         return Err(AssetError::UnsupportedFormat);
-    }
-    if bytes.len() < MESH_HEADER_BYTES_V3 {
+    };
+    if bytes.len() < header_len {
         return Err(AssetError::InvalidFormat);
     }
     let flags = read_u32_le(bytes, 16)?;
-    if flags & !MESH_FLAG_NORMALS != 0 {
+    if flags & !allowed_flags != 0 {
         return Err(AssetError::InvalidFormat);
     }
-    Ok((
-        MESH_HEADER_BYTES_V3,
-        flags & MESH_FLAG_NORMALS == MESH_FLAG_NORMALS,
-    ))
+    Ok(MeshHeader {
+        header_len,
+        has_normals: flags & MESH_FLAG_NORMALS == MESH_FLAG_NORMALS,
+        has_colors: flags & MESH_FLAG_COLORS == MESH_FLAG_COLORS,
+        has_tangents: flags & MESH_FLAG_TANGENTS == MESH_FLAG_TANGENTS,
+    })
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, AssetError> {
@@ -517,6 +728,44 @@ pub(crate) fn validate_normals(
             .any(|normal| normal.iter().any(|component| !component.is_finite()))
     {
         return Err(AssetError::InvalidMesh);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_colors(colors: &[[f32; 4]], vertex_count: usize) -> Result<(), AssetError> {
+    if colors.len() != vertex_count
+        || colors.iter().any(|color| {
+            color
+                .iter()
+                .any(|component| !component.is_finite() || !(0.0..=1.0).contains(component))
+        })
+    {
+        return Err(AssetError::InvalidMesh);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_tangents(
+    tangents: &[[f32; 4]],
+    vertex_count: usize,
+) -> Result<(), AssetError> {
+    if tangents.len() != vertex_count {
+        return Err(AssetError::InvalidMesh);
+    }
+    for tangent in tangents {
+        if tangent.iter().any(|component| !component.is_finite()) {
+            return Err(AssetError::InvalidMesh);
+        }
+        let [x, y, z, w] = *tangent;
+        if w != 1.0 && w != -1.0 {
+            return Err(AssetError::InvalidMesh);
+        }
+        let length_squared =
+            f64::from(x) * f64::from(x) + f64::from(y) * f64::from(y) + f64::from(z) * f64::from(z);
+        let length = length_squared.sqrt();
+        if !length.is_finite() || length <= f64::from(GA_EPSILON) {
+            return Err(AssetError::InvalidMesh);
+        }
     }
     Ok(())
 }
@@ -1655,6 +1904,10 @@ mod tests {
 
     const SAMPLE_OBJ: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nf 1/1 2/1 3/1\n";
 
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1.0e-5
+    }
+
     #[test]
     fn validates_texture_layout_and_mesh_indices() {
         assert!(TextureAsset::new(2, 2, vec![0; 15]).is_err());
@@ -1791,7 +2044,7 @@ mod tests {
             Err(AssetError::UnsupportedFormat)
         ));
         let mut unknown = old.clone();
-        unknown[7] = 4;
+        unknown[7] = 5;
         assert!(matches!(
             MeshAsset::decode(&unknown),
             Err(AssetError::UnsupportedFormat)
@@ -1800,6 +2053,223 @@ mod tests {
         bad_vertices.vertices[0].position[1] = f32::NAN;
         assert!(matches!(
             bad_vertices.encode(),
+            Err(AssetError::InvalidMesh)
+        ));
+    }
+
+    #[test]
+    fn mesh_colors_and_tangents_validate_ranges_and_lengths() {
+        let base = sample_mesh();
+        assert!(!base.has_colors());
+        assert!(!base.has_tangents());
+        assert_eq!(base.colors(), None);
+        assert_eq!(base.tangents(), None);
+
+        let colors = vec![
+            [1.0, 0.5, 0.25, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.25, 0.75, 1.0, 1.0],
+        ];
+        let mesh = base.clone().with_colors(colors.clone()).unwrap();
+        assert!(mesh.has_colors());
+        assert_eq!(mesh.colors(), Some(colors.as_slice()));
+        assert!(!mesh.has_tangents());
+
+        // Wrong length, NaN/Inf, and out-of-range channels are rejected.
+        assert!(matches!(
+            base.clone().with_colors(vec![colors[0], colors[1]]),
+            Err(AssetError::InvalidMesh)
+        ));
+        for bad_color in [
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [0.0, f32::INFINITY, 0.0, 1.0],
+            [-0.01, 0.0, 0.0, 1.0],
+            [0.0, 1.01, 0.0, 1.0],
+        ] {
+            let mut bad = colors.clone();
+            bad[1] = bad_color;
+            assert!(matches!(
+                base.clone().with_colors(bad),
+                Err(AssetError::InvalidMesh)
+            ));
+        }
+
+        let tangents = vec![
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ];
+        let mesh = base.clone().with_tangents(tangents.clone()).unwrap();
+        assert!(mesh.has_tangents());
+        assert_eq!(mesh.tangents(), Some(tangents.as_slice()));
+        assert!(!mesh.has_colors());
+        assert!(matches!(
+            base.clone().with_tangents(vec![tangents[0], tangents[1]]),
+            Err(AssetError::InvalidMesh)
+        ));
+        for bad_tangent in [
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0e-7, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.5],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 2.0],
+        ] {
+            let mut bad = tangents.clone();
+            bad[1] = bad_tangent;
+            assert!(
+                matches!(
+                    base.clone().with_tangents(bad),
+                    Err(AssetError::InvalidMesh)
+                ),
+                "expected rejection for {bad_tangent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_v4_round_trip_preserves_colors_tangents_and_normals() {
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        let mesh = sample_mesh()
+            .with_normals(vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+            .unwrap()
+            .with_colors(vec![
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 0.5],
+                [0.0, 0.0, 1.0, 0.0],
+            ])
+            .unwrap()
+            .with_tangents(vec![
+                [d, d, 0.0, 1.0],
+                [0.0, 1.0, 0.0, -1.0],
+                [0.0, 0.0, 1.0, 1.0],
+            ])
+            .unwrap();
+        let bytes = mesh.to_bytes().unwrap();
+        assert_eq!(&bytes[..8], MESH_MAGIC_V4);
+        assert_eq!(
+            &bytes[16..20],
+            &(MESH_FLAG_NORMALS | MESH_FLAG_COLORS | MESH_FLAG_TANGENTS).to_le_bytes()
+        );
+        let decoded = MeshAsset::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, mesh);
+        assert_eq!(decoded.normals(), mesh.normals());
+        assert_eq!(decoded.colors(), mesh.colors());
+        assert_eq!(decoded.tangents(), mesh.tangents());
+
+        // Colors-only and tangents-only meshes also use v4 with exact flag bits.
+        let colors_only = sample_mesh()
+            .with_colors(vec![[0.1, 0.2, 0.3, 0.4]; 3])
+            .unwrap();
+        let color_bytes = colors_only.to_bytes().unwrap();
+        assert_eq!(&color_bytes[..8], MESH_MAGIC_V4);
+        assert_eq!(&color_bytes[16..20], &MESH_FLAG_COLORS.to_le_bytes());
+        assert_eq!(MeshAsset::from_bytes(&color_bytes).unwrap(), colors_only);
+
+        let tangents_only = sample_mesh()
+            .with_tangents(vec![[1.0, 0.0, 0.0, -1.0]; 3])
+            .unwrap();
+        let tangent_bytes = tangents_only.to_bytes().unwrap();
+        assert_eq!(&tangent_bytes[..8], MESH_MAGIC_V4);
+        assert_eq!(&tangent_bytes[16..20], &MESH_FLAG_TANGENTS.to_le_bytes());
+        assert_eq!(
+            MeshAsset::from_bytes(&tangent_bytes).unwrap(),
+            tangents_only
+        );
+
+        // Meshes without colors/tangents keep emitting byte-compatible v3.
+        let plain = sample_mesh()
+            .with_normals(vec![[0.0, 0.0, 1.0]; 3])
+            .unwrap();
+        let plain_bytes = plain.to_bytes().unwrap();
+        assert_eq!(&plain_bytes[..8], MESH_MAGIC_V3);
+        assert_eq!(&plain_bytes[16..20], &MESH_FLAG_NORMALS.to_le_bytes());
+    }
+
+    #[test]
+    fn mesh_v4_rejects_corruption_and_reserved_flags() {
+        let mesh = sample_mesh()
+            .with_colors(vec![[0.5, 0.5, 0.5, 1.0]; 3])
+            .unwrap()
+            .with_tangents(vec![[1.0, 0.0, 0.0, 1.0]; 3])
+            .unwrap();
+        let bytes = mesh.to_bytes().unwrap();
+        // v4 rejects version-3-only flag masking: bit 3 is reserved.
+        let mut bad_flags = bytes.clone();
+        bad_flags[16..20].copy_from_slice(&8_u32.to_le_bytes());
+        assert!(matches!(
+            MeshAsset::decode(&bad_flags),
+            Err(AssetError::InvalidFormat)
+        ));
+        // A v3 header with color/tangent bits set is invalid.
+        let mut v3_flags = bytes.clone();
+        v3_flags[..8].copy_from_slice(MESH_MAGIC_V3);
+        assert!(matches!(
+            MeshAsset::decode(&v3_flags),
+            Err(AssetError::InvalidFormat)
+        ));
+        // Truncation and payload corruption are detected.
+        assert!(matches!(
+            MeshAsset::decode(&bytes[..bytes.len() - 1]),
+            Err(AssetError::InvalidFormat)
+        ));
+        let mut out_of_range_color = bytes.clone();
+        let color_offset = MESH_HEADER_BYTES_V4 + mesh.vertices.len() * 20 + mesh.indices.len() * 4;
+        out_of_range_color[color_offset..color_offset + 4].copy_from_slice(&1.5_f32.to_le_bytes());
+        assert!(matches!(
+            MeshAsset::decode(&out_of_range_color),
+            Err(AssetError::InvalidMesh)
+        ));
+        let mut zero_tangent = bytes;
+        let tangent_offset = color_offset + mesh.vertices.len() * 16;
+        zero_tangent[tangent_offset..tangent_offset + 12]
+            .copy_from_slice(&[0.0_f32.to_le_bytes(); 3].concat());
+        assert!(matches!(
+            MeshAsset::decode(&zero_tangent),
+            Err(AssetError::InvalidMesh)
+        ));
+    }
+
+    #[test]
+    fn transformed_mesh_preserves_colors_and_rotates_tangents() {
+        let mesh = sample_mesh()
+            .with_colors(vec![
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 0.5],
+                [0.0, 0.0, 1.0, 1.0],
+            ])
+            .unwrap()
+            .with_tangents(vec![
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, -1.0],
+                [1.0, 1.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let rotated = mesh
+            .rotate([0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2)
+            .unwrap();
+        assert_eq!(rotated.colors(), mesh.colors());
+        let tangents = rotated.tangents().expect("tangents preserved");
+        assert!(approx(tangents[0][0], 0.0) && approx(tangents[0][1], 1.0));
+        assert_eq!(tangents[0][3], 1.0);
+        assert!(approx(tangents[1][0], -1.0) && approx(tangents[1][1], 0.0));
+        assert_eq!(tangents[1][3], -1.0);
+        // Non-unit tangent xyz is normalized by rotation, w is untouched.
+        let len = (tangents[2][0] * tangents[2][0] + tangents[2][1] * tangents[2][1]).sqrt();
+        assert!(approx(len, 1.0));
+        assert_eq!(tangents[2][3], 1.0);
+
+        // Invalid stored attributes are rejected before transformation.
+        let mut invalid = mesh.clone();
+        invalid.colors = Some(vec![[2.0, 0.0, 0.0, 1.0]; 3]);
+        assert!(matches!(
+            invalid.rotate([0.0, 0.0, 1.0], 0.1),
+            Err(AssetError::InvalidMesh)
+        ));
+        let mut invalid_tangent = mesh;
+        invalid_tangent.tangents = Some(vec![[0.0, 0.0, 0.0, 1.0]; 3]);
+        assert!(matches!(
+            invalid_tangent.rotate([0.0, 0.0, 1.0], 0.1),
             Err(AssetError::InvalidMesh)
         ));
     }

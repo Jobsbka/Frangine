@@ -177,6 +177,11 @@ pub struct EditorApp {
 }
 
 impl EditorApp {
+    #[cfg(test)]
+    pub(crate) fn draw_list(&self) -> &threetone::ui_core::UiDrawList {
+        self.ui.draw_list()
+    }
+
     /// Create the editor application at the given logical window size.
     ///
     /// `project_dir` is the project directory; project files are addressed as
@@ -313,8 +318,19 @@ impl EditorApp {
         if self.model.animation.playing {
             self.model.animation.advance(f64::from(dt));
         }
-        self.model.apply_navigation_keys(snapshot, dt);
-        self.model.handle_shortcuts(snapshot);
+        if self.model.replay.is_playing() {
+            self.model.replay.tick(dt);
+        }
+        self.model.rigging_ragdoll_tick(dt);
+        self.model.playtest.tick(dt);
+        let playtest_active = self.model.playtest.is_playing();
+        let playtest_consumed = self.model.playtest.handle_play_input(snapshot);
+        if !playtest_active {
+            self.model.apply_navigation_keys(snapshot, dt);
+        }
+        if !playtest_consumed {
+            self.model.handle_shortcuts(snapshot);
+        }
         if self.model.quit {
             return;
         }
@@ -641,7 +657,10 @@ impl EditorApp {
                     | Panel::Story
                     | Panel::Dcc
                     | Panel::Animation
-                    | Panel::Materials => {}
+                    | Panel::Materials
+                    | Panel::Localization
+                    | Panel::Replay
+                    | Panel::Playtest => {}
                 }
             }
         }
@@ -701,7 +720,10 @@ impl EditorApp {
                     | Panel::Story
                     | Panel::Dcc
                     | Panel::Animation
-                    | Panel::Materials => {}
+                    | Panel::Materials
+                    | Panel::Localization
+                    | Panel::Replay
+                    | Panel::Playtest => {}
                 }
             }
         }
@@ -866,7 +888,10 @@ impl EditorApp {
                     | Panel::Story
                     | Panel::Dcc
                     | Panel::Animation
-                    | Panel::Materials => {}
+                    | Panel::Materials
+                    | Panel::Localization
+                    | Panel::Replay
+                    | Panel::Playtest => {}
                 }
             }
         }
@@ -3288,6 +3313,9 @@ fn draw_panel(
             Panel::Materials => draw_materials_panel(ctx, content),
             Panel::Outliner => draw_outliner_panel(ctx, content),
             Panel::TimelineLog => draw_timeline_log_panel(ctx, content),
+            Panel::Localization => draw_localization_panel(ctx, content),
+            Panel::Replay => draw_replay_panel(ctx, content),
+            Panel::Playtest => draw_playtest_panel(ctx, content),
         }?;
         if floating {
             let border = ctx.model.dock.style().floating_border;
@@ -9396,6 +9424,284 @@ fn draw_rigging_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
         status_color,
     )?;
 
+    // -- Ragdoll preview (T-325d) -----------------------------------------
+    y += 6.0;
+    let rag_title = fit_text_with_ellipsis(s.ragdoll_title, (right - x).max(0.0), 11.0);
+    if !rag_title.is_empty() {
+        draw_text(ui, text, ppp, &rag_title, x, y, 11.0, accent)?;
+    }
+    y += 16.0;
+
+    let rag_actions = [
+        (s.ragdoll_start, "rigging.ragdoll.start"),
+        (s.ragdoll_reset, "rigging.ragdoll.reset"),
+        (
+            if model.rigging.ragdoll.playing {
+                s.ragdoll_pause
+            } else {
+                s.ragdoll_play
+            },
+            "rigging.ragdoll.play",
+        ),
+        (s.ragdoll_step, "rigging.ragdoll.step"),
+    ];
+    let rag_labels: Vec<&str> = rag_actions.iter().map(|(label, _)| *label).collect();
+    let (rag_rects, rag_next_y) =
+        layout_button_flow(&rag_labels, x, y, right, content, 10.0, 14.0, 52.0, 20.0);
+    for ((label, key), rect) in rag_actions.into_iter().zip(rag_rects) {
+        if rect.width() <= 0.0 {
+            continue;
+        }
+        let active = match key {
+            "rigging.ragdoll.play" => model.rigging.ragdoll.playing,
+            _ => false,
+        };
+        let color = if active { accent } else { text_color };
+        if ui_button(ui, text, ppp, key, rect, label, true, color)? {
+            match key {
+                "rigging.ragdoll.start" => model.rigging_ragdoll_start(),
+                "rigging.ragdoll.reset" => model.rigging_ragdoll_reset(),
+                "rigging.ragdoll.play" => model.rigging_ragdoll_toggle_play(),
+                "rigging.ragdoll.step" => model.rigging_ragdoll_step(),
+                _ => {}
+            }
+        }
+    }
+    y = rag_next_y + 2.0;
+
+    let impulse_actions = [
+        (
+            s.ragdoll_impulse_xp,
+            "rigging.ragdoll.impulse_xp",
+            [
+                crate::rigging::RagdollPreviewState::DEFAULT_IMPULSE,
+                0.0,
+                0.0,
+            ],
+        ),
+        (
+            s.ragdoll_impulse_xn,
+            "rigging.ragdoll.impulse_xn",
+            [
+                -crate::rigging::RagdollPreviewState::DEFAULT_IMPULSE,
+                0.0,
+                0.0,
+            ],
+        ),
+        (
+            s.ragdoll_impulse_yp,
+            "rigging.ragdoll.impulse_yp",
+            [
+                0.0,
+                crate::rigging::RagdollPreviewState::DEFAULT_IMPULSE,
+                0.0,
+            ],
+        ),
+        (
+            s.ragdoll_impulse_yn,
+            "rigging.ragdoll.impulse_yn",
+            [
+                0.0,
+                -crate::rigging::RagdollPreviewState::DEFAULT_IMPULSE,
+                0.0,
+            ],
+        ),
+        (s.ragdoll_save, "rigging.ragdoll.save", [0.0, 0.0, 0.0]),
+        (s.ragdoll_load, "rigging.ragdoll.load", [0.0, 0.0, 0.0]),
+    ];
+    let impulse_labels: Vec<&str> = impulse_actions.iter().map(|(label, _, _)| *label).collect();
+    let (impulse_rects, impulse_next_y) = layout_button_flow(
+        &impulse_labels,
+        x,
+        y,
+        right,
+        content,
+        10.0,
+        14.0,
+        44.0,
+        20.0,
+    );
+    for ((label, key, impulse), rect) in impulse_actions.into_iter().zip(impulse_rects) {
+        if rect.width() <= 0.0 {
+            continue;
+        }
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "rigging.ragdoll.save" => model.rigging_ragdoll_save(),
+                "rigging.ragdoll.load" => model.rigging_ragdoll_load(),
+                _ => model.rigging_ragdoll_impulse(impulse),
+            }
+        }
+    }
+    y = impulse_next_y + 2.0;
+
+    let selected_joint = model
+        .rigging
+        .ragdoll
+        .resolved_selected_joint()
+        .map_or_else(|| "-".to_owned(), |v| v.to_string());
+    let status = format!(
+        "{}: {} | {}: {} | {}: {} | {}: {} | {}: {} | {:.3}s",
+        s.ragdoll_status,
+        if model.rigging.ragdoll.ragdoll.is_some() {
+            s.ragdoll_active
+        } else {
+            s.ragdoll_inactive
+        },
+        s.ragdoll_bodies,
+        model.rigging.ragdoll.last_body_count,
+        s.ragdoll_joints,
+        model
+            .rigging
+            .ragdoll
+            .ragdoll
+            .as_ref()
+            .map_or(0, threetone::ragdoll::Ragdoll::len),
+        s.ragdoll_steps,
+        model.rigging.ragdoll.step_count,
+        s.ragdoll_joint,
+        selected_joint,
+        model.rigging.ragdoll.sim_time_s,
+    );
+    let status_line = fit_text_with_ellipsis(&status, (right - x).max(0.0), 9.0);
+    if !status_line.is_empty() {
+        draw_text(ui, text, ppp, &status_line, x, y, 9.0, muted)?;
+    }
+    y += 13.0;
+
+    if !model.rigging.ragdoll.last_message.is_empty() {
+        let msg_color = if model.rigging.ragdoll.last_ok {
+            theme.colors.success
+        } else {
+            theme.colors.danger
+        };
+        let msg = fit_text_with_ellipsis(
+            &model.rigging.ragdoll.last_message,
+            (right - x).max(0.0),
+            9.0,
+        );
+        if !msg.is_empty() {
+            draw_text(ui, text, ppp, &msg, x, y, 9.0, msg_color)?;
+        }
+        y += 13.0;
+    }
+
+    // Preview box
+    let preview_h = 140.0_f32.min((content.max.y - y - 8.0).max(60.0));
+    let preview_rect = make_rect(x, y, right, y + preview_h, content);
+    if preview_rect.width() > 20.0 && preview_rect.height() > 20.0 {
+        fill_rect(
+            ui,
+            ppp,
+            preview_rect,
+            theme.colors.background.with_alpha(180),
+        )?;
+        outline_rect(ui, ppp, preview_rect, 1.0, muted)?;
+        let points = model.rigging.ragdoll.preview_points();
+        if points.is_empty() {
+            let hint = fit_text_with_ellipsis(
+                s.ragdoll_no_state,
+                (preview_rect.width() - 8.0).max(0.0),
+                10.0,
+            );
+            if !hint.is_empty() {
+                let _ = draw_text(
+                    ui,
+                    text,
+                    ppp,
+                    &hint,
+                    preview_rect.min.x + 4.0,
+                    preview_rect.min.y + 4.0,
+                    10.0,
+                    muted,
+                );
+            }
+        } else {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for (_, p) in &points {
+                if p[0].is_finite() && p[1].is_finite() {
+                    min_x = min_x.min(p[0]);
+                    max_x = max_x.max(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_y = max_y.max(p[1]);
+                }
+            }
+            if !min_x.is_finite() {
+                min_x = -1.0;
+                max_x = 1.0;
+                min_y = -1.0;
+                max_y = 1.0;
+            }
+            let span_x = (max_x - min_x).abs().max(0.5);
+            let span_y = (max_y - min_y).abs().max(0.5);
+            let pad = 10.0;
+            let inner_w = (preview_rect.width() - pad * 2.0).max(1.0);
+            let inner_h = (preview_rect.height() - pad * 2.0).max(1.0);
+            let scale = (inner_w / span_x).min(inner_h / span_y);
+            let cx = preview_rect.min.x + preview_rect.width() * 0.5;
+            let cy = preview_rect.min.y + preview_rect.height() * 0.5;
+            let center_x = (min_x + max_x) * 0.5;
+            let center_y = (min_y + max_y) * 0.5;
+            let map_pt = |p: [f32; 3]| -> (f32, f32) {
+                let px = cx + (p[0] - center_x) * scale;
+                let py = cy - (p[1] - center_y) * scale;
+                (
+                    px.clamp(preview_rect.min.x + 2.0, preview_rect.max.x - 2.0),
+                    py.clamp(preview_rect.min.y + 2.0, preview_rect.max.y - 2.0),
+                )
+            };
+
+            let joint_positions: std::collections::BTreeMap<usize, [f32; 3]> =
+                points.iter().copied().collect();
+            for (joint_index, pos) in &points {
+                let parent = if *joint_index < model.rigging.skeleton.len() {
+                    model
+                        .rigging
+                        .skeleton
+                        .joint(*joint_index)
+                        .and_then(|j| j.parent)
+                } else if *joint_index > 0 {
+                    Some(*joint_index - 1)
+                } else {
+                    None
+                };
+                if let Some(parent_index) = parent {
+                    if let Some(parent_pos) = joint_positions.get(&parent_index) {
+                        let (ax, ay) = map_pt(*parent_pos);
+                        let (bx, by) = map_pt(*pos);
+                        let _ = draw_line_segment(
+                            ui,
+                            ppp,
+                            Vec2::new(ax, ay),
+                            Vec2::new(bx, by),
+                            1.5,
+                            accent,
+                        );
+                    }
+                }
+            }
+            let selected = model.rigging.ragdoll.resolved_selected_joint();
+            for (joint_index, pos) in &points {
+                let (px, py) = map_pt(*pos);
+                let is_selected = selected == Some(*joint_index);
+                let color = if is_selected {
+                    theme.colors.warning
+                } else {
+                    theme.colors.success
+                };
+                let r = if is_selected { 4.0 } else { 3.0 };
+                let dot = make_rect(px - r, py - r, px + r, py + r, preview_rect);
+                if dot.width() > 0.0 && dot.height() > 0.0 {
+                    let _ = fill_rect(ui, ppp, dot, color);
+                }
+            }
+        }
+    }
+    y += preview_h + 4.0;
+
     let content_height = (y - start_y).max(0.0);
     let max_scroll = (content_height + 8.0 - content.height()).max(0.0);
     **rigging_max_scroll = max_scroll;
@@ -9694,6 +10000,1265 @@ fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
         let thumb = make_rect(track.min.x, thumb_y, track.max.x, thumb_y + thumb_h, track);
         fill_rect(ui, ppp, thumb, theme.colors.accent)?;
     }
+    Ok(())
+}
+
+fn draw_localization_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        theme,
+        ppp,
+        ..
+    } = ctx;
+    let ppp = *ppp;
+    let clip =
+        threetone::ui_core::ClipRect::from_logical(content, ppp).map_err(|e| e.to_string())?;
+    ui.draw_list_mut()
+        .push_clip(clip)
+        .map_err(|e| e.to_string())?;
+
+    let result = (|| -> Result<(), String> {
+        let lang = model.lang;
+        let strings = lang.s();
+        let left = content.min.x + 8.0;
+        let right = content.max.x - 8.0;
+        let mut cursor_y = content.min.y + 6.0;
+        let accent = theme.colors.accent;
+        let text_color = theme.colors.text;
+        let muted = theme.colors.text_muted;
+        let err_color = Color::new(255, 120, 120, 255);
+        let ok_color = Color::new(140, 220, 140, 255);
+        let button_h = 20.0;
+
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.panel_localization,
+            left,
+            cursor_y,
+            12.0,
+            accent,
+        )?;
+        cursor_y += 18.0;
+
+        let mut bx = left;
+        let actions: [(&str, &str); 5] = [
+            ("loc.export", strings.loc_export),
+            ("loc.pseudo_toggle", strings.loc_pseudo),
+            ("loc.width_minus", "-"),
+            ("loc.width_plus", "+"),
+            ("loc.filter_clear", strings.console_clear),
+        ];
+        for (id, label) in actions {
+            let w = (approx_text_width(label, 10.5) + 14.0).max(28.0);
+            if bx + w > right {
+                bx = left;
+                cursor_y += button_h + 4.0;
+            }
+            let rect = make_rect(
+                bx,
+                cursor_y,
+                (bx + w).min(right),
+                cursor_y + button_h,
+                content,
+            );
+            if rect.width() > 0.0 && ui_button(ui, text, ppp, id, rect, label, true, text_color)? {
+                match id {
+                    "loc.export" => {
+                        let project_dir = model.project_dir.clone();
+                        let _ = model
+                            .localization
+                            .export_catalog(Some(project_dir.as_path()));
+                    }
+                    "loc.pseudo_toggle" => {
+                        model.localization.toggle_pseudo_mode();
+                    }
+                    "loc.width_minus" => {
+                        model.localization.step_width_limit(-1);
+                    }
+                    "loc.width_plus" => {
+                        model.localization.step_width_limit(1);
+                    }
+                    "loc.filter_clear" => {
+                        model.localization.clear_filter();
+                    }
+                    _ => {}
+                }
+            }
+            bx += w + 6.0;
+        }
+        cursor_y += button_h + 6.0;
+
+        let filter_label = format!(
+            "{}: {}",
+            strings.loc_filter,
+            if model.localization.filter().is_empty() {
+                strings.loc_search_hint
+            } else {
+                model.localization.filter()
+            }
+        );
+        draw_text(ui, text, ppp, &filter_label, left, cursor_y, 10.0, muted)?;
+        let use_search_label = strings.tb_search;
+        let usw = (approx_text_width(use_search_label, 10.0) + 14.0).max(52.0);
+        let use_rect = make_rect(right - usw, cursor_y - 2.0, right, cursor_y + 18.0, content);
+        if use_rect.width() > 0.0
+            && ui_button(
+                ui,
+                text,
+                ppp,
+                "loc.filter_from_search",
+                use_rect,
+                use_search_label,
+                true,
+                text_color,
+            )?
+        {
+            let q = model.global_search.clone();
+            model.localization.set_filter(&q);
+        }
+        cursor_y += 20.0;
+
+        let summary = model.localization.summary();
+        let summary_line = format!(
+            "{}: {}   {}: {}   {}: {}   {}: {}",
+            strings.loc_total,
+            summary.total,
+            strings.loc_overflow,
+            summary.overflow_count,
+            strings.loc_empty,
+            summary.empty_count,
+            strings.loc_same,
+            summary.same_ru_en_count
+        );
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &summary_line,
+            left,
+            cursor_y,
+            10.0,
+            text_color,
+        )?;
+        cursor_y += 16.0;
+        let width_line = format!(
+            "{}: {} {}",
+            strings.loc_width_limit,
+            model.localization.width_limit(),
+            strings.loc_units
+        );
+        draw_text(ui, text, ppp, &width_line, left, cursor_y, 10.0, muted)?;
+        if let Some(key) = summary.longest_key {
+            let longest = format!(
+                "{}: {} (RU {} / EN {})",
+                strings.loc_longest, key, summary.longest_ru_units, summary.longest_en_units
+            );
+            draw_text(ui, text, ppp, &longest, left + 180.0, cursor_y, 10.0, muted)?;
+        }
+        cursor_y += 18.0;
+
+        if let Some(entry) = model.localization.selected_entry() {
+            let selected_line = format!("{}: {}", strings.loc_selected, entry.key);
+            draw_text(ui, text, ppp, &selected_line, left, cursor_y, 10.5, accent)?;
+            cursor_y += 16.0;
+            let ru_units = threetone::locale::display_units(entry.ru);
+            let en_units = threetone::locale::display_units(entry.en);
+            let ru_ok =
+                threetone::locale::fits_ui_width(entry.ru, model.localization.width_limit());
+            let en_ok =
+                threetone::locale::fits_ui_width(entry.en, model.localization.width_limit());
+            let ru_line = format!("RU ({} {}): {}", ru_units, strings.loc_units, entry.ru);
+            let en_line = format!("EN ({} {}): {}", en_units, strings.loc_units, entry.en);
+            draw_text(
+                ui,
+                text,
+                ppp,
+                &ru_line,
+                left,
+                cursor_y,
+                10.0,
+                if ru_ok { text_color } else { err_color },
+            )?;
+            cursor_y += 14.0;
+            draw_text(
+                ui,
+                text,
+                ppp,
+                &en_line,
+                left,
+                cursor_y,
+                10.0,
+                if en_ok { text_color } else { err_color },
+            )?;
+            cursor_y += 16.0;
+            if let Some((pru, pen)) = model.localization.selected_pseudo_preview() {
+                draw_text(
+                    ui,
+                    text,
+                    ppp,
+                    &format!("{} (RU): {}", strings.loc_preview, pru),
+                    left,
+                    cursor_y,
+                    9.5,
+                    muted,
+                )?;
+                cursor_y += 13.0;
+                draw_text(
+                    ui,
+                    text,
+                    ppp,
+                    &format!("{} (EN): {}", strings.loc_preview, pen),
+                    left,
+                    cursor_y,
+                    9.5,
+                    muted,
+                )?;
+                cursor_y += 15.0;
+            }
+        } else {
+            draw_text(
+                ui,
+                text,
+                ppp,
+                strings.loc_no_selection,
+                left,
+                cursor_y,
+                10.0,
+                muted,
+            )?;
+            cursor_y += 16.0;
+        }
+
+        if let Some(err) = model.localization.last_error() {
+            draw_text(ui, text, ppp, err, left, cursor_y, 9.5, err_color)?;
+            cursor_y += 14.0;
+        } else if !model.localization.status().is_empty() {
+            draw_text(
+                ui,
+                text,
+                ppp,
+                model.localization.status(),
+                left,
+                cursor_y,
+                9.5,
+                ok_color,
+            )?;
+            cursor_y += 14.0;
+        }
+        if let Some(path) = model.localization.last_export_path() {
+            let p = format!("{}: {}", strings.loc_catalog_path, path.display());
+            draw_text(ui, text, ppp, &p, left, cursor_y, 9.0, muted)?;
+            cursor_y += 13.0;
+        }
+
+        let header = format!("{} | RU | EN | {}", strings.loc_key, strings.loc_units);
+        draw_text(ui, text, ppp, &header, left, cursor_y, 9.5, muted)?;
+        cursor_y += 14.0;
+
+        let filtered = model.localization.filtered_indices();
+        let row_h = 16.0;
+        let max_y = content.max.y - 8.0;
+        let mut shown = 0usize;
+        for index in filtered {
+            if cursor_y + row_h > max_y {
+                break;
+            }
+            if let Some(entry) = model.localization.entries().get(index).copied() {
+                let selected = model.localization.selected() == index;
+                let ru_units = threetone::locale::display_units(entry.ru);
+                let en_units = threetone::locale::display_units(entry.en);
+                let overflow =
+                    !threetone::locale::fits_ui_width(entry.ru, model.localization.width_limit())
+                        || !threetone::locale::fits_ui_width(
+                            entry.en,
+                            model.localization.width_limit(),
+                        );
+                let color = if selected {
+                    accent
+                } else if overflow {
+                    err_color
+                } else {
+                    text_color
+                };
+                let ru_short = threetone::locale::truncate_with_ellipsis(entry.ru, 18);
+                let en_short = threetone::locale::truncate_with_ellipsis(entry.en, 18);
+                let line = format!(
+                    "{} | {} | {} | {}/{}",
+                    entry.key, ru_short, en_short, ru_units, en_units
+                );
+                let row_rect =
+                    make_rect(left, cursor_y - 1.0, right, cursor_y + row_h - 2.0, content);
+                let row_id = format!("loc.row.{}", entry.key);
+                if row_rect.width() > 0.0
+                    && ui_button(ui, text, ppp, &row_id, row_rect, &line, true, color)?
+                {
+                    model.localization.select_index(index);
+                }
+                cursor_y += row_h;
+                shown += 1;
+                if shown >= crate::localization_ui::MAX_VISIBLE_ROWS {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = ui.draw_list_mut().pop_clip();
+    result?;
+    Ok(())
+}
+fn draw_playtest_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        theme,
+        ppp,
+        ..
+    } = ctx;
+    let ppp = *ppp;
+    let clip =
+        threetone::ui_core::ClipRect::from_logical(content, ppp).map_err(|e| e.to_string())?;
+    ui.draw_list_mut()
+        .push_clip(clip)
+        .map_err(|e| e.to_string())?;
+
+    let result = (|| -> Result<(), String> {
+        let lang = model.lang;
+        let strings = lang.s();
+        let left = content.min.x + 8.0;
+        let right = content.max.x - 8.0;
+        let mut cursor_y = content.min.y + 6.0;
+        let accent = theme.colors.accent;
+        let text_color = theme.colors.text;
+        let muted = theme.colors.text_muted;
+        let err_color = Color::new(255, 120, 120, 255);
+        let ok_color = Color::new(140, 220, 140, 255);
+        let warn_color = Color::new(255, 210, 120, 255);
+        let button_h = 20.0;
+
+        let playing = model.playtest.is_playing();
+        let paused = model.playtest.is_paused();
+        let has_session = model.playtest.has_session();
+        let mode_label = if playing {
+            strings.playtest_playing
+        } else if paused {
+            strings.playtest_paused
+        } else {
+            strings.playtest_stopped
+        };
+        let mode_color = if playing {
+            ok_color
+        } else if paused {
+            warn_color
+        } else {
+            muted
+        };
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.playtest_title,
+            left,
+            cursor_y,
+            12.0,
+            accent,
+        )?;
+        let mode_w = approx_text_width(mode_label, 11.0) + 14.0;
+        let mode_rect = make_rect(
+            (right - mode_w).max(left),
+            cursor_y - 2.0,
+            right,
+            cursor_y + 16.0,
+            content,
+        );
+        fill_rect(ui, ppp, mode_rect, Color::new(40, 44, 52, 255))?;
+        outline_rect(ui, ppp, mode_rect, 1.0, mode_color)?;
+        draw_text(
+            ui,
+            text,
+            ppp,
+            mode_label,
+            mode_rect.min.x + 6.0,
+            cursor_y,
+            10.0,
+            mode_color,
+        )?;
+        cursor_y += 20.0;
+
+        // Scene buttons
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.playtest_scene,
+            left,
+            cursor_y,
+            10.0,
+            muted,
+        )?;
+        cursor_y += 14.0;
+        let mut bx = left;
+        let scene_actions: [(&str, &str); 3] = [
+            ("playtest.demo", strings.playtest_demo_scene),
+            ("playtest.scene_load", strings.playtest_load_scene),
+            ("playtest.scene_save", strings.playtest_save_scene),
+        ];
+        for (id, label) in scene_actions {
+            let w = (approx_text_width(label, 10.0) + 14.0).max(28.0);
+            if bx + w > right {
+                bx = left;
+                cursor_y += button_h + 4.0;
+            }
+            let rect = make_rect(
+                bx,
+                cursor_y,
+                (bx + w).min(right),
+                cursor_y + button_h,
+                content,
+            );
+            if rect.width() > 0.0 && ui_button(ui, text, ppp, id, rect, label, true, text_color)? {
+                let project_dir = model.project_dir.clone();
+                match id {
+                    "playtest.demo" => model.playtest.create_demo_scene(),
+                    "playtest.scene_load" => model.playtest.load_scene_from_project(&project_dir),
+                    "playtest.scene_save" => model.playtest.save_scene_to_project(&project_dir),
+                    _ => {}
+                }
+            }
+            bx += w + 6.0;
+        }
+        cursor_y += button_h + 6.0;
+
+        // Session buttons
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.playtest_session,
+            left,
+            cursor_y,
+            10.0,
+            muted,
+        )?;
+        cursor_y += 14.0;
+        let mut bx = left;
+        let play_label = if playing {
+            strings.playtest_pause
+        } else {
+            strings.playtest_play
+        };
+        let session_actions: [(&str, &str); 5] = [
+            ("playtest.play_pause", play_label),
+            ("playtest.stop", strings.playtest_stop),
+            ("playtest.step", strings.playtest_step),
+            ("playtest.reset", strings.playtest_reset),
+            ("playtest.dt", strings.playtest_dt),
+        ];
+        for (id, label) in session_actions {
+            let label_text = if id == "playtest.dt" {
+                format!("{} {:.3}", strings.playtest_dt, model.playtest.fixed_dt())
+            } else {
+                label.to_string()
+            };
+            let w = (approx_text_width(&label_text, 10.0) + 14.0).max(28.0);
+            if bx + w > right {
+                bx = left;
+                cursor_y += button_h + 4.0;
+            }
+            let rect = make_rect(
+                bx,
+                cursor_y,
+                (bx + w).min(right),
+                cursor_y + button_h,
+                content,
+            );
+            if rect.width() > 0.0
+                && ui_button(ui, text, ppp, id, rect, &label_text, true, text_color)?
+            {
+                match id {
+                    "playtest.play_pause" => model.playtest.toggle_pause(),
+                    "playtest.stop" => model.playtest.stop(),
+                    "playtest.step" => model.playtest.step_once(),
+                    "playtest.reset" => model.playtest.reset(),
+                    "playtest.dt" => model.playtest.cycle_fixed_dt(),
+                    _ => {}
+                }
+            }
+            bx += w + 6.0;
+        }
+        cursor_y += button_h + 6.0;
+
+        // Save/load state
+        let mut bx = left;
+        let state_actions: [(&str, &str); 2] = [
+            ("playtest.state_save", strings.playtest_save_state),
+            ("playtest.state_load", strings.playtest_load_state),
+        ];
+        for (id, label) in state_actions {
+            let w = (approx_text_width(label, 10.0) + 14.0).max(28.0);
+            if bx + w > right {
+                bx = left;
+                cursor_y += button_h + 4.0;
+            }
+            let rect = make_rect(
+                bx,
+                cursor_y,
+                (bx + w).min(right),
+                cursor_y + button_h,
+                content,
+            );
+            let enabled = if id == "playtest.state_save" {
+                has_session
+            } else {
+                true
+            };
+            if rect.width() > 0.0
+                && ui_button(
+                    ui,
+                    text,
+                    ppp,
+                    id,
+                    rect,
+                    label,
+                    enabled,
+                    if enabled { text_color } else { muted },
+                )?
+            {
+                let project_dir = model.project_dir.clone();
+                match id {
+                    "playtest.state_save" => model.playtest.save_state_to_project(&project_dir),
+                    "playtest.state_load" => model.playtest.load_state_from_project(&project_dir),
+                    _ => {}
+                }
+            }
+            bx += w + 6.0;
+        }
+        cursor_y += button_h + 8.0;
+
+        // Status / counters
+        let (elapsed, steps, seed) = if let Some(runner) = model.playtest.runner() {
+            (runner.elapsed_seconds(), runner.step_count(), runner.seed())
+        } else {
+            (0.0, 0, 0)
+        };
+        let obj_count = model.playtest.scene().len();
+        let counters = format!(
+            "{}: {:.3}s | {}: {} | {}: {} | {}: {}",
+            strings.playtest_time,
+            elapsed,
+            strings.playtest_steps,
+            steps,
+            strings.playtest_objects,
+            obj_count,
+            strings.playtest_seed,
+            seed
+        );
+        draw_text(ui, text, ppp, &counters, left, cursor_y, 10.0, text_color)?;
+        cursor_y += 14.0;
+
+        if let Some(selected) = model.playtest.selected_object_info() {
+            let info = format!(
+                "{}: #{} {} | {}: ({:.2}, {:.2}) | {}: ({:.2}, {:.2})",
+                strings.playtest_selected,
+                selected.id,
+                selected.name,
+                strings.playtest_position,
+                selected.position[0],
+                selected.position[1],
+                strings.playtest_velocity,
+                selected.velocity[0],
+                selected.velocity[1]
+            );
+            draw_text(ui, text, ppp, &info, left, cursor_y, 10.0, muted)?;
+            cursor_y += 14.0;
+        }
+
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.playtest_hint,
+            left,
+            cursor_y,
+            9.5,
+            muted,
+        )?;
+        cursor_y += 16.0;
+
+        // Object list (compact)
+        let rows = model.playtest.object_rows();
+        let list_h = 72.0_f32.min((rows.len().max(1) as f32) * 16.0).max(32.0);
+        let list_rect = make_rect(
+            left,
+            cursor_y,
+            right.min(left + 520.0),
+            (cursor_y + list_h).min(content.max.y - 120.0),
+            content,
+        );
+        fill_rect(ui, ppp, list_rect, Color::new(28, 30, 36, 255))?;
+        outline_rect(ui, ppp, list_rect, 1.0, Color::new(70, 76, 88, 255))?;
+        let mut ry = list_rect.min.y + 2.0;
+        for (index, row) in rows.iter().enumerate().take(8) {
+            let selected = index == model.playtest.selected_object();
+            let row_rect = make_rect(
+                list_rect.min.x + 2.0,
+                ry,
+                list_rect.max.x - 2.0,
+                (ry + 14.0).min(list_rect.max.y - 2.0),
+                list_rect,
+            );
+            if row_rect.height() <= 0.0 {
+                break;
+            }
+            if selected {
+                fill_rect(ui, ppp, row_rect, Color::new(55, 70, 95, 255))?;
+            }
+            let line = format!(
+                "#{} {}  ({:.1},{:.1}) v=({:.2},{:.2}){}",
+                row.id,
+                row.name,
+                row.position[0],
+                row.position[1],
+                row.velocity[0],
+                row.velocity[1],
+                if row.active { "" } else { " [off]" }
+            );
+            if ui_button(
+                ui,
+                text,
+                ppp,
+                &format!("playtest.obj.{index}"),
+                row_rect,
+                &line,
+                true,
+                if selected { ok_color } else { text_color },
+            )? {
+                model.playtest.select_object(index);
+            }
+            ry += 16.0;
+            if ry > list_rect.max.y - 2.0 {
+                break;
+            }
+        }
+        cursor_y = list_rect.max.y + 8.0;
+
+        // 2D preview
+        let preview_top = cursor_y;
+        let preview_rect = make_rect(
+            left,
+            preview_top,
+            right,
+            (content.max.y - 34.0).max(preview_top + 40.0),
+            content,
+        );
+        if preview_rect.height() > 30.0 && preview_rect.width() > 40.0 {
+            fill_rect(ui, ppp, preview_rect, Color::new(18, 20, 24, 255))?;
+            outline_rect(ui, ppp, preview_rect, 1.0, Color::new(80, 88, 100, 255))?;
+            draw_playtest_preview(
+                ui,
+                text,
+                ppp,
+                preview_rect,
+                &model.playtest,
+                text_color,
+                muted,
+                accent,
+                ok_color,
+            )?;
+        }
+
+        // Status / error
+        let status_y = content.max.y - 20.0;
+        if let Some(err) = model.playtest.last_error() {
+            draw_text(
+                ui,
+                text,
+                ppp,
+                &format!("{}: {}", strings.playtest_status, err),
+                left,
+                status_y,
+                10.0,
+                err_color,
+            )?;
+        } else {
+            let status = if model.playtest.status().is_empty() {
+                strings.status_ready
+            } else {
+                model.playtest.status()
+            };
+            draw_text(
+                ui,
+                text,
+                ppp,
+                &format!("{}: {}", strings.playtest_status, status),
+                left,
+                status_y,
+                10.0,
+                muted,
+            )?;
+        }
+
+        Ok(())
+    })();
+    let _ = ui.draw_list_mut().pop_clip();
+    result
+}
+
+fn draw_playtest_preview(
+    ui: &mut Ui,
+    text: &mut TextPainter,
+    ppp: f32,
+    rect: Rect,
+    state: &crate::playtest_ui::PlaytestUiState,
+    text_color: Color,
+    muted: Color,
+    accent: Color,
+    ok_color: Color,
+) -> Result<(), String> {
+    let rows = state.object_rows();
+    if rows.is_empty() {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            "No objects",
+            rect.min.x + 8.0,
+            rect.min.y + 8.0,
+            10.0,
+            muted,
+        )?;
+        return Ok(());
+    }
+    // Compute bounds.
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for row in &rows {
+        min_x = min_x.min(row.position[0]);
+        min_y = min_y.min(row.position[1]);
+        max_x = max_x.max(row.position[0]);
+        max_y = max_y.max(row.position[1]);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            "Invalid scene bounds",
+            rect.min.x + 8.0,
+            rect.min.y + 8.0,
+            10.0,
+            muted,
+        )?;
+        return Ok(());
+    }
+    let pad_world = 1.0_f32;
+    min_x -= pad_world;
+    min_y -= pad_world;
+    max_x += pad_world;
+    max_y += pad_world;
+    let span_x = (max_x - min_x).abs().max(1.0);
+    let span_y = (max_y - min_y).abs().max(1.0);
+    let inner = make_rect(
+        rect.min.x + 8.0,
+        rect.min.y + 8.0,
+        rect.max.x - 8.0,
+        rect.max.y - 8.0,
+        rect,
+    );
+    let sx = inner.width() / span_x;
+    let sy = inner.height() / span_y;
+    let scale = sx.min(sy);
+    let origin_x = inner.min.x + (inner.width() - span_x * scale) * 0.5;
+    let origin_y = inner.min.y + (inner.height() - span_y * scale) * 0.5;
+    let map = |x: f32, y: f32| -> (f32, f32) {
+        let px = origin_x + (x - min_x) * scale;
+        let py = origin_y + (y - min_y) * scale;
+        (px, py)
+    };
+
+    // axes cross at (0,0) if visible
+    let (zx, zy) = map(0.0, 0.0);
+    if zx >= inner.min.x && zx <= inner.max.x {
+        let axis = make_rect(
+            zx,
+            inner.min.y,
+            (zx + 1.0).min(inner.max.x),
+            inner.max.y,
+            inner,
+        );
+        fill_rect(ui, ppp, axis, Color::new(50, 55, 62, 255))?;
+    }
+    if zy >= inner.min.y && zy <= inner.max.y {
+        let axis = make_rect(
+            inner.min.x,
+            zy,
+            inner.max.x,
+            (zy + 1.0).min(inner.max.y),
+            inner,
+        );
+        fill_rect(ui, ppp, axis, Color::new(50, 55, 62, 255))?;
+    }
+
+    for (index, row) in rows.iter().enumerate() {
+        let (px, py) = map(row.position[0], row.position[1]);
+        let selected = index == state.selected_object();
+        let color = if selected { ok_color } else { accent };
+        let size = if selected { 6.0 } else { 4.0 };
+        let dot = make_rect(px - size, py - size, px + size, py + size, inner);
+        fill_rect(ui, ppp, dot, color)?;
+        // velocity arrow (simple line approximation using small rects)
+        let vx = row.velocity[0];
+        let vy = row.velocity[1];
+        if vx.is_finite() && vy.is_finite() && (vx.abs() > 0.0001 || vy.abs() > 0.0001) {
+            let (tx, ty) = map(row.position[0] + vx * 0.25, row.position[1] + vy * 0.25);
+            draw_line_rect(
+                ui,
+                ppp,
+                inner,
+                px,
+                py,
+                tx,
+                ty,
+                if selected {
+                    ok_color
+                } else {
+                    Color::new(120, 160, 220, 255)
+                },
+            )?;
+        }
+        let label = row.name.clone();
+        let lx = (px + 8.0).min(inner.max.x - 20.0);
+        let ly = (py - 12.0).max(inner.min.y);
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &label,
+            lx,
+            ly,
+            9.0,
+            if selected { text_color } else { muted },
+        )?;
+    }
+    Ok(())
+}
+
+fn draw_line_rect(
+    ui: &mut Ui,
+    ppp: f32,
+    clip: Rect,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    color: Color,
+) -> Result<(), String> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = ((dx.abs().max(dy.abs()) / 2.0).ceil() as i32).clamp(1, 64);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = x0 + dx * t;
+        let y = y0 + dy * t;
+        let r = make_rect(x - 1.0, y - 1.0, x + 1.0, y + 1.0, clip);
+        if r.width() > 0.0 && r.height() > 0.0 {
+            fill_rect(ui, ppp, r, color)?;
+        }
+    }
+    Ok(())
+}
+fn draw_replay_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let FrameCtx {
+        ui,
+        text,
+        model,
+        theme,
+        ppp,
+        ..
+    } = ctx;
+    let ppp = *ppp;
+    let clip =
+        threetone::ui_core::ClipRect::from_logical(content, ppp).map_err(|e| e.to_string())?;
+    ui.draw_list_mut()
+        .push_clip(clip)
+        .map_err(|e| e.to_string())?;
+
+    let result = (|| -> Result<(), String> {
+        let lang = model.lang;
+        let strings = lang.s();
+        let left = content.min.x + 8.0;
+        let right = content.max.x - 8.0;
+        let mut cursor_y = content.min.y + 6.0;
+        let accent = theme.colors.accent;
+        let text_color = theme.colors.text;
+        let muted = theme.colors.text_muted;
+        let err_color = Color::new(255, 120, 120, 255);
+        let ok_color = Color::new(140, 220, 140, 255);
+        let button_h = 20.0;
+
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.replay_title,
+            left,
+            cursor_y,
+            12.0,
+            accent,
+        )?;
+        cursor_y += 18.0;
+
+        let mut bx = left;
+        let play_label = if model.replay.is_playing() {
+            strings.replay_pause
+        } else {
+            strings.replay_play
+        };
+        let diff_mode_label = match model.replay.diff_mode() {
+            crate::replay_ui::DiffMode::Exact => strings.replay_diff_mode.to_string() + ": Exact",
+            crate::replay_ui::DiffMode::Tolerance => strings.replay_diff_mode.to_string() + ": Tol",
+        };
+        let actions: Vec<(&str, String)> = vec![
+            ("replay.load", strings.replay_load.to_string()),
+            ("replay.reload", strings.replay_reload.to_string()),
+            ("replay.verify", strings.replay_verify.to_string()),
+            ("replay.play", play_label.to_string()),
+            ("replay.step", strings.replay_step.to_string()),
+            ("replay.reset", strings.replay_reset.to_string()),
+            ("replay.export", strings.replay_export.to_string()),
+            ("replay.diff_mode", diff_mode_label),
+        ];
+        for (id, label) in &actions {
+            let w = (approx_text_width(label, 10.5) + 14.0).max(28.0);
+            if bx + w > right {
+                bx = left;
+                cursor_y += button_h + 4.0;
+            }
+            let rect = make_rect(
+                bx,
+                cursor_y,
+                (bx + w).min(right),
+                cursor_y + button_h,
+                content,
+            );
+            if rect.width() > 0.0 && ui_button(ui, text, ppp, id, rect, label, true, text_color)? {
+                let project_dir = model.project_dir.clone();
+                match *id {
+                    "replay.load" => model.replay.load_from_project(Some(project_dir.as_path())),
+                    "replay.reload" => model
+                        .replay
+                        .reload_from_project(Some(project_dir.as_path())),
+                    "replay.verify" => model.replay.verify(),
+                    "replay.play" => model.replay.toggle_play(),
+                    "replay.step" => model.replay.step_playback(),
+                    "replay.reset" => model.replay.reset_playback(),
+                    "replay.export" => {
+                        let _ = model.replay.export_report(Some(project_dir.as_path()));
+                    }
+                    "replay.diff_mode" => model.replay.toggle_diff_mode(),
+                    _ => {}
+                }
+            }
+            bx += w + 6.0;
+        }
+        cursor_y += button_h + 6.0;
+
+        if let Some(primary) = model.replay.primary() {
+            let meta = primary.recording.metadata();
+            let window = meta.window_size.map_or_else(
+                || strings.replay_none.to_string(),
+                |s| format!("{}x{}", s.width, s.height),
+            );
+            let line1 = format!(
+                "{}: v{}  frames={}  inputs={}  dur={:.3}s  hash={:016x}",
+                strings.replay_primary,
+                primary.recording.version(),
+                primary.recording.len(),
+                primary.recording.total_inputs(),
+                primary.recording.total_duration_seconds(),
+                primary.recording.determinism_hash()
+            );
+            draw_text(ui, text, ppp, &line1, left, cursor_y, 9.5, text_color)?;
+            cursor_y += 13.0;
+            let line2 = format!(
+                "title='{}'  window={}  verify={}",
+                if meta.title.is_empty() {
+                    strings.replay_none
+                } else {
+                    &meta.title
+                },
+                window,
+                if primary.verify_ok { "OK" } else { "ERR" }
+            );
+            let line2_color = if primary.verify_ok {
+                ok_color
+            } else {
+                err_color
+            };
+            draw_text(ui, text, ppp, &line2, left, cursor_y, 9.5, line2_color)?;
+            cursor_y += 13.0;
+        } else {
+            draw_text(
+                ui,
+                text,
+                ppp,
+                strings.replay_no_recording,
+                left,
+                cursor_y,
+                10.0,
+                muted,
+            )?;
+            cursor_y += 14.0;
+        }
+
+        if let Some(secondary) = model.replay.secondary() {
+            let line = format!(
+                "{}: {}  frames={}  hash={:016x}  verify={}",
+                strings.replay_secondary,
+                secondary.path.display(),
+                secondary.recording.len(),
+                secondary.recording.determinism_hash(),
+                if secondary.verify_ok { "OK" } else { "ERR" }
+            );
+            draw_text(ui, text, ppp, &line, left, cursor_y, 9.0, muted)?;
+            cursor_y += 13.0;
+        } else {
+            let line = format!("{}: {}", strings.replay_secondary, strings.replay_none);
+            draw_text(ui, text, ppp, &line, left, cursor_y, 9.0, muted)?;
+            cursor_y += 13.0;
+        }
+
+        if let Some(err) = model.replay.last_error() {
+            draw_text(ui, text, ppp, err, left, cursor_y, 9.5, err_color)?;
+            cursor_y += 13.0;
+        } else if !model.replay.status().is_empty() {
+            draw_text(
+                ui,
+                text,
+                ppp,
+                model.replay.status(),
+                left,
+                cursor_y,
+                9.5,
+                ok_color,
+            )?;
+            cursor_y += 13.0;
+        }
+
+        // Playback/selection controls
+        let mut bx = left;
+        let nav: [(&str, &str); 4] = [
+            ("replay.prev", "<"),
+            ("replay.next", ">"),
+            ("replay.seek", "Seek"),
+            (
+                "replay.play_toggle2",
+                if model.replay.is_playing() {
+                    "Pause"
+                } else {
+                    "Play"
+                },
+            ),
+        ];
+        for (id, label) in nav {
+            let w = (approx_text_width(label, 10.0) + 12.0).max(28.0);
+            let rect = make_rect(
+                bx,
+                cursor_y,
+                (bx + w).min(right),
+                cursor_y + button_h,
+                content,
+            );
+            if rect.width() > 0.0 && ui_button(ui, text, ppp, id, rect, label, true, text_color)? {
+                match id {
+                    "replay.prev" => model.replay.select_prev_frame(),
+                    "replay.next" => model.replay.select_next_frame(),
+                    "replay.seek" => model.replay.seek_to_selected(),
+                    "replay.play_toggle2" => model.replay.toggle_play(),
+                    _ => {}
+                }
+            }
+            bx += w + 6.0;
+        }
+        let pos = if let Some(rep) = model.replay.replayer() {
+            format!(
+                "pos={}/{}  elapsed={:.3}s  progress={:.1}%  {}",
+                rep.position(),
+                rep.len(),
+                rep.elapsed_seconds(),
+                rep.progress() * 100.0,
+                if rep.is_finished() {
+                    "finished"
+                } else {
+                    "active"
+                }
+            )
+        } else {
+            "pos=0/0".to_string()
+        };
+        draw_text(ui, text, ppp, &pos, bx + 8.0, cursor_y + 3.0, 9.0, muted)?;
+        cursor_y += button_h + 6.0;
+
+        // Split remaining area into frames list (left) and details/diff (right)
+        let mid = left + ((right - left) * 0.55).max(120.0);
+
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.replay_frames,
+            left,
+            cursor_y,
+            9.5,
+            accent,
+        )?;
+        cursor_y += 14.0;
+        let frame_rows = model.replay.frame_rows();
+        let selected = model.replay.selected_frame();
+        let mut row_y = cursor_y;
+        let row_h = 14.0;
+        // Reserve space for diff section at the bottom.
+        let list_end = (content.min.y + 6.0 + (content.max.y - content.min.y - 12.0) * 0.68)
+            .min(content.max.y - 80.0)
+            .max(cursor_y + row_h);
+        let mut shown = 0usize;
+        for row in &frame_rows {
+            if row_y + row_h > list_end {
+                break;
+            }
+            let is_sel = row.index == selected;
+            let color = if is_sel { accent } else { text_color };
+            let line = format!(
+                "#{:>3} dt={:.3} in={} {}",
+                row.index, row.dt_seconds, row.input_count, row.preview
+            );
+            let row_rect = make_rect(
+                left,
+                row_y - 1.0,
+                (mid - 8.0).max(left + 20.0),
+                row_y + row_h - 1.0,
+                content,
+            );
+            let row_id = format!("replay.frame.{}", row.index);
+            if row_rect.width() > 0.0
+                && ui_button(ui, text, ppp, &row_id, row_rect, &line, true, color)?
+            {
+                model.replay.select_frame(row.index);
+            }
+            row_y += row_h;
+            shown += 1;
+            if shown >= crate::replay_ui::MAX_VISIBLE_FRAME_ROWS {
+                break;
+            }
+        }
+        if frame_rows.is_empty() {
+            draw_text(
+                ui,
+                text,
+                ppp,
+                strings.replay_no_selection,
+                left,
+                row_y,
+                9.0,
+                muted,
+            )?;
+        }
+
+        // Frame details on right
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.replay_details,
+            mid,
+            content.min.y
+                + 6.0
+                + 18.0
+                + button_h
+                + 6.0
+                + 13.0
+                + 13.0
+                + 13.0
+                + 13.0
+                + button_h
+                + 6.0,
+            9.5,
+            accent,
+        )?;
+        let mut detail_y = content.min.y
+            + 6.0
+            + 18.0
+            + button_h
+            + 6.0
+            + 13.0
+            + 13.0
+            + 13.0
+            + 13.0
+            + button_h
+            + 6.0
+            + 14.0;
+        for line in model
+            .replay
+            .selected_frame_detail_lines()
+            .into_iter()
+            .take(10)
+        {
+            if detail_y + 12.0 > list_end {
+                break;
+            }
+            draw_text(ui, text, ppp, &line, mid, detail_y, 9.0, text_color)?;
+            detail_y += 12.0;
+        }
+
+        // Diff section
+        let diff_y = list_end + 6.0;
+        draw_text(
+            ui,
+            text,
+            ppp,
+            strings.replay_diff,
+            left,
+            diff_y,
+            9.5,
+            accent,
+        )?;
+        let mut dy = diff_y + 14.0;
+        let diff_lines = model.replay.diff_detail_lines();
+        for line in diff_lines.iter().take(8) {
+            if dy + 12.0 > content.max.y - 4.0 {
+                break;
+            }
+            let color = if line.contains("mismatch")
+                || line.contains("error")
+                || line.contains("missing")
+            {
+                err_color
+            } else if line.contains("identical") {
+                ok_color
+            } else {
+                muted
+            };
+            draw_text(ui, text, ppp, line, left, dy, 9.0, color)?;
+            dy += 12.0;
+        }
+
+        // scroll hint
+        let hint = "Wheel/??????: ????? ?????; Reload/Load ????? ????? ??????.";
+        let _ = draw_text(ui, text, ppp, hint, left, content.max.y - 14.0, 8.5, muted);
+
+        Ok(())
+    })();
+
+    let _ = ui.draw_list_mut().pop_clip();
+    result?;
     Ok(())
 }
 
@@ -14543,6 +16108,48 @@ fn draw_dcc_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
     }
     cursor_y += button_h + 4.0;
 
+    // Rig save/load
+    let mut srx = left;
+    let rig_io_buttons: [(&str, &str); 2] = [
+        ("dcc.rig.save", strings.dcc_rig_save),
+        ("dcc.rig.load", strings.dcc_rig_load),
+    ];
+    for (key, label) in rig_io_buttons {
+        let w = (approx_text_width(label, 9.0) + 14.0).max(72.0);
+        if srx + w > right {
+            srx = left;
+            cursor_y += button_h + 2.0;
+        }
+        let rect = make_rect(srx, cursor_y, srx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "dcc.rig.save" => match model.dcc.save_rig_to_project(&model.project_dir, lang) {
+                    Ok(()) => {
+                        model.log_info(model.dcc.last_status.clone());
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                "dcc.rig.load" => match model.dcc.load_rig_from_project(&model.project_dir, lang) {
+                    Ok(_) => {
+                        model.log_info(model.dcc.last_status.clone());
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                _ => {}
+            }
+        }
+        srx += w + 4.0;
+    }
+    cursor_y += button_h + 4.0;
+
     // Joint selection + angle controls
     let joint_count = model
         .dcc
@@ -14735,6 +16342,107 @@ fn draw_dcc_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
         muted,
     )?;
     cursor_y += button_h + 4.0;
+
+    // IK controls
+    let ik_chain = model.dcc.rig_ik_chain();
+    let ik_chain_text = if let Some(chain) = &ik_chain {
+        let parts: Vec<String> = chain.iter().map(|i| (i + 1).to_string()).collect();
+        format!("{}: [{}]", strings.dcc_rig_ik_chain, parts.join("-"))
+    } else {
+        format!("{}: -", strings.dcc_rig_ik_chain)
+    };
+    let ik_target = model.dcc.ik_target_offset;
+    let ik_line = format!(
+        "{}  {}: ({:+.2},{:+.2},{:+.2})",
+        ik_chain_text, strings.dcc_rig_ik_target, ik_target[0], ik_target[1], ik_target[2]
+    );
+    draw_text(ui, text, ppp, &ik_line, left, cursor_y, 9.0, muted)?;
+    cursor_y += 14.0;
+
+    let mut ikx = left;
+    let ik_buttons: [(&str, &str); 2] = [
+        ("dcc.rig.ik.solve", strings.dcc_rig_ik_solve),
+        ("dcc.rig.ik.reset", strings.dcc_rig_ik_reset),
+    ];
+    for (key, label) in ik_buttons {
+        let w = (approx_text_width(label, 9.0) + 14.0).max(64.0);
+        if ikx + w > right {
+            ikx = left;
+            cursor_y += button_h + 2.0;
+        }
+        let rect = make_rect(ikx, cursor_y, ikx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            match key {
+                "dcc.rig.ik.solve" => match model.dcc.rig_solve_ik(lang) {
+                    Ok(()) => {
+                        model.log_info(model.dcc.last_status.clone());
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                "dcc.rig.ik.reset" => match model.dcc.rig_reset_ik_pose(lang) {
+                    Ok(()) => {
+                        model.log_info(model.dcc.last_status.clone());
+                        model.status.clone_from(&model.dcc.last_status);
+                    }
+                    Err(err) => {
+                        model.log_error(err.clone());
+                        model.status = err;
+                    }
+                },
+                _ => {}
+            }
+        }
+        ikx += w + 4.0;
+    }
+    cursor_y += button_h + 4.0;
+
+    // IK target offset controls (±0.05 / ±0.1 per axis)
+    let mut tx = left;
+    let target_controls: [(&str, &str, usize, f32); 12] = [
+        ("dcc.rig.ik.x-01", "X-0.1", 0, -0.1),
+        ("dcc.rig.ik.x-005", "X-.05", 0, -0.05),
+        ("dcc.rig.ik.x+005", "X+.05", 0, 0.05),
+        ("dcc.rig.ik.x+01", "X+.1", 0, 0.1),
+        ("dcc.rig.ik.y-01", "Y-0.1", 1, -0.1),
+        ("dcc.rig.ik.y-005", "Y-.05", 1, -0.05),
+        ("dcc.rig.ik.y+005", "Y+.05", 1, 0.05),
+        ("dcc.rig.ik.y+01", "Y+.1", 1, 0.1),
+        ("dcc.rig.ik.z-01", "Z-0.1", 2, -0.1),
+        ("dcc.rig.ik.z-005", "Z-.05", 2, -0.05),
+        ("dcc.rig.ik.z+005", "Z+.05", 2, 0.05),
+        ("dcc.rig.ik.z+01", "Z+.1", 2, 0.1),
+    ];
+    for (key, label, axis, delta) in target_controls {
+        let w = (approx_text_width(label, 8.5) + 8.0).max(38.0);
+        if tx + w > right {
+            tx = left;
+            cursor_y += button_h + 2.0;
+        }
+        let rect = make_rect(tx, cursor_y, tx + w, cursor_y + button_h, content);
+        if ui_button(ui, text, ppp, key, rect, label, true, text_color)? {
+            model.dcc.rig_adjust_ik_target_offset(axis, delta);
+        }
+        tx += w + 2.0;
+    }
+    cursor_y += button_h + 4.0;
+
+    if !model.dcc.ik_last_status.is_empty() {
+        draw_text(
+            ui,
+            text,
+            ppp,
+            &model.dcc.ik_last_status,
+            left,
+            cursor_y,
+            9.0,
+            muted,
+        )?;
+        cursor_y += 14.0;
+    }
 
     let rig_status = model.dcc.rig_status_line(lang);
     let rig_color = if model.dcc.rig_error.is_some() {

@@ -1,0 +1,893 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ХудПром - ЖИВОПИСЕЦ: Техническая документация</title>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@10.6.1/dist/mermaid.min.js"></script>
+    <script>mermaid.initialize({startOnLoad:true, theme:'dark'});</script>
+    <style>
+        :root {
+            --accent: #FF9800;
+            --primary: #2a2a3a;
+            --secondary: #3a3a5a;
+            --text: #e0e0e0;
+            --background: #1e1e2e;
+            --card: #2d2d3e;
+            --header-height: 70px;
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background);
+            color: var(--text);
+            line-height: 1.8;
+            padding: 20px;
+            background: linear-gradient(135deg, var(--background) 0%, var(--primary) 100%);
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding-top: var(--header-height);
+        }
+        
+        .tool-header {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            background: linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%);
+            padding: 15px 0;
+            z-index: 1000;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border-bottom: 2px solid var(--accent);
+        }
+        
+        .tool-header-content {
+            max-width: 1200px;
+            margin: 0 auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0 20px;
+        }
+        
+        .tool-title {
+            color: var(--accent);
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        .tool-title .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        .nav-links {
+            display: flex;
+            gap: 15px;
+            flex-wrap: wrap;
+        }
+        
+        .nav-links a {
+            color: #a0a0c0;
+            text-decoration: none;
+            font-weight: 500;
+            transition: all 0.3s;
+            padding: 5px 10px;
+            border-radius: 5px;
+        }
+        
+        .nav-links a:hover {
+            color: var(--accent);
+            background: rgba(255,255,255,0.1);
+        }
+        
+        .nav-links a.active {
+            background: var(--secondary);
+            color: var(--accent);
+        }
+        
+        h1 {
+            color: var(--accent);
+            font-size: 2.8rem;
+            margin-bottom: 20px;
+            text-shadow: 0 0 10px rgba(100, 181, 246, 0.3);
+        }
+        
+        h2 {
+            color: var(--accent);
+            padding-bottom: 15px;
+            margin: 40px 0 25px;
+            font-size: 2.2rem;
+            display: flex;
+            align-items: center;
+            border-bottom: 1px solid #444;
+        }
+        
+        h2 .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        h3 {
+            color: #90caf9;
+            margin: 30px 0 20px;
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        h3 .emoji {
+            margin-right: 10px;
+        }
+        
+        h4 {
+            color: #64b5f6;
+            margin: 25px 0 15px;
+            font-size: 1.4rem;
+        }
+        
+        p {
+            margin: 18px 0;
+            line-height: 1.8;
+            font-size: 1.1rem;
+        }
+        
+        ul, ol {
+            padding-left: 30px;
+            margin: 18px 0;
+        }
+        
+        li {
+            margin: 14px 0;
+            position: relative;
+            font-size: 1.1rem;
+        }
+        
+        .code-block {
+            background-color: #1a1a2a;
+            border-left: 4px solid var(--accent);
+            padding: 20px;
+            margin: 25px 0;
+            border-radius: 0 5px 5px 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 1rem;
+            white-space: pre-wrap;
+            line-height: 1.6;
+        }
+        
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: 25px;
+            margin: 25px 0;
+        }
+        
+        .card {
+            background-color: var(--card);
+            border-radius: 8px;
+            padding: 25px;
+            border: 1px solid #444;
+            transition: transform 0.3s, box-shadow 0.3s;
+        }
+        
+        .card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.4);
+            border-color: var(--accent);
+        }
+        
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 30px 0;
+            font-size: 1.05rem;
+        }
+        
+        th, td {
+            border: 1px solid #444;
+            padding: 15px;
+            text-align: left;
+        }
+        
+        th {
+            background-color: var(--primary);
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .mermaid {
+            background-color: #1a1a2a;
+            padding: 25px;
+            margin: 30px 0;
+            border-radius: 5px;
+            text-align: center;
+            overflow: auto;
+        }
+        
+        .emoji {
+            font-size: 1.3rem;
+            margin-right: 8px;
+            vertical-align: middle;
+        }
+        
+        .section {
+            background-color: var(--card);
+            border-radius: 10px;
+            padding: 35px;
+            margin: 35px 0;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border: 1px solid #444;
+        }
+        
+        .module-structure {
+            background-color: #1a1a2a;
+            padding: 25px;
+            border-radius: 8px;
+            margin: 25px 0;
+            font-family: monospace;
+            line-height: 1.6;
+            overflow-x: auto;
+        }
+        
+        .prompt-box {
+            background: linear-gradient(135deg, #1a1a2a 0%, #2a2a3a 100%);
+            border: 1px solid var(--accent);
+            border-radius: 8px;
+            padding: 25px;
+            margin-top: 40px;
+        }
+        
+        .prompt-box h3 {
+            color: var(--accent);
+            border-bottom: 1px solid #444;
+            padding-bottom: 10px;
+        }
+        
+        .ascii-art {
+            font-family: monospace;
+            white-space: pre;
+            margin: 20px auto;
+            text-align: center;
+            font-size: 0.7rem;
+            line-height: 1.2;
+            color: #90caf9;
+        }
+        
+        footer {
+            text-align: center;
+            padding: 50px 0 30px;
+            color: #a0a0c0;
+            border-top: 1px solid #444;
+            margin-top: 50px;
+            font-size: 1.1rem;
+        }
+        
+        .highlight {
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .package-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(450px, 1fr));
+            gap: 25px;
+        }
+        
+        .hub-card {
+            background: linear-gradient(135deg, var(--card) 0%, var(--primary) 100%);
+            border-radius: 10px;
+            padding: 30px;
+            text-align: center;
+            border: 1px solid var(--accent);
+            transition: all 0.3s;
+        }
+        
+        .hub-card:hover {
+            transform: scale(1.03);
+            box-shadow: 0 0 20px rgba(100, 181, 246, 0.3);
+        }
+        
+        .hub-card h3 {
+            color: var(--accent);
+            margin-top: 15px;
+        }
+        
+        @media (max-width: 768px) {
+            .grid, .package-grid {
+                grid-template-columns: 1fr;
+            }
+            
+            .section {
+                padding: 25px;
+            }
+            
+            h1 {
+                font-size: 2.2rem;
+            }
+            
+            h2 {
+                font-size: 1.9rem;
+            }
+            
+            .tool-header-content {
+                flex-direction: column;
+                gap: 15px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="tool-header">
+        <div class="tool-header-content">
+            <div class="tool-title">
+                <span class="emoji">🎨</span> ЖИВОПИСЕЦ
+            </div>
+            <div class="nav-links">
+                <a href="scenarist.html">📝 СЦЕНАРИСТ</a>
+                <a href="#overview" class="active">🎨 ЖИВОПИСЕЦ</a>
+                <a href="monter.html">🎬 МОНТАЖЁР</a>
+                <a href="zvukar.html">🔊 ЗВУКАРЬ</a>
+                <a href="animator.html">🐭 АНИМАТОР</a>
+                <a href="decorator.html">🏛️ ДЕКОРАТОР</a>
+            </div>
+        </div>
+    </div>
+    
+    <div class="container">
+        <h1>🎨 ЖИВОПИСЕЦ: Техническая документация</h1>
+        <p>Профессиональный графический редактор для цифровых художников и иллюстраторов</p>
+        
+        <div class="section" id="overview">
+            <h2><span class="emoji">🔍</span> Обзор инструмента</h2>
+            
+            <p><span class="highlight">ЖИВОПИСЕЦ</span> — это высокопроизводительный графический редактор, разработанный для профессиональных художников, с поддержкой графических планшетов и передовых технологий рендеринга.</p>
+            
+            <div class="mermaid">
+                graph LR
+                A[Холст] --> B[Рисование]
+                A --> C[Слои]
+                B --> D[Кисти]
+                C --> E[Композиция]
+                D --> F[Готовое изображение]
+                E --> F
+            </div>
+            
+            <h3>📌 Ключевые возможности</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>🖌️ Продвинутые кисти</h4>
+                    <ul>
+                        <li>800+ пресетов с настраиваемыми параметрами</li>
+                        <li>Реалистичная симуляция традиционных материалов</li>
+                        <li>Динамическое реагирование на нажим и наклон пера</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>📑 Управление слоями</h4>
+                    <ul>
+                        <li>Неограниченное количество слоев и групп</li>
+                        <li>Режимы наложения и прозрачность</li>
+                        <li>Обтравочные маски и корректирующие слои</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🤖 ИИ-ассистент</h4>
+                    <ul>
+                        <li>Автодорисовка и генерация текстур</li>
+                        <li>Стилизация под художественные техники</li>
+                        <li>Умное выделение объектов</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        
+        <div class="section" id="architecture">
+            <h2><span class="emoji">🏗️</span> Архитектура системы</h2>
+            
+            <div class="mermaid">
+                graph TD
+                A[Ядро ЖИВОПИСЦА] --> B[Модуль рисования]
+                A --> C[Модуль слоев]
+                A --> D[Модуль кистей]
+                A --> E[Нейросетевой модуль]
+                A --> F[Модуль экспорта]
+                A --> G[Модуль производительности]
+                
+                B --> H[Обработка холста]
+                C --> I[Композиция слоев]
+                D --> J[Управление текстурами]
+                E --> K[Палитра-Нейро]
+                F --> L[PNG, JPEG, PSD, HUP]
+                G --> M[GPU Ускорение]
+            </div>
+            
+            <h3>📂 Структура проекта</h3>
+            <div class="module-structure">
+src/
+├── core/                  # Ядро приложения
+│   ├── PaintingEngine.cpp # Движок рисования
+│   ├── Document.cpp       # Управление документами
+│   └── ...
+├── modules/
+│   ├── drawing/           # Инструменты рисования
+│   │   ├── BrushTool.cpp
+│   │   ├── PencilTool.cpp
+│   │   ├── EraserTool.cpp
+│   │   └── ...
+│   ├── layers/            # Работа со слоями
+│   │   ├── LayerStack.cpp
+│   │   ├── LayerMask.cpp
+│   │   ├── LayerCompositor.cpp
+│   │   └── ...
+│   ├── brushes/           # Система кистей
+│   │   ├── BrushManager.cpp
+│   │   ├── BrushPreset.cpp
+│   │   ├── TextureManager.cpp
+│   │   └── ...
+│   ├── ai/                # Нейросетевой модуль
+│   │   ├── PaletteNeuro.cpp
+│   │   ├── LocalAIEngine.cpp
+│   │   └── ...
+│   ├── export/            # Экспорт
+│   │   ├── ImageExporter.cpp
+│   │   ├── PSDExporter.cpp
+│   │   └── ...
+│   └── performance/       # Оптимизация
+│       ├── GPURenderer.cpp
+│       ├── TileManager.cpp
+│       └── ...
+├── ui/                    # Пользовательский интерфейс
+│   ├── CanvasWidget.cpp
+│   ├── BrushPanel.cpp
+│   ├── LayerPanel.cpp
+│   ├── ColorPicker.cpp
+│   └── ...
+└── main.cpp               # Точка входа
+            </div>
+            
+            <h3>🧱 Ключевые компоненты</h3>
+            <div class="class-diagram">
+                <h4>📐 Диаграмма классов (основные):</h4>
+                <pre>
+class PaintingDocument {
+    - QString title
+    - QSize size
+    - QList&lt;Layer*&gt; layers
+    - Brush* currentBrush
+    + void addLayer(Layer* layer)
+    + void removeLayer(int index)
+    + void renderToImage()
+    + void exportToFile(QString path)
+}
+
+class Layer {
+    - QString name
+    - bool visible
+    - float opacity
+    - BlendMode blendMode
+    - QImage content
+    - QList&lt;LayerMask*&gt; masks
+    + void applyBrushStroke(BrushStroke stroke)
+    + void setMask(LayerMask* mask)
+}
+
+class Brush {
+    - QString name
+    - float size
+    - float opacity
+    - float spacing
+    - QImage texture
+    - BrushType type
+    + void configure(BrushPreset preset)
+    + BrushStroke createStroke()
+}
+
+class PaletteNeuro {
+    - ONNXModel styleTransferModel
+    - ONNXModel textureGenerationModel
+    + QImage applyStyle(QImage source, ArtisticStyle style)
+    + QImage generateTexture(QString description)
+    + QImage autoComplete(QImage sketch)
+}
+                </pre>
+            </div>
+        </div>
+        
+        <div class="section" id="data">
+            <h2><span class="emoji">💾</span> Модель данных</h2>
+            
+            <h3>📝 Формат файла проекта (.hupaint)</h3>
+            <div class="code-block">
+{
+  "version": "1.3",
+  "metadata": {
+    "title": "Название проекта",
+    "author": "Художник",
+    "created": "2025-06-22T10:00:00Z",
+    "modified": "2025-06-22T14:30:00Z",
+    "width": 4000,
+    "height": 3000,
+    "dpi": 300,
+    "colorProfile": "sRGB IEC61966-2.1"
+  },
+  "layers": [
+    {
+      "id": "layer1",
+      "name": "Фон",
+      "visible": true,
+      "opacity": 1.0,
+      "blendMode": "normal",
+      "content": "base64_encoded_image_data",
+      "masks": [
+        {
+          "id": "mask1",
+          "type": "grayscale",
+          "data": "base64_encoded_mask_data"
+        }
+      ]
+    },
+    {
+      "id": "layer2",
+      "name": "Персонаж",
+      "visible": true,
+      "opacity": 0.95,
+      "blendMode": "multiply",
+      "content": "base64_encoded_image_data",
+      "masks": []
+    }
+  ],
+  "brushes": [
+    {
+      "id": "brush_oil_medium",
+      "name": "Масляная кисть средняя",
+      "size": 12.5,
+      "opacity": 0.85,
+      "spacing": 0.15,
+      "flow": 0.92,
+      "texture": "oil_medium_texture.png",
+      "dynamics": {
+        "pressureSize": true,
+        "pressureOpacity": true,
+        "tiltAngle": false
+      }
+    }
+  ],
+  "history": [
+    {
+      "action": "brush_stroke",
+      "layer": "layer2",
+      "brush": "brush_oil_medium",
+      "points": [[100,150], [105,155], ...],
+      "timestamp": "2025-06-22T11:30:45Z"
+    },
+    {
+      "action": "layer_add",
+      "name": "Персонаж",
+      "timestamp": "2025-06-22T11:25:30Z"
+    }
+  ]
+}
+            </div>
+            
+            <h3>🔗 Система слоев</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>📑 Базовые слои</h4>
+                    <ul>
+                        <li>Растровые слои (8/16/32 бит)</li>
+                        <li>Корректирующие слои (уровни, кривые)</li>
+                        <li>Текстовые слои</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🎭 Специальные слои</h4>
+                    <ul>
+                        <li>Смарт-объекты</li>
+                        <li>3D-слои</li>
+                        <li>Векторные слои</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🎭 Эффекты слоев</h4>
+                    <ul>
+                        <li>Тени и свечения</li>
+                        <li>Тиснение</li>
+                        <li>Наложение градиента</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+        
+        <div class="section" id="ai">
+            <h2><span class="emoji">🤖</span> Нейросетевой модуль</h2>
+            
+            <div class="mermaid">
+                graph LR
+                A[Входные данные] --> B[Предобработка]
+                B --> C[Палитра-Нейро]
+                C --> D[Стилизация]
+                C --> E[Генерация]
+                C --> F[Ретушь]
+                D --> G[Результат]
+                E --> G
+                F --> G
+            </div>
+            
+            <h3>📊 Возможности Палитры-Нейро</h3>
+            <table>
+                <tr>
+                    <th>Функция</th>
+                    <th>Описание</th>
+                    <th>Технология</th>
+                </tr>
+                <tr>
+                    <td>Художественная стилизация</td>
+                    <td>Имитация масла, акварели, пастели</td>
+                    <td>StyleGAN-3</td>
+                </tr>
+                <tr>
+                    <td>Автодорисовка</td>
+                    <td>Предложение вариантов завершения изображения</td>
+                    <td>U-Net + Diffusion</td>
+                </tr>
+                <tr>
+                    <td>Генерация текстур</td>
+                    <td>Создание бесшовных текстур по описанию</td>
+                    <td>CLIP + VQGAN</td>
+                </tr>
+                <tr>
+                    <td>Умное выделение</td>
+                    <td>Автоматическое выделение объектов</td>
+                    <td>Segment Anything Model</td>
+                </tr>
+                <tr>
+                    <td>Ретушь</td>
+                    <td>Интеллектуальное восстановление деталей</td>
+                    <td>Inpainting CNN</td>
+                </tr>
+            </table>
+            
+            <div class="requirements">
+                <h4>⚙️ Технические требования</h4>
+                <ul>
+                    <li>Размер моделей: 2.8 ГБ</li>
+                    <li>Минимальные требования: Intel Core i5, 8 ГБ ОЗУ</li>
+                    <li>Рекомендуемые: GPU с 4 ГБ VRAM</li>
+                    <li>Время обработки (4000x4000): ~15 секунд</li>
+                </ul>
+            </div>
+            
+            <h3>🧪 Пример использования ИИ</h3>
+            <div class="code-block">
+// Применение стиля к изображению
+void applyArtisticStyle(QImage &image, ArtisticStyle style) {
+    // Инициализация нейросети
+    PaletteNeuro neuro("models/style_transfer.onnx");
+    
+    // Конвертация изображения в тензор
+    Tensor input = convertImageToTensor(image);
+    
+    // Применение стиля
+    Tensor output = neuro.applyStyle(input, style);
+    
+    // Конвертация результата
+    QImage result = convertTensorToImage(output);
+    
+    // Замена текущего изображения
+    image = result;
+}
+            </div>
+        </div>
+        
+        <div class="section" id="ui">
+            <h2><span class="emoji">💻</span> Пользовательский интерфейс</h2>
+            
+            <div class="mermaid">
+                flowchart TD
+                A[Главное окно] --> B[Область холста]
+                A --> C[Панель инструментов]
+                A --> D[Панель слоев]
+                A --> E[Панель свойств]
+                A --> F[Панель истории]
+                A --> G[Панель кистей]
+                
+                C --> H[Выбор инструмента]
+                D --> I[Управление слоями]
+                E --> J[Настройки инструмента]
+                F --> K[История действий]
+                G --> L[Библиотека кистей]
+            </div>
+            
+            <h3>🎛️ Основные компоненты интерфейса</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>🖼️ Холст</h4>
+                    <ul>
+                        <li>Поддержка до 100000x100000 пикселей</li>
+                        <li>Режимы отображения (100%-5000%)</li>
+                        <li>Навигация и масштабирование</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🛠️ Панель инструментов</h4>
+                    <ul>
+                        <li>Кисть, карандаш, ластик</li>
+                        <li>Заливка, градиент</li>
+                        <li>Выделение, перемещение</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>📊 Панель свойств</h4>
+                    <ul>
+                        <li>Настройки текущего инструмента</li>
+                        <li>Параметры кисти (размер, непрозрачность)</li>
+                        <li>Выбор цвета (RGB/HSL/CMYK)</li>
+                    </ul>
+                </div>
+            </div>
+            
+            <h3>🧪 Система кистей</h3>
+            <div class="features-grid">
+                <div class="feature-card">
+                    <h4>🎨 Динамика кисти</h4>
+                    <p>Чувствительность к нажиму, скорости и наклону пера с настройкой кривых отклика</p>
+                </div>
+                <div class="feature-card">
+                    <h4>🔄 Текстурирование</h4>
+                    <p>Настраиваемые текстуры с контролем масштаба, вращения и смещения</p>
+                </div>
+                <div class="feature-card">
+                    <h4>💧 Свойства краски</h4>
+                    <p>Регулировка вязкости, смешивания, растекания и высыхания</p>
+                </div>
+                <div class="feature-card">
+                    <h4>🧩 Специальные эффекты</h4>
+                    <p>Дисперсия, двойной мазок, мозаика и другие художественные эффекты</p>
+                </div>
+            </div>
+        </div>
+        
+        <div class="section" id="integration">
+            <h2><span class="emoji">🔗</span> Интеграция с другими инструментами</h2>
+            
+            <div class="mermaid">
+                graph LR
+                A[ЖИВОПИСЕЦ] -->|Экспорт концептов| B[СЦЕНАРИСТ]
+                A -->|Экспорт текстур| C[ДЕКОРАТОР]
+                A -->|Экспорт персонажей| D[АНИМАТОР]
+                A -->|Экспорт фонов| E[МОНТАЖЁР]
+            </div>
+            
+            <h3>🔄 Форматы экспорта</h3>
+            <table>
+                <tr>
+                    <th>Формат</th>
+                    <th>Назначение</th>
+                    <th>Поддержка</th>
+                </tr>
+                <tr>
+                    <td>HUP (ХудПром Unified Project)</td>
+                    <td>Передача проектов между инструментами</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>PNG</td>
+                    <td>Сохранение с прозрачностью</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>JPEG</td>
+                    <td>Сжатые изображения</td>
+                    <td>✅ Полная</td>
+                </tr>
+                <tr>
+                    <td>PSD</td>
+                    <td>Совместимость с Photoshop</td>
+                    <td>✅ Частичная</td>
+                </tr>
+                <tr>
+                    <td>EXR</td>
+                    <td>HDR изображения</td>
+                    <td>✅ Полная</td>
+                </tr>
+            </table>
+            
+            <h3>🧩 Пример интеграции с ДЕКОРАТОРОМ</h3>
+            <div class="code-block">
+// Экспорт текстуры для 3D
+void exportTextureForDecorator(QImage texture, QString path) {
+    // Проверка на совместимость размеров
+    if (!isPowerOfTwo(texture.width()) {
+        texture = resizeToPowerOfTwo(texture);
+    }
+    
+    // Конвертация в формат PBR
+    PBRMaterial material = convertToPBR(texture);
+    
+    // Сохранение в формате HUP
+    HUPExporter exporter;
+    exporter.exportMaterial(material, path);
+    
+    // Генерация mipmaps
+    generateMipmaps(texture);
+}
+            </div>
+        </div>
+<div class="prompt-box">
+    <h3>🧠 Промпт для LLM-разработчика</h3>
+    <p>Разработай профессиональный графический редактор для цифровых художников со следующими характеристиками:</p>
+    <ul>
+        <li>Модульная архитектура с расширяемой системой кистей и фильтров</li>
+        <li>Поддержка холстов до 100000x100000 пикселей с 32-битной глубиной</li>
+        <li>Интегрированные нейросетевые инструменты для творчества</li>
+        <li>Полное соответствие ГОСТ Р ИСО 12647-2017 для цветопередачи</li>
+        <li>Система неразрушающего редактирования и смарт-объектов</li>
+    </ul>
+    <p>Архитектура системы должна включать:</p>
+    <div class="module-structure">
+src/
+├── core/                  # Ядро приложения
+│   ├── PaintingEngine.cpp # Движок рисования
+│   ├── DocumentManager.cpp# Управление документами
+│   └── ...
+├── modules/
+│   ├── brushes/           # Система кистей
+│   │   ├── BrushEngine.cpp
+│   │   ├── TextureManager.cpp
+│   │   └── ...
+│   ├── layers/            # Работа со слоями
+│   │   ├── LayerStack.cpp
+│   │   ├── LayerCompositor.cpp
+│   │   └── ...
+│   ├── filters/           # Фильтры и эффекты
+│   │   ├── FilterLibrary.cpp
+│   │   ├── LiveFilters.cpp
+│   │   └── ...
+│   ├── ai/                # Нейросетевые инструменты
+│   │   ├── StyleTransfer.cpp
+│   │   ├── AutoComplete.cpp
+│   │   └── ...
+│   ├── vector/            # Векторные инструменты
+│   │   ├── VectorEngine.cpp
+│   │   ├── PathEditor.cpp
+│   │   └── ...
+│   └── export/            # Экспорт и печать
+│       ├── PrintEngine.cpp
+│       ├── ImageExporters.cpp
+│       └── ...
+├── ui/                    # Пользовательский интерфейс
+│   ├── CanvasWidget.cpp
+│   ├── BrushPanel.cpp
+│   ├── LayerPanel.cpp
+│   └── ...
+└── main.cpp               # Точка входа
+    </div>
+    <p>Требования к реализации:</p>
+    <ol>
+        <li>Использовать C++17/Qt 6 с аппаратным ускорением OpenGL/Vulkan</li>
+        <li>Реализовать систему тайлинга для работы с гигантскими холстами</li>
+        <li>Обеспечить поддержку графических планшетов с 6000+ уровней нажима</li>
+        <li>Спроектировать расширяемый формат файлов с криптозащитой</li>
+        <li>Реализовать механизм истории изменений с нелинейным доступом</li>
+        <li>Обеспечить экспорт в форматы ГОСТ Р 52290-2004</li>
+    </ol>
+</div>
+        
+        <footer>
+            <p>ХудПром - ЖИВОПИСЕЦ: Техническая документация, версия 2.1</p>
+            <p>© 2025 ХудПром. Все права защищены.</p>
+        </footer>
+    </div>
+</body>
+</html>

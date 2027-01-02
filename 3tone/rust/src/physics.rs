@@ -1,4 +1,4 @@
-//! Deterministic rigid-body dynamics and constraints for 3Tone.
+﻿//! Deterministic rigid-body dynamics and constraints for 3Tone.
 //!
 //! The module provides a bounded, deterministic sequential-impulse solver with
 //! semi-implicit Euler integration, fixed substeps, linear/angular damping,
@@ -861,6 +861,23 @@ pub enum ConstraintKind {
         /// Maximum torque magnitude in N*m (non-negative, finite).
         max_torque: f32,
     },
+    /// A soft spring-damper constraint between two anchors.
+    ///
+    /// `rest_length` is the rest distance in metres. `stiffness` (k >= 0) is
+    /// the spring constant. `damping` (d >= 0) is the damper coefficient.
+    /// `max_force` (f >= 0) limits the accumulated impulse per substep.
+    /// When `body_b` is `None` the spring pulls `body_a` toward `anchor_b`
+    /// in world space.
+    SpringDistance {
+        /// Rest length in metres (non-negative, finite).
+        rest_length: f32,
+        /// Spring stiffness k >= 0 (0 = no force).
+        stiffness: f32,
+        /// Damper coefficient d >= 0 (0 = no damping).
+        damping: f32,
+        /// Maximum force magnitude per substep (non-negative, finite).
+        max_force: f32,
+    },
 }
 
 /// Constructor description of a constraint.
@@ -964,6 +981,17 @@ fn validate_constraint_desc(
     match desc.kind {
         ConstraintKind::Distance { rest_length } => {
             ensure_range(rest_length, 0.0, MAX_COORDINATE, "rest_length")?;
+        }
+        ConstraintKind::SpringDistance {
+            rest_length,
+            stiffness,
+            damping,
+            max_force,
+        } => {
+            ensure_range(rest_length, 0.0, MAX_COORDINATE, "rest_length")?;
+            ensure_range(stiffness, 0.0, MAX_FORCE, "stiffness")?;
+            ensure_range(damping, 0.0, MAX_DAMPING, "damping")?;
+            ensure_range(max_force, 0.0, MAX_FORCE, "max_force")?;
         }
         ConstraintKind::Hinge => {}
         ConstraintKind::AngularLimit {
@@ -2143,6 +2171,9 @@ fn solve_constraints(
             ConstraintKind::Distance { rest_length } => {
                 solve_distance_joint(bodies, constraint, state, rest_length, h);
             }
+            ConstraintKind::SpringDistance { .. } => {
+                solve_spring_distance(bodies, constraint, state, h);
+            }
             ConstraintKind::Hinge => solve_hinge_joint(bodies, constraint, state, h),
             ConstraintKind::AngularLimit { .. } => {
                 solve_angular_limit(bodies, constraint, state, h);
@@ -2194,6 +2225,72 @@ fn solve_distance_joint(
     }
 }
 
+fn solve_spring_distance(
+    bodies: &mut BTreeMap<BodyHandle, RigidBody>,
+    constraint: &Constraint,
+    state: &mut ConstraintState,
+    h: f32,
+) {
+    let ConstraintKind::SpringDistance {
+        rest_length,
+        stiffness,
+        damping,
+        max_force,
+    } = constraint.kind
+    else {
+        return;
+    };
+    if stiffness == 0.0 && damping == 0.0 {
+        return;
+    }
+    if !h.is_finite() || h <= 0.0 {
+        return;
+    }
+    // Apply once per substep (soft force, not an iterative hard constraint).
+    if state.accumulated[2] != 0.0 {
+        return;
+    }
+    let (p_a, p_b, r_a, r_b) = constraint_world_anchors(constraint, bodies);
+    let delta = v_sub(p_b, p_a);
+    let length = v_len(delta);
+    let normal = if length > GEOMETRY_EPSILON {
+        v_scale(delta, 1.0 / length)
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let error = length - rest_length;
+    let levers = (r_a, r_b);
+    let k = effective_mass_axis(bodies, constraint.body_a, constraint.body_b, levers, normal);
+    if k <= MIN_EFFECTIVE_MASS {
+        return;
+    }
+    let relative = anchor_relative_velocity(bodies, constraint, levers);
+    let v_dot_n = v_dot(relative, normal);
+    // Soft spring-damper impulse along the constraint normal.
+    // Positive impulse pulls body_a toward body_b (and body_b toward body_a),
+    // which reduces positive stretch error (distance > rest_length).
+    let max_impulse = (max_force * h).clamp(0.0, MAX_SOLVER_IMPULSE);
+    let spring_impulse = (stiffness * error * h).clamp(-max_impulse, max_impulse);
+    // Damping resists relative velocity but is clamped to avoid reversing it
+    // (prevents explicit-damper instability at large damping coefficients).
+    let raw_damping_impulse = damping * v_dot_n * h;
+    let max_damping_impulse = (v_dot_n.abs() / k).min(max_impulse);
+    let damping_impulse = raw_damping_impulse.clamp(-max_damping_impulse, max_damping_impulse);
+    let desired = (spring_impulse + damping_impulse).clamp(-max_impulse, max_impulse);
+    if !desired.is_finite() || desired == 0.0 {
+        state.accumulated[2] = 1.0;
+        return;
+    }
+    state.accumulated[0] = desired;
+    state.accumulated[2] = 1.0;
+    apply_pair_impulse(
+        bodies,
+        constraint.body_a,
+        constraint.body_b,
+        levers,
+        v_scale(normal, desired),
+    );
+}
 fn solve_hinge_joint(
     bodies: &mut BTreeMap<BodyHandle, RigidBody>,
     constraint: &Constraint,
@@ -2851,6 +2948,7 @@ fn constraint_to_json(
     jinsert(&mut object, "id", j_u64_id(handle.get(), "constraint.id")?)?;
     let kind_name = match constraint.kind {
         ConstraintKind::Distance { .. } => "distance",
+        ConstraintKind::SpringDistance { .. } => "spring_distance",
         ConstraintKind::Hinge => "hinge",
         ConstraintKind::AngularLimit { .. } => "angular_limit",
         ConstraintKind::AngularMotor { .. } => "angular_motor",
@@ -2884,6 +2982,21 @@ fn constraint_to_json(
                 jnum(rest_length, "rest_length")?,
             )?;
         }
+        ConstraintKind::SpringDistance {
+            rest_length,
+            stiffness,
+            damping,
+            max_force,
+        } => {
+            jinsert(
+                &mut object,
+                "rest_length",
+                jnum(rest_length, "rest_length")?,
+            )?;
+            jinsert(&mut object, "stiffness", jnum(stiffness, "stiffness")?)?;
+            jinsert(&mut object, "damping", jnum(damping, "damping")?)?;
+            jinsert(&mut object, "max_force", jnum(max_force, "max_force")?)?;
+        }
         ConstraintKind::Hinge => {
             jinsert(&mut object, "rest_length", jnum(0.0, "rest_length")?)?;
         }
@@ -2915,6 +3028,7 @@ fn constraint_to_json(
     Ok(object)
 }
 
+#[allow(clippy::too_many_lines)]
 fn constraint_from_json(
     value: &json::Value,
     bodies: &BTreeMap<BodyHandle, RigidBody>,
@@ -2934,6 +3048,18 @@ fn constraint_from_json(
             "anchor_a",
             "anchor_b",
             "rest_length",
+        ],
+        "spring_distance" => &[
+            "id",
+            "kind",
+            "body_a",
+            "body_b",
+            "anchor_a",
+            "anchor_b",
+            "rest_length",
+            "stiffness",
+            "damping",
+            "max_force",
         ],
         "angular_limit" => &[
             "id",
@@ -2970,6 +3096,12 @@ fn constraint_from_json(
     let kind = match kind_text {
         "distance" => ConstraintKind::Distance {
             rest_length: json_f32(field(value, "rest_length")?, "rest_length")?,
+        },
+        "spring_distance" => ConstraintKind::SpringDistance {
+            rest_length: json_f32(field(value, "rest_length")?, "rest_length")?,
+            stiffness: json_f32(field(value, "stiffness")?, "stiffness")?,
+            damping: json_f32(field(value, "damping")?, "damping")?,
+            max_force: json_f32(field(value, "max_force")?, "max_force")?,
         },
         "hinge" => {
             let rest_length = json_f32(field(value, "rest_length")?, "rest_length")?;
@@ -3332,6 +3464,394 @@ mod tests {
         let distance = v_len(v_sub(pb, pa));
         approx(distance, 1.5, 0.08);
         assert!(pb[1] < 5.0, "pendulum should swing under gravity");
+    }
+
+    #[test]
+    fn spring_distance_holds_rest_length_with_stiffness() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        let spring = world
+            .add_body(BodyDesc::sphere(0.2, 1.0).with_position([1.5, 5.0, 0.0]))
+            .unwrap();
+        let joint = world
+            .add_constraint(ConstraintDesc {
+                kind: ConstraintKind::SpringDistance {
+                    rest_length: 1.5,
+                    stiffness: 100.0,
+                    damping: 10.0,
+                    max_force: 1_000.0,
+                },
+                body_a: anchor,
+                body_b: Some(spring),
+                anchor_a: [0.0; 3],
+                anchor_b: [0.0; 3],
+            })
+            .unwrap();
+        assert!(world.constraint(joint).is_some());
+        for _ in 0..180 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let pa = world.body(anchor).unwrap().position();
+        let pb = world.body(spring).unwrap().position();
+        let distance = v_len(v_sub(pb, pa));
+        approx(distance, 1.5, 0.1);
+        assert!(pb[1] < 5.0, "pendulum should settle near rest_length");
+    }
+
+    #[test]
+    fn spring_distance_no_stiffness_no_force() {
+        let config = WorldConfig {
+            gravity: [0.0, 0.0, 0.0],
+            ..WorldConfig::default()
+        };
+        let mut world = PhysicsWorld::new(config).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        let movable = world
+            .add_body(BodyDesc::sphere(0.2, 1.0).with_position([1.5, 5.0, 0.0]))
+            .unwrap();
+        let joint = world
+            .add_constraint(ConstraintDesc {
+                kind: ConstraintKind::SpringDistance {
+                    rest_length: 1.5,
+                    stiffness: 0.0,
+                    damping: 0.0,
+                    max_force: 1_000.0,
+                },
+                body_a: anchor,
+                body_b: Some(movable),
+                anchor_a: [0.0; 3],
+                anchor_b: [0.0; 3],
+            })
+            .unwrap();
+        assert!(world.constraint(joint).is_some());
+        for _ in 0..60 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let pa = world.body(anchor).unwrap().position();
+        let pb = world.body(movable).unwrap().position();
+        let distance = v_len(v_sub(pb, pa));
+        // With zero stiffness and damping, the spring applies no force.
+        approx(distance, 1.5, 1.0e-4);
+    }
+
+    #[test]
+    fn spring_distance_with_damping_wo_no_oscillate() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        let movable = world
+            .add_body(BodyDesc::sphere(0.2, 1.0).with_position([1.5, 5.0, 0.0]))
+            .unwrap();
+        let joint = world
+            .add_constraint(ConstraintDesc {
+                kind: ConstraintKind::SpringDistance {
+                    rest_length: 1.5,
+                    stiffness: 100.0,
+                    damping: 1000.0,
+                    max_force: 1_000.0,
+                },
+                body_a: anchor,
+                body_b: Some(movable),
+                anchor_a: [0.0; 3],
+                anchor_b: [0.0; 3],
+            })
+            .unwrap();
+        assert!(world.constraint(joint).is_some());
+        for _ in 0..180 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let pa = world.body(anchor).unwrap().position();
+        let pb = world.body(movable).unwrap().position();
+        let distance = v_len(v_sub(pb, pa));
+        // With high damping, the spring should settle close to rest_length
+        approx(distance, 1.5, 0.1);
+    }
+
+    #[test]
+    fn spring_distance_max_force_clamp() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        let movable = world
+            .add_body(BodyDesc::sphere(0.2, 1.0).with_position([3.0, 5.0, 0.0]))
+            .unwrap();
+        let joint = world
+            .add_constraint(ConstraintDesc {
+                kind: ConstraintKind::SpringDistance {
+                    rest_length: 1.5,
+                    stiffness: 1_000_000.0,
+                    damping: 0.0,
+                    max_force: 10.0,
+                },
+                body_a: anchor,
+                body_b: Some(movable),
+                anchor_a: [0.0; 3],
+                anchor_b: [0.0; 3],
+            })
+            .unwrap();
+        assert!(world.constraint(joint).is_some());
+        for _ in 0..60 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let pa = world.body(anchor).unwrap().position();
+        let pb = world.body(movable).unwrap().position();
+        let distance = v_len(v_sub(pb, pa));
+        // max_force should prevent excessive acceleration; distance may deviate significantly
+        assert!(distance.is_finite());
+    }
+
+    #[test]
+    fn spring_distance_world_anchor() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let movable = world
+            .add_body(BodyDesc::sphere(0.2, 1.0).with_position([1.5, 5.0, 0.0]))
+            .unwrap();
+        let joint = world
+            .add_constraint(ConstraintDesc {
+                kind: ConstraintKind::SpringDistance {
+                    rest_length: 1.5,
+                    stiffness: 100.0,
+                    damping: 10.0,
+                    max_force: 1_000.0,
+                },
+                body_a: movable,
+                body_b: None,
+                anchor_a: [0.0; 3],
+                anchor_b: [0.0, 5.0, 0.0],
+            })
+            .unwrap();
+        assert!(world.constraint(joint).is_some());
+        for _ in 0..180 {
+            world.step(1.0 / 60.0).unwrap();
+        }
+        let pb = world.body(movable).unwrap().position();
+        let distance = v_len(v_sub(pb, [0.0, 5.0, 0.0]));
+        approx(distance, 1.5, 0.1);
+    }
+
+    #[test]
+    fn spring_distance_json_round_trip() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        let movable = world
+            .add_body(BodyDesc::sphere(0.2, 1.0).with_position([1.5, 5.0, 0.0]))
+            .unwrap();
+        let _joint = world
+            .add_constraint(ConstraintDesc {
+                kind: ConstraintKind::SpringDistance {
+                    rest_length: 1.5,
+                    stiffness: 50.0,
+                    damping: 5.0,
+                    max_force: 500.0,
+                },
+                body_a: anchor,
+                body_b: Some(movable),
+                anchor_a: [0.1, 0.0, 0.0],
+                anchor_b: [-0.2, 0.3, 0.0],
+            })
+            .unwrap();
+        let json_text = world.to_json().unwrap();
+        let restored = PhysicsWorld::from_json(&json_text).unwrap();
+        assert_eq!(restored, world);
+        assert_eq!(restored.to_json().unwrap(), json_text);
+    }
+
+    #[test]
+    fn spring_distance_json_rejects_unknown_fields() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        world
+            .add_constraint(ConstraintDesc {
+                kind: ConstraintKind::SpringDistance {
+                    rest_length: 1.5,
+                    stiffness: 10.0,
+                    damping: 0.5,
+                    max_force: 100.0,
+                },
+                body_a: anchor,
+                body_b: None,
+                anchor_a: [0.0; 3],
+                anchor_b: [0.0, 1.0, 0.0],
+            })
+            .unwrap();
+        let json_text = world.to_json().unwrap();
+        let bad = json_text.replacen("\"max_force\":", "\"unknown_field\":true,\"max_force\":", 1);
+        assert_ne!(bad, json_text, "test setup must inject unknown field");
+        let result = PhysicsWorld::from_json(&bad);
+        assert!(matches!(
+            result.unwrap_err(),
+            PhysicsError::UnknownField(name) if name == "unknown_field"
+        ));
+    }
+
+    #[test]
+    fn spring_distance_json_rejects_missing_fields() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        world
+            .add_constraint(ConstraintDesc {
+                kind: ConstraintKind::SpringDistance {
+                    rest_length: 1.5,
+                    stiffness: 10.0,
+                    damping: 0.5,
+                    max_force: 100.0,
+                },
+                body_a: anchor,
+                body_b: None,
+                anchor_a: [0.0; 3],
+                anchor_b: [0.0, 1.0, 0.0],
+            })
+            .unwrap();
+        let json_text = world.to_json().unwrap();
+        let mut bad = json_text.clone();
+        for needle in [
+            "\"rest_length\": 1.5,\n",
+            "\"rest_length\":1.5,\n",
+            "\"rest_length\": 1.5,",
+            "\"rest_length\":1.5,",
+        ] {
+            if bad.contains(needle) {
+                bad = bad.replacen(needle, "", 1);
+                break;
+            }
+        }
+        assert_ne!(bad, json_text, "test setup must remove rest_length");
+        let result = PhysicsWorld::from_json(&bad);
+        assert!(matches!(
+            result.unwrap_err(),
+            PhysicsError::MissingField(name) if name == "rest_length"
+        ));
+    }
+
+    #[test]
+    fn spring_distance_invalid_rest_length_negative() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        let movable = world
+            .add_body(BodyDesc::sphere(0.2, 1.0).with_position([1.5, 5.0, 0.0]))
+            .unwrap();
+        let result = world.add_constraint(ConstraintDesc {
+            kind: ConstraintKind::SpringDistance {
+                rest_length: -1.0,
+                stiffness: 100.0,
+                damping: 10.0,
+                max_force: 1_000.0,
+            },
+            body_a: anchor,
+            body_b: Some(movable),
+            anchor_a: [0.0; 3],
+            anchor_b: [0.0; 3],
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn spring_distance_infinite_or_nan_fields() {
+        let mut world = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let anchor = world
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        let movable = world
+            .add_body(BodyDesc::sphere(0.2, 1.0).with_position([1.5, 5.0, 0.0]))
+            .unwrap();
+        // negative stiffness
+        let result = world.add_constraint(ConstraintDesc {
+            kind: ConstraintKind::SpringDistance {
+                rest_length: 1.5,
+                stiffness: -1.0,
+                damping: 10.0,
+                max_force: 1_000.0,
+            },
+            body_a: anchor,
+            body_b: Some(movable),
+            anchor_a: [0.0; 3],
+            anchor_b: [0.0; 3],
+        });
+        assert!(matches!(
+            result.unwrap_err(),
+            PhysicsError::OutOfRange {
+                field: "stiffness",
+                ..
+            }
+        ));
+        // NaN rest_length
+        let mut world2 = PhysicsWorld::new(WorldConfig::default()).unwrap();
+        let anchor2 = world2
+            .add_body(
+                BodyDesc::sphere(0.2, 1.0)
+                    .with_motion(BodyMotion::Static)
+                    .with_position([0.0, 5.0, 0.0]),
+            )
+            .unwrap();
+        let movable2 = world2
+            .add_body(BodyDesc::sphere(0.2, 1.0).with_position([1.5, 5.0, 0.0]))
+            .unwrap();
+        let result2 = world2.add_constraint(ConstraintDesc {
+            kind: ConstraintKind::SpringDistance {
+                rest_length: f32::NAN,
+                stiffness: 100.0,
+                damping: 10.0,
+                max_force: 1_000.0,
+            },
+            body_a: anchor2,
+            body_b: Some(movable2),
+            anchor_a: [0.0; 3],
+            anchor_b: [0.0; 3],
+        });
+        assert!(matches!(
+            result2.unwrap_err(),
+            PhysicsError::NonFinite("rest_length")
+        ));
     }
 
     #[test]

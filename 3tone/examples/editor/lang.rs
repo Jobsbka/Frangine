@@ -67,11 +67,19 @@ macro_rules! define_strings {
         }
         static RU: Strings = Strings { $($field: $ru,)* };
         static EN: Strings = Strings { $($field: $en,)* };
-        #[cfg(test)]
+        /// All localized string entries as `(key, ru, en)` in declaration order.
         pub(crate) const ALL_STRINGS: &[(&str, &str, &str)] = &[
             $((stringify!($field), $ru, $en),)*
         ];
     };
+}
+
+/// Returns all localized editor string entries as `(key, ru, en)` in declaration order.
+///
+/// This is the editor-side catalog source for Localization QA (T-327b).
+#[must_use]
+pub(crate) fn all_entries() -> &'static [(&'static str, &'static str, &'static str)] {
+    ALL_STRINGS
 }
 
 define_strings! {
@@ -487,6 +495,12 @@ define_strings! {
     dcc_rig_lbs: ("LBS", "LBS"),
     dcc_rig_dqs: ("DQS", "DQS"),
     dcc_rig_no_skeleton: ("нет скелета", "no skeleton"),
+    dcc_rig_save: ("Сохранить риг", "Save rig"),
+    dcc_rig_load: ("Загрузить риг", "Load rig"),
+    dcc_rig_ik_chain: ("Цепь IK", "IK chain"),
+    dcc_rig_ik_target: ("Цель IK", "IK target"),
+    dcc_rig_ik_solve: ("Решить IK", "Solve IK"),
+    dcc_rig_ik_reset: ("Сброс IK/позы", "Reset IK/pose"),
     dcc_uv_planar: ("Planar", "Planar"),
     dcc_uv_box: ("Box", "Box"),
     dcc_uv_cyl: ("Cyl", "Cyl"),
@@ -712,6 +726,26 @@ define_strings! {
     rigging_preview_disabled: ("превью не собрано", "preview not built"),
     rigging_pose_joint: ("сустав позы", "pose joint"),
     rigging_weight_records: ("записей", "records"),
+    ragdoll_title: ("Ragdoll-превью", "Ragdoll preview"),
+    ragdoll_start: ("Старт", "Start"),
+    ragdoll_reset: ("Сброс", "Reset"),
+    ragdoll_play: ("Пуск", "Play"),
+    ragdoll_pause: ("Пауза", "Pause"),
+    ragdoll_step: ("Шаг", "Step"),
+    ragdoll_impulse_xp: ("+X", "+X"),
+    ragdoll_impulse_xn: ("-X", "-X"),
+    ragdoll_impulse_yp: ("+Y", "+Y"),
+    ragdoll_impulse_yn: ("-Y", "-Y"),
+    ragdoll_save: ("Сохранить", "Save"),
+    ragdoll_load: ("Загрузить", "Load"),
+    ragdoll_status: ("Статус", "Status"),
+    ragdoll_steps: ("шаги", "steps"),
+    ragdoll_bodies: ("тела", "bodies"),
+    ragdoll_joints: ("суставы", "joints"),
+    ragdoll_joint: ("сустав", "joint"),
+    ragdoll_active: ("активен", "active"),
+    ragdoll_inactive: ("не активен", "inactive"),
+    ragdoll_no_state: ("нет состояния", "no state"),
     rigging_undo: ("Отменить", "Undo"),
     rigging_redo: ("Повторить", "Redo"),
     rigging_batch_start: ("Начать группу", "Begin group"),
@@ -943,6 +977,74 @@ define_strings! {
     err_scene_mesh_validate: ("ошибка проверки сетки", "mesh validation failed"),
     err_scene_mesh_normals: ("ошибка проверки нормалей сетки", "mesh normal validation failed"),
     err_scene_fallback_texture: ("некорректная запасная текстура", "fallback texture invalid"),
+
+    // Localization panel (T-327b).
+    panel_localization: ("Локализация", "Localization"),
+    toggle_localization: ("Лок", "Locz"),
+    panel_replay: ("Replay / QA", "Replay / QA"),
+    toggle_replay: ("Replay", "Replay"),
+    panel_playtest: ("Плейтест", "Playtest"),
+    toggle_playtest: ("Плей", "Play"),
+    playtest_title: ("Плейтест (2D)", "Playtest (2D)"),
+    playtest_play: ("Играть", "Play"),
+    playtest_pause: ("Пауза", "Pause"),
+    playtest_stop: ("Стоп", "Stop"),
+    playtest_step: ("Шаг", "Step"),
+    playtest_reset: ("Сброс", "Reset"),
+    playtest_demo_scene: ("Демо-сцена", "Demo scene"),
+    playtest_load_scene: ("Загрузить сцену", "Load scene"),
+    playtest_save_scene: ("Сохранить сцену", "Save scene"),
+    playtest_load_state: ("Загрузить state", "Load state"),
+    playtest_save_state: ("Сохранить state", "Save state"),
+    playtest_scene: ("Сцена", "Scene"),
+    playtest_session: ("Сессия", "Session"),
+    playtest_status: ("Статус", "Status"),
+    playtest_objects: ("Объекты", "Objects"),
+    playtest_selected: ("Выбран", "Selected"),
+    playtest_time: ("Время", "Time"),
+    playtest_steps: ("Шаги", "Steps"),
+    playtest_seed: ("Сид", "Seed"),
+    playtest_dt: ("dt", "dt"),
+    playtest_velocity: ("Скорость", "Velocity"),
+    playtest_position: ("Позиция", "Position"),
+    playtest_playing: ("ИГРА", "PLAYING"),
+    playtest_paused: ("ПАУЗА", "PAUSED"),
+    playtest_stopped: ("ОСТАНОВЛЕНО", "STOPPED"),
+    playtest_hint: ("WASD/стрелки — движение (в Play)", "WASD/Arrows — move (in Play)"),
+    replay_title: ("Replay / QA ?????????", "Replay / QA Inspector"),
+    replay_load: ("?????????", "Load"),
+    replay_reload: ("??????????", "Reload"),
+    replay_verify: ("?????????", "Verify"),
+    replay_play: ("????", "Play"),
+    replay_pause: ("?????", "Pause"),
+    replay_step: ("???", "Step"),
+    replay_reset: ("?????", "Reset"),
+    replay_export: ("?????", "Export report"),
+    replay_diff_mode: ("Diff", "Diff"),
+    replay_no_recording: ("?????? replay ?? ?????????", "No replay recording loaded"),
+    replay_no_selection: ("???? ?? ??????", "No frame selected"),
+    replay_frames: ("?????", "Frames"),
+    replay_details: ("?????? ?????", "Frame details"),
+    replay_diff: ("?????????", "Diff"),
+    replay_primary: ("???????? ??????", "Primary recording"),
+    replay_secondary: ("?????? ??????", "Secondary recording"),
+    replay_none: ("???", "none"),
+    loc_search_hint: ("Поиск по ключу/ru/en…", "Search key/ru/en…"),
+    loc_filter: ("Фильтр", "Filter"),
+    loc_selected: ("Выбрано", "Selected"),
+    loc_width_limit: ("Лимит ширины", "Width limit"),
+    loc_export: ("Экспорт каталога", "Export catalog"),
+    loc_pseudo: ("Псевдо", "Pseudo"),
+    loc_total: ("Всего", "Total"),
+    loc_overflow: ("Переполнение", "Overflow"),
+    loc_empty: ("Пустые", "Empty"),
+    loc_same: ("RU=EN", "RU=EN"),
+    loc_longest: ("Самая длинная", "Longest"),
+    loc_key: ("Ключ", "Key"),
+    loc_units: ("ед.", "units"),
+    loc_no_selection: ("Строка не выбрана", "No string selected"),
+    loc_preview: ("Предпросмотр", "Preview"),
+    loc_catalog_path: ("Каталог", "Catalog"),
 }
 
 macro_rules! msg_fn {
@@ -1271,6 +1373,46 @@ msg_fn!(msg_dcc_rig_pose_error(lang, error: &str) => {
 msg_fn!(msg_dcc_rig_invalid_angle(lang) => {
     ru: "Риг: некорректный угол",
     en: "Rig: invalid angle",
+});
+msg_fn!(msg_dcc_rig_saved(lang, path: &str) => {
+    ru: "DCC риг сохранён: {}",
+    en: "DCC rig saved: {}",
+});
+msg_fn!(msg_dcc_rig_save_failed(lang, path: &str, error: &str) => {
+    ru: "Ошибка сохранения DCC рига {}: {}",
+    en: "Failed to save DCC rig {}: {}",
+});
+msg_fn!(msg_dcc_rig_loaded(lang, path: &str) => {
+    ru: "DCC риг загружен: {}",
+    en: "DCC rig loaded: {}",
+});
+msg_fn!(msg_dcc_rig_load_failed(lang, path: &str, error: &str) => {
+    ru: "Ошибка загрузки DCC рига {}: {}",
+    en: "Failed to load DCC rig {}: {}",
+});
+msg_fn!(msg_dcc_rig_load_no_file(lang, path: &str) => {
+    ru: "Файл рига не найден: {}",
+    en: "Rig file not found: {}",
+});
+msg_fn!(msg_dcc_rig_no_rig_to_save(lang) => {
+    ru: "Риг не привязан — нечего сохранять",
+    en: "No rig bound — nothing to save",
+});
+msg_fn!(msg_dcc_rig_no_skeleton_for_load(lang) => {
+    ru: "Риг: нет скелета/позы для проверки загруженного рига",
+    en: "Rig: no skeleton/pose to validate loaded rig",
+});
+msg_fn!(msg_dcc_rig_ik_solved(lang, iters: u32, error: f32, converged: bool) => {
+    ru: "IK: сходится={} итерации={} ошибка={:.4}",
+    en: "IK: converged={} iterations={} error={:.4}",
+});
+msg_fn!(msg_dcc_rig_ik_error(lang, error: &str) => {
+    ru: "IK: ошибка: {}",
+    en: "IK error: {}",
+});
+msg_fn!(msg_dcc_rig_ik_no_chain(lang) => {
+    ru: "IK: нет цепочки (нужен скелет с >=2 суставами)",
+    en: "IK: no chain (need skeleton with >=2 joints)",
 });
 msg_fn!(msg_anim_limit_tracks(lang, max: usize) => {
     ru: "Слишком много дорожек (макс. {})",
@@ -2015,6 +2157,36 @@ msg_fn!(msg_rigging_preview_native_loaded(lang, path: &str, checksum: u64) => {
 msg_fn!(msg_rigging_preview_error(lang, error: &str) => {
     ru: "ошибка превью скиннинга: {}",
     en: "skinning preview error: {}"
+});
+
+// Ragdoll preview messages.
+msg_fn!(msg_ragdoll_started(lang, joints: usize, bodies: usize) => {
+    ru: "Ragdoll запущен: суставов {}, тел {}",
+    en: "Ragdoll started: joints {}, bodies {}"
+});
+msg_fn!(msg_ragdoll_reset(lang) => {
+    ru: "Ragdoll сброшен",
+    en: "Ragdoll reset"
+});
+msg_fn!(msg_ragdoll_step(lang, steps: u64, time_s: f32) => {
+    ru: "Ragdoll шаг: {}, t={:.3} c",
+    en: "Ragdoll step: {}, t={:.3} s"
+});
+msg_fn!(msg_ragdoll_impulse(lang, joint: usize) => {
+    ru: "Импульс применён к суставу #{}",
+    en: "Impulse applied to joint #{}"
+});
+msg_fn!(msg_ragdoll_saved(lang, path: &str) => {
+    ru: "Состояние ragdoll сохранено: {}",
+    en: "Ragdoll state saved: {}"
+});
+msg_fn!(msg_ragdoll_loaded(lang, path: &str) => {
+    ru: "Состояние ragdoll загружено: {}",
+    en: "Ragdoll state loaded: {}"
+});
+msg_fn!(msg_ragdoll_error(lang, error: &str) => {
+    ru: "Ошибка ragdoll: {}",
+    en: "Ragdoll error: {}"
 });
 
 // LAN location session messages.

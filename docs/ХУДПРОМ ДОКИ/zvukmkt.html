@@ -1,0 +1,1009 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Звукарь - Профессиональная DAW</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        /* Дизайн-система Звукаря */
+        :root {
+            /* Основные цвета */
+            --background-primary: #1e1e2e;
+            --background-secondary: #252526;
+            --background-tertiary: #2d2d3e;
+            --background-card: #2d2d3e;
+            
+            --text-primary: #e0e0e0;
+            --text-secondary: #a0a0c0;
+            --text-accent: #9C27B0; /* Фиолетовый для Звукаря */
+            --text-warning: #FF9800;
+            
+            --border-primary: #3a3a3a;
+            --border-secondary: #444;
+            
+            /* Акцентные цвета */
+            --accent-primary: #9C27B0;
+            --accent-secondary: #7B1FA2;
+            --accent-hover: #BA68C8;
+            
+            /* Состояния */
+            --state-success: #4CAF50;
+            --state-warning: #FF9800;
+            --state-error: #F44336;
+            --state-info: #2196F3;
+
+            /* Размеры */
+            --border-radius: 4px;
+            --spacing-xs: 4px;
+            --spacing-sm: 8px;
+            --spacing-md: 16px;
+            --spacing-lg: 24px;
+            --spacing-xl: 32px;
+            
+            /* Транспорт */
+            --transport-height: 80px;
+            --timeline-height: 40px;
+            --track-height: 120px;
+            --mixer-width: 300px;
+            --sidebar-width: 250px;
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background-primary);
+            color: var(--text-primary);
+            line-height: 1.6;
+            height: 100vh;
+            overflow: hidden;
+            display: grid;
+            grid-template-rows: auto 1fr auto;
+        }
+        
+        /* Шапка */
+        .app-header {
+            background: linear-gradient(135deg, var(--background-secondary) 0%, var(--background-tertiary) 100%);
+            padding: var(--spacing-sm) var(--spacing-md);
+            border-bottom: 2px solid var(--accent-primary);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        
+        .app-title {
+            display: flex;
+            align-items: center;
+            gap: var(--spacing-sm);
+            font-size: 1.4rem;
+            font-weight: 600;
+        }
+        
+        .app-title i {
+            color: var(--accent-primary);
+        }
+        
+        .toolbar {
+            display: flex;
+            gap: var(--spacing-sm);
+        }
+        
+        .toolbar-btn {
+            background-color: var(--background-tertiary);
+            color: var(--text-primary);
+            border: 1px solid var(--border-primary);
+            border-radius: var(--border-radius);
+            padding: var(--spacing-sm);
+            min-width: 40px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .toolbar-btn:hover {
+            background-color: var(--accent-secondary);
+            border-color: var(--accent-primary);
+        }
+        
+        .toolbar-btn.active {
+            background-color: var(--accent-primary);
+            border-color: var(--accent-hover);
+        }
+        
+        .toolbar-btn i {
+            font-size: 1.2rem;
+        }
+        
+        /* Транспорт */
+        .transport-controls {
+            background-color: var(--background-secondary);
+            padding: var(--spacing-sm);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: var(--spacing-md);
+            border-bottom: 1px solid var(--border-primary);
+        }
+        
+        .transport-btn {
+            width: 50px;
+            height: 50px;
+            border-radius: 50%;
+            background-color: var(--accent-primary);
+            color: white;
+            border: none;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .transport-btn:hover {
+            background-color: var(--accent-hover);
+            transform: scale(1.05);
+        }
+        
+        .transport-btn i {
+            font-size: 1.5rem;
+        }
+        
+        .bpm-display {
+            background-color: var(--background-tertiary);
+            padding: var(--spacing-sm) var(--spacing-md);
+            border-radius: var(--border-radius);
+            font-family: monospace;
+            font-size: 1.2rem;
+        }
+        
+        .position-display {
+            font-family: monospace;
+            font-size: 1.2rem;
+            padding: var(--spacing-sm) var(--spacing-md);
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+        }
+        
+        /* Основная область */
+        .main-area {
+            display: flex;
+            height: calc(100vh - 80px - 80px - 40px); /* Высота минус шапка, транспорт и статусбар */
+            overflow: hidden;
+        }
+        
+        /* Боковая панель */
+        .sidebar {
+            width: var(--sidebar-width);
+            background-color: var(--background-secondary);
+            border-right: 1px solid var(--border-primary);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            transition: width 0.3s;
+        }
+        
+        .sidebar.collapsed {
+            width: 50px;
+        }
+        
+        .sidebar-tabs {
+            display: flex;
+            border-bottom: 1px solid var(--border-primary);
+        }
+        
+        .sidebar-tab {
+            flex: 1;
+            padding: var(--spacing-sm);
+            text-align: center;
+            cursor: pointer;
+            background-color: var(--background-secondary);
+            transition: all 0.2s;
+        }
+        
+        .sidebar-tab.active {
+            background-color: var(--background-tertiary);
+            color: var(--accent-primary);
+            border-bottom: 2px solid var(--accent-primary);
+        }
+        
+        .sidebar-content {
+            flex: 1;
+            overflow-y: auto;
+            padding: var(--spacing-md);
+        }
+        
+        /* Браузер плагинов */
+        .plugin-category {
+            margin-bottom: var(--spacing-lg);
+        }
+        
+        .plugin-category h3 {
+            color: var(--accent-primary);
+            margin-bottom: var(--spacing-sm);
+            font-size: 1.1rem;
+        }
+        
+        .plugin-item {
+            background-color: var(--background-tertiary);
+            padding: var(--spacing-sm);
+            border-radius: var(--border-radius);
+            margin-bottom: var(--spacing-sm);
+            cursor: grab;
+            transition: all 0.2s;
+            border: 1px solid var(--border-primary);
+        }
+        
+        .plugin-item:hover {
+            border-color: var(--accent-primary);
+            transform: translateY(-2px);
+        }
+        
+        .plugin-item i {
+            margin-right: var(--spacing-sm);
+            color: var(--accent-primary);
+        }
+        
+        /* Рабочая область */
+        .workspace {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        
+        /* Таймлайн */
+        .timeline-header {
+            height: var(--timeline-height);
+            background-color: var(--background-tertiary);
+            border-bottom: 1px solid var(--border-primary);
+            display: flex;
+            align-items: center;
+            padding: 0 var(--spacing-md);
+            position: relative;
+        }
+        
+        .timeline-ruler {
+            position: absolute;
+            top: 0;
+            left: 100px;
+            right: 0;
+            height: 100%;
+            background-color: var(--background-secondary);
+            border-left: 1px solid var(--border-primary);
+            display: flex;
+        }
+        
+        .ruler-mark {
+            width: 100px;
+            border-right: 1px solid var(--border-secondary);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+        }
+        
+        /* Дорожки */
+        .tracks-area {
+            flex: 1;
+            overflow-y: auto;
+            position: relative;
+        }
+        
+        .track {
+            height: var(--track-height);
+            border-bottom: 1px solid var(--border-primary);
+            display: flex;
+        }
+        
+        .track-header {
+            width: 100px;
+            background-color: var(--background-secondary);
+            padding: var(--spacing-sm);
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+        
+        .track-name {
+            font-weight: 500;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        
+        .track-controls {
+            display: flex;
+            gap: var(--spacing-xs);
+        }
+        
+        .track-control {
+            width: 24px;
+            height: 24px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .track-control:hover {
+            background-color: var(--accent-primary);
+            color: white;
+        }
+        
+        .track-content {
+            flex: 1;
+            background-color: var(--background-tertiary);
+            position: relative;
+            overflow: hidden;
+        }
+        
+        .clip {
+            position: absolute;
+            height: calc(100% - 10px);
+            top: 5px;
+            border-radius: var(--border-radius);
+            background: linear-gradient(135deg, var(--accent-secondary) 0%, var(--accent-primary) 100%);
+            cursor: grab;
+            display: flex;
+            align-items: center;
+            padding: 0 var(--spacing-sm);
+            font-size: 0.9rem;
+            user-select: none;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            box-sizing: border-box;
+            transition: all 0.1s;
+        }
+        
+        .clip:hover {
+            box-shadow: 0 0 10px rgba(156, 39, 176, 0.5);
+        }
+        
+        .clip.audio {
+            background: linear-gradient(135deg, #7B1FA2 0%, #9C27B0 100%);
+        }
+        
+        .clip.midi {
+            background: linear-gradient(135deg, #4527A0 0%, #5C6BC0 100%);
+        }
+        
+        /* Микшер */
+        .mixer-panel {
+            width: var(--mixer-width);
+            background-color: var(--background-secondary);
+            border-left: 1px solid var(--border-primary);
+            overflow-y: auto;
+            transition: width 0.3s;
+        }
+        
+        .mixer-panel.collapsed {
+            width: 50px;
+        }
+        
+        .mixer-header {
+            padding: var(--spacing-sm);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            border-bottom: 1px solid var(--border-primary);
+        }
+        
+        .channel-strip {
+            padding: var(--spacing-md);
+            border-bottom: 1px solid var(--border-primary);
+        }
+        
+        .channel-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: var(--spacing-sm);
+        }
+        
+        .channel-name {
+            font-weight: 500;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        
+        .channel-controls {
+            display: flex;
+            gap: var(--spacing-xs);
+        }
+        
+        .fader-container {
+            height: 200px;
+            display: flex;
+            justify-content: center;
+            position: relative;
+        }
+        
+        .fader {
+            width: 30px;
+            height: 100%;
+            background-color: var(--background-tertiary);
+            border-radius: 15px;
+            position: relative;
+            overflow: hidden;
+        }
+        
+        .fader-level {
+            position: absolute;
+            bottom: 0;
+            width: 100%;
+            background: linear-gradient(to top, var(--accent-primary), var(--accent-secondary));
+            transition: height 0.1s;
+        }
+        
+        .fader-handle {
+            position: absolute;
+            width: 40px;
+            height: 10px;
+            background-color: var(--text-primary);
+            border-radius: 3px;
+            left: -5px;
+            cursor: ns-resize;
+        }
+        
+        .volume-value {
+            position: absolute;
+            bottom: -25px;
+            font-size: 0.9rem;
+            font-family: monospace;
+        }
+        
+        .pan-control {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: var(--spacing-sm);
+            margin-top: var(--spacing-md);
+        }
+        
+        .pan-value {
+            font-family: monospace;
+            width: 30px;
+            text-align: center;
+        }
+        
+        /* Статус бар */
+        .status-bar {
+            background-color: var(--background-secondary);
+            padding: var(--spacing-sm) var(--spacing-md);
+            display: flex;
+            justify-content: space-between;
+            border-top: 1px solid var(--border-primary);
+            font-size: 0.9rem;
+        }
+        
+        .status-item {
+            display: flex;
+            align-items: center;
+            gap: var(--spacing-sm);
+        }
+        
+        .status-item i {
+            color: var(--accent-primary);
+        }
+        
+        /* Вспомогательные классы */
+        .flex {
+            display: flex;
+            gap: var(--spacing-sm);
+        }
+        
+        .icon-btn {
+            background: none;
+            border: none;
+            color: var(--text-primary);
+            cursor: pointer;
+            width: 30px;
+            height: 30px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border-radius: var(--border-radius);
+            transition: all 0.2s;
+        }
+        
+        .icon-btn:hover {
+            background-color: var(--background-tertiary);
+        }
+        
+        .collapsed .sidebar-tab span,
+        .collapsed .plugin-category,
+        .collapsed .plugin-item span {
+            display: none;
+        }
+        
+        .collapsed .sidebar-tab {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        
+        .collapsed .mixer-header span {
+            display: none;
+        }
+        
+        .collapsed .channel-strip {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+    <!-- Шапка приложения -->
+    <header class="app-header">
+        <div class="app-title">
+            <i class="fas fa-wave-square"></i>
+            <span>Звукарь</span>
+        </div>
+        
+        <div class="toolbar">
+            <button class="toolbar-btn" title="Новый проект"><i class="fas fa-file"></i></button>
+            <button class="toolbar-btn" title="Открыть проект"><i class="fas fa-folder-open"></i></button>
+            <button class="toolbar-btn" title="Сохранить проект"><i class="fas fa-save"></i></button>
+            <div class="separator"></div>
+            <button class="toolbar-btn" title="Отменить"><i class="fas fa-undo"></i></button>
+            <button class="toolbar-btn" title="Повторить"><i class="fas fa-redo"></i></button>
+            <div class="separator"></div>
+            <button class="toolbar-btn" title="Настройки"><i class="fas fa-cog"></i></button>
+            <button class="toolbar-btn" title="Экспорт"><i class="fas fa-file-export"></i></button>
+        </div>
+    </header>
+    
+    <!-- Транспорт -->
+    <div class="transport-controls">
+        <div class="position-display">00:00:00:00</div>
+        <button class="transport-btn" id="btn-stop"><i class="fas fa-stop"></i></button>
+        <button class="transport-btn" id="btn-play"><i class="fas fa-play"></i></button>
+        <button class="transport-btn" id="btn-record"><i class="fas fa-circle" style="color: var(--state-error)"></i></button>
+        <div class="bpm-display">120 BPM</div>
+        <div class="flex">
+            <button class="toolbar-btn" title="Метроном"><i class="fas fa-bell"></i></button>
+            <button class="toolbar-btn" title="Зациклить"><i class="fas fa-sync-alt"></i></button>
+        </div>
+    </div>
+    
+    <!-- Основная область -->
+    <div class="main-area">
+        <!-- Боковая панель -->
+        <div class="sidebar" id="sidebar">
+            <div class="sidebar-tabs">
+                <div class="sidebar-tab active" data-tab="plugins">
+                    <i class="fas fa-plug"></i> <span>Плагины</span>
+                </div>
+                <div class="sidebar-tab" data-tab="media">
+                    <i class="fas fa-file-audio"></i> <span>Медиа</span>
+                </div>
+                <div class="sidebar-tab" data-tab="instruments">
+                    <i class="fas fa-guitar"></i> <span>Инструменты</span>
+                </div>
+            </div>
+            
+            <div class="sidebar-content">
+                <div class="tab-content active" id="plugins-content">
+                    <div class="plugin-category">
+                        <h3>Инструменты</h3>
+                        <div class="plugin-item" data-type="instrument">
+                            <i class="fas fa-piano"></i> <span>Синтезатор</span>
+                        </div>
+                        <div class="plugin-item" data-type="instrument">
+                            <i class="fas fa-drum"></i> <span>Барабанная машина</span>
+                        </div>
+                        <div class="plugin-item" data-type="instrument">
+                            <i class="fas fa-guitar"></i> <span>Сэмплер</span>
+                        </div>
+                    </div>
+                    
+                    <div class="plugin-category">
+                        <h3>Эффекты</h3>
+                        <div class="plugin-item" data-type="effect">
+                            <i class="fas fa-sliders-h"></i> <span>Эквалайзер</span>
+                        </div>
+                        <div class="plugin-item" data-type="effect">
+                            <i class="fas fa-compress"></i> <span>Компрессор</span>
+                        </div>
+                        <div class="plugin-item" data-type="effect">
+                            <i class="fas fa-water"></i> <span>Реверберация</span>
+                        </div>
+                        <div class="plugin-item" data-type="effect">
+                            <i class="fas fa-echo"></i> <span>Задержка</span>
+                        </div>
+                    </div>
+                    
+                    <div class="plugin-category">
+                        <h3>VST3</h3>
+                        <div class="plugin-item" data-type="vst">
+                            <i class="fab fa-vine"></i> <span>SynthMaster</span>
+                        </div>
+                        <div class="plugin-item" data-type="vst">
+                            <i class="fab fa-vine"></i> <span>Valhalla Reverb</span>
+                        </div>
+                        <div class="plugin-item" data-type="vst">
+                            <i class="fab fa-vine"></i> <span>Serum</span>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="tab-content" id="media-content" style="display:none">
+                    <!-- Контент медиа-браузера -->
+                </div>
+                
+                <div class="tab-content" id="instruments-content" style="display:none">
+                    <!-- Контент встроенных инструментов -->
+                </div>
+            </div>
+        </div>
+        
+        <!-- Рабочая область -->
+        <div class="workspace">
+            <!-- Таймлайн -->
+            <div class="timeline-header">
+                <div style="width: 100px">Дорожки</div>
+                <div class="timeline-ruler">
+                    <div class="ruler-mark">1</div>
+                    <div class="ruler-mark">2</div>
+                    <div class="ruler-mark">3</div>
+                    <div class="ruler-mark">4</div>
+                    <div class="ruler-mark">5</div>
+                    <div class="ruler-mark">6</div>
+                    <div class="ruler-mark">7</div>
+                    <div class="ruler-mark">8</div>
+                </div>
+            </div>
+            
+            <!-- Дорожки -->
+            <div class="tracks-area" id="tracks-area">
+                <!-- Дорожка 1 -->
+                <div class="track">
+                    <div class="track-header">
+                        <div class="track-name">Барабаны</div>
+                        <div class="track-controls">
+                            <div class="track-control" title="Mute"><i class="fas fa-volume-mute"></i></div>
+                            <div class="track-control" title="Solo"><i class="fas fa-headphones"></i></div>
+                        </div>
+                    </div>
+                    <div class="track-content" data-track="1">
+                        <div class="clip audio" style="left: 120px; width: 300px;">
+                            <i class="fas fa-drum"></i> Kick
+                        </div>
+                        <div class="clip audio" style="left: 450px; width: 200px;">
+                            <i class="fas fa-drum"></i> Snare
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Дорожка 2 -->
+                <div class="track">
+                    <div class="track-header">
+                        <div class="track-name">Бас</div>
+                        <div class="track-controls">
+                            <div class="track-control" title="Mute"><i class="fas fa-volume-mute"></i></div>
+                            <div class="track-control" title="Solo"><i class="fas fa-headphones"></i></div>
+                        </div>
+                    </div>
+                    <div class="track-content" data-track="2">
+                        <div class="clip midi" style="left: 200px; width: 400px;">
+                            <i class="fas fa-piano"></i> Bassline
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Дорожка 3 -->
+                <div class="track">
+                    <div class="track-header">
+                        <div class="track-name">Клавиши</div>
+                        <div class="track-controls">
+                            <div class="track-control" title="Mute"><i class="fas fa-volume-mute"></i></div>
+                            <div class="track-control" title="Solo"><i class="fas fa-headphones"></i></div>
+                        </div>
+                    </div>
+                    <div class="track-content" data-track="3">
+                        <div class="clip midi" style="left: 300px; width: 500px;">
+                            <i class="fas fa-music"></i> Piano
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- Дорожка 4 -->
+                <div class="track">
+                    <div class="track-header">
+                        <div class="track-name">Вокал</div>
+                        <div class="track-controls">
+                            <div class="track-control" title="Mute"><i class="fas fa-volume-mute"></i></div>
+                            <div class="track-control" title="Solo"><i class="fas fa-headphones"></i></div>
+                        </div>
+                    </div>
+                    <div class="track-content" data-track="4">
+                        <div class="clip audio" style="left: 400px; width: 600px;">
+                            <i class="fas fa-microphone"></i> Lead Vocal
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Микшер -->
+        <div class="mixer-panel" id="mixer-panel">
+            <div class="mixer-header">
+                <span>Микшер</span>
+                <button class="icon-btn" id="btn-collapse-mixer">
+                    <i class="fas fa-chevron-right"></i>
+                </button>
+            </div>
+            
+            <div class="channel-strip">
+                <div class="channel-header">
+                    <div class="channel-name">Master</div>
+                    <div class="channel-controls">
+                        <button class="icon-btn"><i class="fas fa-volume-up"></i></button>
+                    </div>
+                </div>
+                <div class="fader-container">
+                    <div class="fader">
+                        <div class="fader-level" id="master-level" style="height: 70%"></div>
+                        <div class="fader-handle" id="master-handle" style="bottom: 70%"></div>
+                    </div>
+                    <div class="volume-value">-6dB</div>
+                </div>
+            </div>
+            
+            <div class="channel-strip">
+                <div class="channel-header">
+                    <div class="channel-name">Барабаны</div>
+                    <div class="channel-controls">
+                        <button class="icon-btn"><i class="fas fa-volume-mute"></i></button>
+                        <button class="icon-btn"><i class="fas fa-headphones"></i></button>
+                    </div>
+                </div>
+                <div class="fader-container">
+                    <div class="fader">
+                        <div class="fader-level" style="height: 80%"></div>
+                        <div class="fader-handle" style="bottom: 80%"></div>
+                    </div>
+                    <div class="volume-value">-3dB</div>
+                </div>
+                <div class="pan-control">
+                    <button class="icon-btn"><i class="fas fa-chevron-left"></i></button>
+                    <div class="pan-value">0</div>
+                    <button class="icon-btn"><i class="fas fa-chevron-right"></i></button>
+                </div>
+            </div>
+            
+            <div class="channel-strip">
+                <div class="channel-header">
+                    <div class="channel-name">Бас</div>
+                    <div class="channel-controls">
+                        <button class="icon-btn"><i class="fas fa-volume-up"></i></button>
+                        <button class="icon-btn"><i class="fas fa-headphones"></i></button>
+                    </div>
+                </div>
+                <div class="fader-container">
+                    <div class="fader">
+                        <div class="fader-level" style="height: 65%"></div>
+                        <div class="fader-handle" style="bottom: 65%"></div>
+                    </div>
+                    <div class="volume-value">-9dB</div>
+                </div>
+                <div class="pan-control">
+                    <button class="icon-btn"><i class="fas fa-chevron-left"></i></button>
+                    <div class="pan-value">0</div>
+                    <button class="icon-btn"><i class="fas fa-chevron-right"></i></button>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Статус бар -->
+    <div class="status-bar">
+        <div class="status-item">
+            <i class="fas fa-microchip"></i>
+            <span>CPU: 24%</span>
+        </div>
+        <div class="status-item">
+            <i class="fas fa-hdd"></i>
+            <span>Диск: 1.2MB/s</span>
+        </div>
+        <div class="status-item">
+            <i class="fas fa-clock"></i>
+            <span>Задержка: 5.3ms</span>
+        </div>
+        <div class="status-item">
+            <i class="fas fa-project-diagram"></i>
+            <span>Проект: demo.zvk</span>
+        </div>
+    </div>
+    
+    <script>
+        // Управление интерфейсом
+        document.addEventListener('DOMContentLoaded', function() {
+            // Переключение вкладок в боковой панели
+            const tabs = document.querySelectorAll('.sidebar-tab');
+            tabs.forEach(tab => {
+                tab.addEventListener('click', function() {
+                    // Убираем активный класс у всех вкладок
+                    tabs.forEach(t => t.classList.remove('active'));
+                    
+                    // Добавляем активный класс текущей вкладке
+                    this.classList.add('active');
+                    
+                    // Скрываем все контенты
+                    document.querySelectorAll('.tab-content').forEach(c => c.style.display = 'none');
+                    
+                    // Показываем соответствующий контент
+                    const tabId = this.getAttribute('data-tab');
+                    document.getElementById(`${tabId}-content`).style.display = 'block';
+                });
+            });
+            
+            // Сворачивание/разворачивание боковой панели
+            const sidebar = document.getElementById('sidebar');
+            document.getElementById('btn-collapse-sidebar').addEventListener('click', function() {
+                sidebar.classList.toggle('collapsed');
+                this.querySelector('i').classList.toggle('fa-chevron-right');
+                this.querySelector('i').classList.toggle('fa-chevron-left');
+            });
+            
+            // Сворачивание/разворачивание микшера
+            const mixerPanel = document.getElementById('mixer-panel');
+            const btnCollapseMixer = document.getElementById('btn-collapse-mixer');
+            btnCollapseMixer.addEventListener('click', function() {
+                mixerPanel.classList.toggle('collapsed');
+                this.querySelector('i').classList.toggle('fa-chevron-right');
+                this.querySelector('i').classList.toggle('fa-chevron-left');
+            });
+            
+            // Перетаскивание плагинов
+            const pluginItems = document.querySelectorAll('.plugin-item');
+            pluginItems.forEach(item => {
+                item.addEventListener('dragstart', function(e) {
+                    e.dataTransfer.setData('text/plain', this.innerText);
+                });
+            });
+            
+            // Перетаскивание клипов
+            const clips = document.querySelectorAll('.clip');
+            let activeClip = null;
+            let offsetX = 0;
+            
+            clips.forEach(clip => {
+                clip.addEventListener('mousedown', function(e) {
+                    activeClip = this;
+                    offsetX = e.clientX - this.getBoundingClientRect().left;
+                    this.style.opacity = '0.7';
+                    this.style.cursor = 'grabbing';
+                });
+            });
+            
+            document.addEventListener('mousemove', function(e) {
+                if (activeClip) {
+                    const trackContent = activeClip.parentElement;
+                    const rect = trackContent.getBoundingClientRect();
+                    const x = e.clientX - rect.left - offsetX;
+                    
+                    // Ограничение перемещения в пределах дорожки
+                    const minX = 0;
+                    const maxX = trackContent.offsetWidth - activeClip.offsetWidth;
+                    
+                    if (x >= minX && x <= maxX) {
+                        activeClip.style.left = `${x}px`;
+                    }
+                }
+            });
+            
+            document.addEventListener('mouseup', function() {
+                if (activeClip) {
+                    activeClip.style.opacity = '1';
+                    activeClip.style.cursor = 'grab';
+                    activeClip = null;
+                }
+            });
+            
+            // Управление фейдером
+            const masterFader = document.getElementById('master-level');
+            const masterHandle = document.getElementById('master-handle');
+            let isDragging = false;
+            
+            masterHandle.addEventListener('mousedown', function(e) {
+                isDragging = true;
+                document.body.style.cursor = 'ns-resize';
+            });
+            
+            document.addEventListener('mousemove', function(e) {
+                if (isDragging) {
+                    const fader = masterHandle.parentElement;
+                    const rect = fader.getBoundingClientRect();
+                    let height = rect.bottom - e.clientY;
+                    
+                    // Ограничение высоты
+                    height = Math.max(0, Math.min(height, rect.height));
+                    
+                    const percent = (height / rect.height) * 100;
+                    masterFader.style.height = `${percent}%`;
+                    masterHandle.style.bottom = `${percent}%`;
+                    
+                    // Обновление значения громкости
+                    const db = Math.round((percent / 100) * 48 - 48);
+                    document.querySelector('.volume-value').textContent = `${db}dB`;
+                }
+            });
+            
+            document.addEventListener('mouseup', function() {
+                if (isDragging) {
+                    isDragging = false;
+                    document.body.style.cursor = '';
+                }
+            });
+            
+            // Управление транспортом
+            const btnPlay = document.getElementById('btn-play');
+            const btnStop = document.getElementById('btn-stop');
+            const btnRecord = document.getElementById('btn-record');
+            let isPlaying = false;
+            let isRecording = false;
+            let position = 0;
+            let positionInterval;
+            
+            btnPlay.addEventListener('click', function() {
+                if (!isPlaying) {
+                    isPlaying = true;
+                    btnPlay.innerHTML = '<i class="fas fa-pause"></i>';
+                    positionInterval = setInterval(updatePosition, 100);
+                } else {
+                    isPlaying = false;
+                    btnPlay.innerHTML = '<i class="fas fa-play"></i>';
+                    clearInterval(positionInterval);
+                }
+            });
+            
+            btnStop.addEventListener('click', function() {
+                isPlaying = false;
+                isRecording = false;
+                btnPlay.innerHTML = '<i class="fas fa-play"></i>';
+                btnRecord.style.backgroundColor = '';
+                clearInterval(positionInterval);
+                position = 0;
+                updatePositionDisplay();
+            });
+            
+            btnRecord.addEventListener('click', function() {
+                if (!isRecording) {
+                    isRecording = true;
+                    this.style.backgroundColor = 'var(--state-error)';
+                    if (!isPlaying) {
+                        isPlaying = true;
+                        btnPlay.innerHTML = '<i class="fas fa-pause"></i>';
+                        positionInterval = setInterval(updatePosition, 100);
+                    }
+                } else {
+                    isRecording = false;
+                    this.style.backgroundColor = '';
+                }
+            });
+            
+            function updatePosition() {
+                position += 0.1;
+                if (position > 8) position = 0;
+                updatePositionDisplay();
+            }
+            
+            function updatePositionDisplay() {
+                const min = Math.floor(position / 60);
+                const sec = Math.floor(position % 60);
+                const ms = Math.floor((position - Math.floor(position)) * 100);
+                document.querySelector('.position-display').textContent = 
+                    `${min.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}:${ms.toString().padStart(2, '0')}`;
+            }
+        });
+    </script>
+</body>
+</html>

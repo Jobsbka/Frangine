@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ХудПром - СЦЕНАРИСТ: Документация</title>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@10.6.1/dist/mermaid.min.js"></script>
+    <script>
+        mermaid.initialize({ 
+            startOnLoad: true,
+            theme: 'dark',
+            securityLevel: 'loose'
+        });
+    </script>
+    <style>
+        /* Сохраняем базовые стили */
+        :root {
+            --accent: #FF9800;
+            --primary: #2a2a3a;
+            --secondary: #3a3a5a;
+            --text: #e0e0e0;
+            --background: #1e1e2e;
+            --card: #2d2d3e;
+            --header-height: 70px;
+            
+            /* Цвета версий */
+            --b2c: #4CAF50;
+            --b2b: #2196F3;
+        }
+                * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background);
+            color: var(--text);
+            line-height: 1.8;
+            padding: 20px;
+            background: linear-gradient(135deg, var(--background) 0%, var(--primary) 100%);
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding-top: var(--header-height);
+        }
+        
+        .tool-header {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            background: linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%);
+            padding: 15px 0;
+            z-index: 1000;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border-bottom: 2px solid var(--accent);
+        }
+        
+        .tool-header-content {
+            max-width: 1200px;
+            margin: 0 auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0 20px;
+        }
+        
+        .tool-title {
+            color: var(--accent);
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        .tool-title .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        .nav-links {
+            display: flex;
+            gap: 15px;
+            flex-wrap: wrap;
+        }
+        
+        .nav-links a {
+            color: #a0a0c0;
+            text-decoration: none;
+            font-weight: 500;
+            transition: all 0.3s;
+            padding: 5px 10px;
+            border-radius: 5px;
+        }
+        
+        .nav-links a:hover {
+            color: var(--accent);
+            background: rgba(255,255,255,0.1);
+        }
+        
+        .nav-links a.active {
+            background: var(--secondary);
+            color: var(--accent);
+        }
+        
+        h1 {
+            color: var(--accent);
+            font-size: 2.8rem;
+            margin-bottom: 20px;
+            text-shadow: 0 0 10px rgba(255, 152, 0, 0.3);
+        }
+        
+        h2 {
+            color: var(--accent);
+            padding-bottom: 15px;
+            margin: 40px 0 25px;
+            font-size: 2.2rem;
+            display: flex;
+            align-items: center;
+            border-bottom: 1px solid #444;
+        }
+        
+        h2 .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        h3 {
+            color: #FFCC80;
+            margin: 30px 0 20px;
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        h3 .emoji {
+            margin-right: 10px;
+        }
+        
+        h4 {
+            color: #FFB74D;
+            margin: 25px 0 15px;
+            font-size: 1.4rem;
+        }
+        
+        p {
+            margin: 18px 0;
+            line-height: 1.8;
+            font-size: 1.1rem;
+        }
+        
+        ul, ol {
+            padding-left: 30px;
+            margin: 18px 0;
+        }
+        
+        li {
+            margin: 14px 0;
+            position: relative;
+            font-size: 1.1rem;
+        }
+        
+        .code-block {
+            background-color: #1a1a2a;
+            border-left: 4px solid var(--accent);
+            padding: 20px;
+            margin: 25px 0;
+            border-radius: 0 5px 5px 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 1rem;
+            white-space: pre-wrap;
+            line-height: 1.6;
+        }
+        
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: 25px;
+            margin: 25px 0;
+        }
+        
+        .card {
+            background-color: var(--card);
+            border-radius: 8px;
+            padding: 25px;
+            border: 1px solid #444;
+            transition: transform 0.3s, box-shadow 0.3s;
+        }
+        
+        .card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.4);
+            border-color: var(--accent);
+        }
+        
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 30px 0;
+            font-size: 1.05rem;
+        }
+        
+        th, td {
+            border: 1px solid #444;
+            padding: 15px;
+            text-align: left;
+        }
+        
+        th {
+            background-color: var(--primary);
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .mermaid {
+            background-color: #1a1a2a;
+            padding: 25px;
+            margin: 30px 0;
+            border-radius: 5px;
+            text-align: center;
+            overflow: auto;
+        }
+        
+        .emoji {
+            font-size: 1.3rem;
+            margin-right: 8px;
+            vertical-align: middle;
+        }
+        
+        .section {
+            background-color: var(--card);
+            border-radius: 10px;
+            padding: 35px;
+            margin: 35px 0;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border: 1px solid #444;
+        }
+        
+        .module-structure {
+            background-color: #1a1a2a;
+            padding: 25px;
+            border-radius: 8px;
+            margin: 25px 0;
+            font-family: monospace;
+            line-height: 1.6;
+            overflow-x: auto;
+        }
+        
+        .prompt-box {
+            background: linear-gradient(135deg, #1a1a2a 0%, #2a2a3a 100%);
+            border: 1px solid var(--accent);
+            border-radius: 8px;
+            padding: 25px;
+            margin-top: 40px;
+        }
+        
+        .prompt-box h3 {
+            color: var(--accent);
+            border-bottom: 1px solid #444;
+            padding-bottom: 10px;
+        }
+        
+        .highlight {
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .features-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+            gap: 25px;
+        }
+        
+        @media (max-width: 768px) {
+            .grid, .features-grid {
+                grid-template-columns: 1fr;
+            }
+            
+            .section {
+                padding: 25px;
+            }
+            
+            h1 {
+                font-size: 2.2rem;
+            }
+            
+            h2 {
+                font-size: 1.9rem;
+            }
+        /* Добавляем стили для версий */
+        .version-badge {
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 20px;
+            font-size: 0.8rem;
+            font-weight: bold;
+            margin-left: 10px;
+            vertical-align: super;
+        }
+        
+        .b2c-badge {
+            background-color: var(--b2c);
+            color: #fff;
+        }
+        
+        .b2b-badge {
+            background-color: var(--b2b);
+            color: #fff;
+        }
+        
+        .version-section {
+            border-left: 4px solid;
+            padding-left: 15px;
+            margin: 20px 0;
+        }
+        
+        .b2c-section {
+            border-color: var(--b2c);
+        }
+        
+        .b2b-section {
+            border-color: var(--b2b);
+        }
+        
+        .version-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 20px 0;
+        }
+        
+        .version-table th {
+            background-color: var(--primary);
+            color: var(--accent);
+            text-align: left;
+            padding: 12px;
+        }
+        
+        .version-table td {
+            padding: 12px;
+            border-bottom: 1px solid #444;
+        }
+        
+        .b2c-row {
+            background-color: rgba(76, 175, 80, 0.1);
+        }
+        
+        .b2b-row {
+            background-color: rgba(33, 150, 243, 0.1);
+        }
+    </style>
+</head>
+<body>
+    <div class="tool-header">
+        <div class="tool-header-content">
+            <div class="tool-title">
+                <span class="emoji">📝</span> СЦЕНАРИСТ
+            </div>
+            <div class="nav-links">
+                <a href="index.html">Главная</a>
+                <a href="hub.html">Кластер</a>
+                <a href="scenarist.html" class="active">СЦЕНАРИСТ</a>
+                <a href="painter.html">ЖИВОПИСЕЦ</a>
+                <a href="monter.html">МОНТАЖЁР</a>
+                <a href="zvukar.html">ЗВУКАРЬ</a>
+                <a href="animator.html">АНИМАТОР</a>
+                <a href="decorator.html">ДЕКОРАТОР</a>
+            </div>
+        </div>
+    </div>
+    
+    <div class="container">
+        <h1><a href="scenmkt.html">📝</a> СЦЕНАРИСТ: Профессиональная среда для нарративного дизайна</h1>
+        <p>Инструмент для писателей, сценаристов и геймдизайнеров с фокусом на управлении миром</p>
+        
+        <div class="section" id="versions">
+            <h2><span class="emoji">🔄</span> Версии продукта</h2>
+            
+            <div class="version-section b2c-section">
+                <h3>B2C (Community Edition) <span class="version-badge b2c-badge">БЕСПЛАТНАЯ</span></h3>
+                <p>Полнофункциональная версия для индивидуальных создателей без ограничений, за исключением нейросетевых функций.</p>
+                <ul>
+                    <li>Бесплатная для физических лиц</li>
+                    <li>Все основные функции редактирования и визуализации</li>
+                    <li>Локальное хранение данных</li>
+                    <li>Отсутствие нейросетевого анализа</li>
+                    <li>Поддержка сообщества через форум</li>
+                </ul>
+            </div>
+            
+            <div class="version-section b2b-section">
+                <h3>B2B (Professional Edition) <span class="version-badge b2b-badge">ПРОФЕССИОНАЛЬНАЯ</span></h3>
+                <p>Расширенная версия для студий и профессиональных команд с дополнительными возможностями.</p>
+                <ul>
+                    <li>Подписка для организаций</li>
+                    <li>Нейросетевой модуль "Сюжет-Аналитик"</li>
+                    <li>Коллаборативная работа</li>
+                    <li>Облачная синхронизация</li>
+                    <li>Приоритетная поддержка</li>
+                    <li>Расширенная аналитика</li>
+                </ul>
+            </div>
+            
+            <div class="mermaid">
+                pie
+                title Распределение функций
+                "Общие функции" : 70
+                "Только B2C" : 0
+                "Только B2B" : 30
+            </div>
+        </div>
+        
+        <div class="section" id="core">
+            <h2><span class="emoji">⚙️</span> Ядро системы</h2>
+            
+            <div class="version-table">
+                <tr>
+                    <th>Функция</th>
+                    <th>B2C</th>
+                    <th>B2B</th>
+                </tr>
+                <tr class="b2c-row">
+                    <td>Текстовый редактор сценариев</td>
+                    <td>✅ Полная поддержка</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+                <tr class="b2c-row">
+                    <td>Управление элементами мира</td>
+                    <td>✅ Полная поддержка</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+                <tr class="b2c-row">
+                    <td>World Graph визуализация</td>
+                    <td>✅ Полная поддержка</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+                <tr class="b2c-row">
+                    <td>Character Web</td>
+                    <td>✅ Полная поддержка</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+                <tr class="b2c-row">
+                    <td>Chrono Map</td>
+                    <td>✅ Полная поддержка</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+                <tr class="b2c-row">
+                    <td>Экспорт в PDF/DOCX/FDX</td>
+                    <td>✅ Полная поддержка</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+                <tr class="b2b-row">
+                    <td>Нейросетевой анализ сюжета</td>
+                    <td>❌ Недоступно</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+                <tr class="b2b-row">
+                    <td>Коллаборативная работа</td>
+                    <td>❌ Недоступно</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+                <tr class="b2b-row">
+                    <td>Облачная синхронизация</td>
+                    <td>❌ Недоступно</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+                <tr class="b2b-row">
+                    <td>Расширенные отчеты</td>
+                    <td>❌ Базовые</td>
+                    <td>✅ Полная поддержка</td>
+                </tr>
+            </div>
+            
+            <h3>Техническая архитектура</h3>
+            <div class="mermaid">
+                graph TD
+                A[Ядро C++/Qt] --> B[Модуль данных]
+                A --> C[Текстовый редактор]
+                A --> D[Визуализация]
+                A --> E[Экспорт]
+                A --> F[Интеграции]
+                
+                B --> G[SQLite]
+                C --> H[QScintilla]
+                D --> I[World Graph]
+                D --> J[Character Web]
+                D --> K[Chrono Map]
+                E --> L[PDF, DOCX, HUP]
+                F --> M[ХудПром Экосистема]
+                
+                style B2B fill:#2196F3,stroke:#0b7dda
+                B2B[Нейросетевой модуль] -.->|B2B only| A
+                B2B2[Коллаборация] -.->|B2B only| A
+            </div>
+        </div>
+        
+        <div class="section" id="workflow">
+            <h2><span class="emoji">🔧</span> Рабочий процесс (B2C)</h2>
+            
+            <h3>1. Создание проекта</h3>
+            <div class="code-block">
+// Пример создания проекта
+Project* project = new Project("Мой первый сценарий");
+project->setAuthor("Иван Петров");
+project->setGenre("Фэнтези");
+            </div>
+            
+            <h3>2. Написание сценария</h3>
+            <div class="version-section b2c-section">
+                <p>Профессиональный редактор с Fountain-подсветкой:</p>
+                <div style="background: #2d2d2d; padding: 15px; border-radius: 5px; font-family: monospace;">
+<span style="color: #569cd6;">ИНТ. ТАВЕРНА - ДЕНЬ</span>
+
+<span style="color: #dcdcaa;">РЕЙНА</span>
+Где артефакт? Гильдия снимет нам головы.
+                </div>
+            </div>
+            
+            <h3>3. Создание элементов мира</h3>
+            <div class="version-section b2c-section">
+                <p>Контекстное создание элементов через выделение текста:</p>
+                <ol>
+                    <li>Выделите текст в сценарии</li>
+                    <li>ПКМ → "Создать элемент"</li>
+                    <li>Выберите тип: Персонаж/Локация/Организация/Артефакт</li>
+                    <li>Элемент автоматически добавляется в базу</li>
+                </ol>
+            </div>
+            
+            <h3>4. Визуализация связей</h3>
+            <div class="mermaid">
+                graph LR
+                A[Таверна] --> B[Рейна]
+                A --> C[Гильдия воров]
+                B --> D[Артефакт]
+                B --> C
+                C --> D
+            </div>
+            
+            <h3>5. Экспорт результатов</h3>
+            <div class="version-section b2c-section">
+                <p>Доступные форматы экспорта:</p>
+                <ul>
+                    <li>PDF (для печати)</li>
+                    <li>DOCX (совместимость с Word)</li>
+                    <li>FDX (Final Draft)</li>
+                    <li>HUP (для других инструментов ХудПром)</li>
+                    <li>HTML (веб-версия)</li>
+                </ul>
+            </div>
+        </div>
+        
+        <div class="section" id="b2b">
+            <h2><span class="emoji">🚀</span> Расширенные возможности (B2B)</h2>
+            
+            <div class="version-section b2b-section">
+                <h3>Нейросетевой анализ сюжета</h3>
+                <p>Модуль "Сюжет-Аналитик" выполняет глубокий анализ сценария:</p>
+                <div class="mermaid">
+                    graph LR
+                    A[Сценарий] --> B[Предобработка]
+                    B --> C[Анализ структуры]
+                    B --> D[Анализ персонажей]
+                    B --> E[Анализ диалогов]
+                    C --> F[Отчет]
+                    D --> F
+                    E --> F
+                </div>
+                
+                <div class="code-block">
+// Пример использования нейросети
+void analyzeScript(Project* project) {
+    if (project->hasAIEnabled()) {
+        StoryAnalyst analyst;
+        AnalysisReport report = analyst.analyze(project);
+        project->setAnalysisReport(report);
+    }
+}
+                </div>
+            </div>
+            
+            <div class="version-section b2b-section">
+                <h3>Коллаборативная работа</h3>
+                <p>Режим реального времени для команд:</p>
+                <ul>
+                    <li>Одновременное редактирование</li>
+                    <li>Комментирование сцен и элементов</li>
+                    <li>История изменений</li>
+                    <li>Система уведомлений</li>
+                </ul>
+                
+                <div class="mermaid">
+                    sequenceDiagram
+                    Участник 1->>Сервер: Изменяет сцену 5
+                    Сервер->>Участник 2: Уведомление об изменении
+                    Участник 2->>Сервер: Запрос изменений
+                    Сервер->>Участник 2: Отправка дельты
+                </div>
+            </div>
+            
+            <div class="version-section b2b-section">
+                <h3>Расширенная аналитика</h3>
+                <p>Профессиональные отчеты для студий:</p>
+                <div class="version-table">
+                    <tr>
+                        <th>Отчет</th>
+                        <th>Описание</th>
+                    </tr>
+                    <tr>
+                        <td>Структурный анализ</td>
+                        <td>Соответствие трехактной структуре, точки сюжета</td>
+                    </tr>
+                    <tr>
+                        <td>Экранное время персонажей</td>
+                        <td>Распределение времени между персонажами</td>
+                    </tr>
+                    <tr>
+                        <td>Эмоциональная карта</td>
+                        <td>Динамика напряжения по сценам</td>
+                    </tr>
+                    <tr>
+                        <td>Анализ диалогов</td>
+                        <td>Естественность реплик, баланс диалогов</td>
+                    </tr>
+                    <tr>
+                        <td>Консистенция мира</td>
+                        <td>Проверка на противоречия в описаниях</td>
+                    </tr>
+                </div>
+            </div>
+        </div>
+        
+        <div class="section" id="integration">
+            <h2><span class="emoji">🔗</span> Интеграция с ХудПром</h2>
+            
+            <div class="version-section b2c-section">
+                <h3>B2C Интеграции</h3>
+                <ul>
+                    <li>Экспорт локаций в ДЕКОРАТОР</li>
+                    <li>Экспорт персонажей в АНИМАТОР</li>
+                    <li>Экспорт сцен в МОНТАЖЁР</li>
+                    <li>Экспорт диалогов в ЗВУКАРЬ</li>
+                </ul>
+            </div>
+            
+            <div class="version-section b2b-section">
+                <h3>B2B Интеграции</h3>
+                <ul>
+                    <li>Автоматическая синхронизация с облаком ХудПром</li>
+                    <li>API для интеграции с корпоративными системами</li>
+                    <li>Jira/Trello плагины</li>
+                    <li>Интеграция с системами контроля версий</li>
+                </ul>
+                
+                <div class="code-block">
+// Пример API вызова
+void exportToAnimationStudio(Project* project) {
+    HUPExporter exporter;
+    exporter.setFormat(HUPFormat::AnimationStudio);
+    exporter.exportProject(project, "animation_project.hup");
+    
+    // Для B2B - дополнительная синхронизация
+    if (project->isB2B()) {
+        CloudService::syncProject(project);
+    }
+}
+                </div>
+            </div>
+        </div>
+        
+        <div class="section" id="roadmap">
+            <h2><span class="emoji">🗺️</span> Дорожная карта</h2>
+            
+            <div class="mermaid">
+                gantt
+                title План разработки
+                dateFormat  YYYY-MM-DD
+                section B2C (Community)
+                Релиз MVP       :a1, 2025-08-01, 30d
+                Стабилизация    :a2, after a1, 30d
+                Обновление UI   :a3, 2025-09-15, 45d
+                
+                section B2B (Professional)
+                Нейросетевой модуль :b1, 2025-10-01, 60d
+                Коллаборация    :b2, 2025-10-15, 75d
+                Облачная платформа :b3, 2025-12-01, 90d
+            </div>
+        </div>
+        
+        <div class="prompt-box">
+            <h3>🧠 Промпт для LLM-разработчика</h3>
+            <p>Разработай архитектуру кроссплатформенного приложения "СЦЕНАРИСТ" для ХудПром:</p>
+            
+            <h4>Основные требования:</h4>
+            <ul>
+                <li>Ядро на C++17 с Qt 6.5</li>
+                <li>Поддержка Windows/Linux/macOS</li>
+                <li>Две версии: B2C (бесплатная) и B2B (платная)</li>
+                <li>Модульная архитектура</li>
+            </ul>
+            
+            <h4>Функции B2C (Community Edition):</h4>
+            <ul>
+                <li>Профессиональный редактор сценариев (QScintilla)</li>
+                <li>Управление элементами мира (персонажи, локации, артефакты)</li>
+                <li>Визуализация связей (World Graph)</li>
+                <li>Визуализация отношений (Character Web)</li>
+                <li>Хронология сцен (Chrono Map)</li>
+                <li>Экспорт в PDF/DOCX/FDX/HUP</li>
+            </ul>
+            
+            <h4>Функции B2B (Professional Edition):</h4>
+            <ul>
+                <li>Нейросетевой анализ сюжета (ONNX Runtime)</li>
+                <li>Коллаборативная работа в реальном времени</li>
+                <li>Облачная синхронизация</li>
+                <li>Расширенные аналитические отчеты</li>
+                <li>Интеграция с корпоративными системами</li>
+            </ul>
+            
+            <h4>Архитектурные требования:</h4>
+            <ol>
+                <li>Четкое разделение B2C/B2B функционала</li>
+                <li>Возможность отключения B2B модулей в B2C версии</li>
+                <li>Плагинная система для расширения функционала</li>
+                <li>Оптимизация для больших проектов (1000+ элементов)</li>
+                <li>Система лицензирования для B2B версии</li>
+            </ol>
+        </div>
+        
+        <footer>
+            <p>ХудПром - СЦЕНАРИСТ: Документация v4.0</p>
+            <p>© 2025 ХудПром. B2C версия - бесплатна для всех создателей.</p>
+        </footer>
+    </div>
+</body>
+</html>

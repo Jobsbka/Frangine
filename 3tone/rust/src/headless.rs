@@ -23,9 +23,9 @@ use crate::profile::AudioStatsCell;
 use crate::render::{
     normalize_particle_instance, pack_skin_attributes, skinned_max_joint_used,
     validate_particle_batch_capacity, validate_skinned_mesh, validate_skinned_mesh_vertex_update,
-    validate_skinned_palette, CommandBuffer, DrawCommand, Material, PackedSkinAttributes,
-    RenderLighting, RenderScene, Renderer, SKIN_ATTRIBUTE_BLOCKS, SKIN_ATTRIBUTE_BLOCK_FLOATS,
-    SKIN_VERTEX_ATTRIBUTE_FLOATS,
+    validate_skinned_palette, ColorGradeError, ColorGradeSettings, CommandBuffer, DrawCommand,
+    Material, PackedSkinAttributes, RenderLighting, RenderScene, Renderer, SKIN_ATTRIBUTE_BLOCKS,
+    SKIN_ATTRIBUTE_BLOCK_FLOATS, SKIN_VERTEX_ATTRIBUTE_FLOATS,
 };
 use crate::resource::ResourceHandle;
 use crate::skinning::SkinWeights;
@@ -67,6 +67,7 @@ pub struct HeadlessRenderer {
     palettes: BTreeMap<ResourceHandle, HeadlessPalette>,
     particle_batches: BTreeMap<ResourceHandle, HeadlessParticleBatch>,
     lighting: RenderLighting,
+    color_grade: Option<ColorGradeSettings>,
 }
 
 impl HeadlessRenderer {
@@ -98,6 +99,27 @@ impl HeadlessRenderer {
     pub fn lighting(&self) -> &RenderLighting {
         &self.lighting
     }
+    /// The active color grade state, or `None` when grading is disabled.
+    #[must_use]
+    pub fn color_grade(&self) -> Option<ColorGradeSettings> {
+        self.color_grade
+    }
+    /// Validate and enable color grading for subsequent PBR draws.
+    ///
+    /// Invalid settings return the typed [`ColorGradeError`] and leave the previous
+    /// state unchanged.
+    pub fn set_color_grade(
+        &mut self,
+        settings: &ColorGradeSettings,
+    ) -> Result<(), ColorGradeError> {
+        settings.validate()?;
+        self.color_grade = Some(*settings);
+        Ok(())
+    }
+    /// Disable color grading (restores the default ungraded state).
+    pub fn clear_color_grade(&mut self) {
+        self.color_grade = None;
+    }
     fn validate_material_texture(&self, material: ResourceHandle) -> Result<(), String> {
         let material_data = self
             .materials
@@ -108,9 +130,21 @@ impl HeadlessRenderer {
                 format!("material handle {material:?} has invalid pbr parameters: {error}")
             })?;
         }
+        if !material_data.pbr_textures.is_empty() && material_data.pbr.is_none() {
+            return Err(format!(
+                "material handle {material:?} has PBR texture maps without pbr parameters"
+            ));
+        }
         if let Some(texture) = material_data.texture {
             if !self.uploaded.contains(&texture) {
                 return Err(format!("texture handle {texture:?} was never uploaded"));
+            }
+        }
+        for map_handle in material_data.pbr_textures.handles().into_iter().flatten() {
+            if !self.uploaded.contains(&map_handle) {
+                return Err(format!(
+                    "PBR texture map handle {map_handle:?} was never uploaded"
+                ));
             }
         }
         Ok(())
@@ -314,6 +348,7 @@ impl HeadlessRenderer {
         self.palettes.clear();
         self.particle_batches.clear();
         self.lighting = RenderLighting::default();
+        self.color_grade = None;
     }
 
     #[must_use]
@@ -350,13 +385,18 @@ impl Renderer for HeadlessRenderer {
         if self.viewport.is_none() {
             return Err("submit outside of a frame".into());
         }
-        // Validate SetLighting commands before applying any of them so an invalid
-        // command leaves the lighting state unchanged.
+        // Validate SetLighting/SetColorGrade commands before applying any of them so an
+        // invalid command leaves the lighting and color grade state unchanged.
         for command in commands {
             if let DrawCommand::SetLighting(lighting) = command {
                 lighting
                     .validate()
                     .map_err(|error| format!("invalid lighting: {error}"))?;
+            }
+            if let DrawCommand::SetColorGrade(settings) = command {
+                settings
+                    .validate()
+                    .map_err(|error| format!("invalid color grade: {error}"))?;
             }
         }
         for command in commands {
@@ -432,6 +472,12 @@ impl Renderer for HeadlessRenderer {
                 }
                 DrawCommand::SetLighting(lighting) => {
                     self.lighting = **lighting;
+                }
+                DrawCommand::SetColorGrade(settings) => {
+                    self.color_grade = Some(*settings);
+                }
+                DrawCommand::ClearColorGrade => {
+                    self.color_grade = None;
                 }
                 _ => {}
             }
@@ -585,9 +631,19 @@ impl Renderer for HeadlessRenderer {
             pbr.validate()
                 .map_err(|error| format!("invalid material pbr parameters: {error}"))?;
         }
+        if !material.pbr_textures.is_empty() && material.pbr.is_none() {
+            return Err("material PBR texture maps require pbr parameters".into());
+        }
         if let Some(texture) = material.texture {
             if !self.uploaded.contains(&texture) {
                 return Err("material references an unuploaded texture".into());
+            }
+        }
+        for map_handle in material.pbr_textures.handles().into_iter().flatten() {
+            if !self.uploaded.contains(&map_handle) {
+                return Err(format!(
+                    "material references an unuploaded PBR texture map handle {map_handle:?}"
+                ));
             }
         }
         self.materials.insert(handle, *material);
@@ -1994,6 +2050,63 @@ mod tests {
     }
 
     #[test]
+    fn headless_renderer_color_grade_set_clear_and_transactional_errors() {
+        let mut renderer = HeadlessRenderer::default();
+        assert_eq!(renderer.color_grade(), None);
+        let valid = ColorGradeSettings {
+            exposure_ev: 1.0,
+            ..ColorGradeSettings::default()
+        };
+        assert_eq!(renderer.set_color_grade(&valid), Ok(()));
+        assert_eq!(renderer.color_grade(), Some(valid));
+
+        let invalid = ColorGradeSettings {
+            gamma: 0.0,
+            ..ColorGradeSettings::default()
+        };
+        assert_eq!(
+            renderer.set_color_grade(&invalid),
+            Err(ColorGradeError::InvalidSetting {
+                field: "gamma",
+                value: 0.0,
+                min: 0.1,
+                max: 4.0,
+            })
+        );
+        assert_eq!(renderer.color_grade(), Some(valid));
+
+        let cleared = ColorGradeSettings {
+            tone_map: crate::render::ToneMapOperator::Reinhard,
+            saturation: 0.0,
+            ..ColorGradeSettings::default()
+        };
+        assert_eq!(renderer.begin_frame([64, 64]), Ok(()));
+        assert_eq!(
+            renderer.submit(&[DrawCommand::SetColorGrade(cleared)]),
+            Ok(())
+        );
+        assert_eq!(renderer.color_grade(), Some(cleared));
+        assert!(renderer
+            .submit(&[
+                DrawCommand::SetColorGrade(invalid),
+                DrawCommand::ClearColorGrade,
+            ])
+            .is_err());
+        assert_eq!(renderer.color_grade(), Some(cleared));
+        assert_eq!(renderer.submit(&[DrawCommand::ClearColorGrade]), Ok(()));
+        assert_eq!(renderer.color_grade(), None);
+        assert!(matches!(
+            renderer.commands().last(),
+            Some(DrawCommand::ClearColorGrade)
+        ));
+        assert_eq!(renderer.end_frame(), Ok(()));
+
+        assert_eq!(renderer.set_color_grade(&valid), Ok(()));
+        renderer.reset();
+        assert_eq!(renderer.color_grade(), None);
+    }
+
+    #[test]
     fn headless_renderer_applies_last_set_lighting_across_commands() {
         let mut renderer = HeadlessRenderer::default();
         renderer.begin_frame([64, 64]).unwrap();
@@ -2243,6 +2356,7 @@ mod tests {
                 albedo: [1.0; 4],
                 texture: None,
                 pbr: Some(bad_params),
+                pbr_textures: crate::render::PbrTextureSlots::default(),
             };
             let error = renderer.upload_material(bad_handle, &broken).unwrap_err();
             assert!(
@@ -2393,6 +2507,7 @@ mod tests {
                 albedo: [1.0, 1.0, 1.0, 1.0],
                 texture: Some(texture),
                 pbr: Some(bad_params),
+                pbr_textures: crate::render::PbrTextureSlots::default(),
             };
             let error = renderer.upload_material(bad_material, &broken).unwrap_err();
             assert!(
@@ -2468,6 +2583,182 @@ mod tests {
         renderer.end_frame().unwrap();
 
         // Restoring a valid PBR material makes the same skinned draw succeed again.
+        renderer.upload_material(material, &valid).unwrap();
+        renderer.begin_frame([64, 64]).unwrap();
+        renderer.submit(std::slice::from_ref(&draw)).unwrap();
+        assert_eq!(renderer.commands().len(), 1);
+        renderer.end_frame().unwrap();
+        renderer.release_all().unwrap();
+    }
+
+    #[test]
+    fn headless_pbr_texture_maps_validate_transactionally_and_on_draw() {
+        use crate::material::PbrMaterialParams;
+        use crate::render::PbrTextureSlots;
+
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let bad_material = arena.insert(()).unwrap();
+        let base_texture = arena.insert(()).unwrap();
+        let mr_map = arena.insert(()).unwrap();
+        let emissive_map = arena.insert(()).unwrap();
+        let occlusion_map = arena.insert(()).unwrap();
+        let missing_map = arena.insert(()).unwrap();
+
+        renderer.upload_mesh(mesh, &skinned_test_mesh()).unwrap();
+        let one_pixel = TextureAsset::new(1, 1, vec![255, 255, 255, 255]).unwrap();
+        for texture in [base_texture, mr_map, emissive_map, occlusion_map] {
+            renderer.upload_texture(texture, &one_pixel).unwrap();
+        }
+
+        let params = PbrMaterialParams {
+            base_color: [0.4, 0.5, 0.6, 1.0],
+            metallic: 0.7,
+            roughness: 0.35,
+            emissive: [0.1, 0.05, 0.0],
+            normal_scale: None,
+            occlusion_strength: Some(0.5),
+        };
+        let slots = PbrTextureSlots {
+            metallic_roughness: Some(mr_map),
+            emissive: Some(emissive_map),
+            occlusion: Some(occlusion_map),
+        };
+        let valid = Material::with_pbr_texture(params, base_texture)
+            .unwrap()
+            .with_pbr_textures(slots)
+            .unwrap();
+        renderer.upload_material(material, &valid).unwrap();
+        assert!(renderer.is_uploaded(material));
+        assert_eq!(
+            renderer
+                .materials
+                .get(&material)
+                .map(|data| data.pbr_textures),
+            Some(slots)
+        );
+
+        // Missing map handles are rejected without mutating the stored material or the
+        // upload set, both on first upload and on overwrite.
+        let missing_slots = [
+            PbrTextureSlots {
+                metallic_roughness: Some(missing_map),
+                ..PbrTextureSlots::default()
+            },
+            PbrTextureSlots {
+                emissive: Some(missing_map),
+                ..PbrTextureSlots::default()
+            },
+            PbrTextureSlots {
+                occlusion: Some(missing_map),
+                ..PbrTextureSlots::default()
+            },
+        ];
+        for (index, broken_slots) in missing_slots.into_iter().enumerate() {
+            let broken = Material::pbr(params)
+                .unwrap()
+                .with_pbr_textures(broken_slots)
+                .unwrap();
+            let error = renderer.upload_material(bad_material, &broken).unwrap_err();
+            assert!(
+                error.contains("PBR texture map") && error.contains("unuploaded"),
+                "case {index}: {error}"
+            );
+            assert!(!renderer.is_uploaded(bad_material));
+            assert!(!renderer.materials.contains_key(&bad_material));
+            let error = renderer.upload_material(material, &broken).unwrap_err();
+            assert!(error.contains("PBR texture map"), "case {index}: {error}");
+            assert_eq!(
+                renderer
+                    .materials
+                    .get(&material)
+                    .map(|data| data.pbr_textures),
+                Some(slots)
+            );
+        }
+
+        renderer.release_all().unwrap();
+    }
+
+    #[test]
+    fn headless_rejects_pbr_texture_maps_without_pbr_parameters() {
+        use crate::render::PbrTextureSlots;
+
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let material = arena.insert(()).unwrap();
+        let map = arena.insert(()).unwrap();
+        let slots = PbrTextureSlots {
+            metallic_roughness: Some(map),
+            ..PbrTextureSlots::default()
+        };
+        let maps_without_pbr = Material {
+            albedo: [1.0; 4],
+            texture: None,
+            pbr: None,
+            pbr_textures: slots,
+        };
+        let error = renderer
+            .upload_material(material, &maps_without_pbr)
+            .unwrap_err();
+        assert!(error.contains("pbr"), "{error}");
+        assert!(!renderer.is_uploaded(material));
+        assert!(!renderer.materials.contains_key(&material));
+
+        // Empty slots remain valid on legacy non-PBR materials.
+        renderer
+            .upload_material(material, &Material::new([1.0; 4]).unwrap())
+            .unwrap();
+        assert!(renderer.is_uploaded(material));
+        renderer.release_all().unwrap();
+    }
+
+    #[test]
+    fn headless_draw_rejects_corrupted_pbr_texture_map_handles() {
+        use crate::material::PbrMaterialParams;
+        use crate::render::PbrTextureSlots;
+
+        let mut renderer = HeadlessRenderer::default();
+        let mut arena = crate::resource::ResourceArena::<()>::new();
+        let mesh = arena.insert(()).unwrap();
+        let material = arena.insert(()).unwrap();
+        let mr_map = arena.insert(()).unwrap();
+        let missing_map = arena.insert(()).unwrap();
+        renderer.upload_mesh(mesh, &skinned_test_mesh()).unwrap();
+        let one_pixel = TextureAsset::new(1, 1, vec![255, 255, 255, 255]).unwrap();
+        renderer.upload_texture(mr_map, &one_pixel).unwrap();
+        let params = PbrMaterialParams::default();
+        let slots = PbrTextureSlots {
+            metallic_roughness: Some(mr_map),
+            ..PbrTextureSlots::default()
+        };
+        let valid = Material::pbr(params)
+            .unwrap()
+            .with_pbr_textures(slots)
+            .unwrap();
+        renderer.upload_material(material, &valid).unwrap();
+
+        // Draw validation rejects a stored material whose map handle was never uploaded.
+        let draw = DrawCommand::DrawIndexed {
+            mesh,
+            material,
+            model: crate::render::identity(),
+            index_count: 3,
+        };
+        if let Some(stored) = renderer.materials.get_mut(&material) {
+            stored.pbr_textures.occlusion = Some(missing_map);
+        } else {
+            panic!("uploaded material must be stored");
+        }
+        renderer.begin_frame([64, 64]).unwrap();
+        let error = renderer.submit(std::slice::from_ref(&draw)).unwrap_err();
+        assert!(error.contains("PBR texture map"), "{error}");
+        assert!(renderer.commands().is_empty());
+        renderer.end_frame().unwrap();
+
+        // Restoring the valid material allows the draw again.
         renderer.upload_material(material, &valid).unwrap();
         renderer.begin_frame([64, 64]).unwrap();
         renderer.submit(std::slice::from_ref(&draw)).unwrap();

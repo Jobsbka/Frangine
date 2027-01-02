@@ -47,6 +47,8 @@ pub const MAX_REPLAY_TITLE_BYTES: usize = 256;
 pub const MAX_REPLAY_WINDOW_DIMENSION: u32 = 16_384;
 /// Maximum accepted OGON source/output size in bytes.
 pub const MAX_REPLAY_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of frame-level divergences stored in a diff report.
+pub const MAX_REPLAY_DIFF_DETAILS: usize = 16;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -157,6 +159,14 @@ pub enum ReplayError {
         /// Zero-based frame index where divergence was detected.
         frame_index: usize,
     },
+    /// Two replay recordings differ.
+    ReplayMismatch {
+        /// Zero-based frame index where divergence was detected, or the common
+        /// frame count when one recording is a shorter prefix.
+        frame_index: usize,
+        /// Human-readable divergence summary.
+        message: String,
+    },
 }
 
 impl fmt::Display for ReplayError {
@@ -188,6 +198,15 @@ impl fmt::Display for ReplayError {
                 write!(
                     f,
                     "воспроизведение replay расходится с записью в кадре {frame_index}"
+                )
+            }
+            Self::ReplayMismatch {
+                frame_index,
+                message,
+            } => {
+                write!(
+                    f,
+                    "записи replay расходятся в кадре {frame_index}: {message}"
                 )
             }
         }
@@ -1151,6 +1170,428 @@ impl Replayer {
         self.elapsed_seconds = 0.0;
         self.clock_seconds = 0.0;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Replay diff / comparison (QA-001d)
+// ---------------------------------------------------------------------------
+
+/// Which side of a replay comparison is missing a frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplayDiffSide {
+    /// The left/first recording.
+    Left,
+    /// The right/second recording.
+    Right,
+}
+
+impl fmt::Display for ReplayDiffSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Left => f.write_str("left"),
+            Self::Right => f.write_str("right"),
+        }
+    }
+}
+
+/// Kind of a frame-level replay difference.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReplayFrameDiffKind {
+    /// Frame delta time differs.
+    DtMismatch {
+        /// Delta time in the left recording.
+        left: f32,
+        /// Delta time in the right recording.
+        right: f32,
+    },
+    /// Serialized input count differs.
+    InputCountMismatch {
+        /// Input count in the left recording.
+        left: usize,
+        /// Input count in the right recording.
+        right: usize,
+    },
+    /// A specific snapshot field differs.
+    SnapshotMismatch {
+        /// Stable field name.
+        field: &'static str,
+    },
+    /// One recording has no frame at this index.
+    MissingFrame {
+        /// Which side is missing the frame.
+        missing_side: ReplayDiffSide,
+    },
+}
+
+/// One reported frame-level difference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplayFrameDiff {
+    /// Zero-based frame index.
+    pub frame_index: usize,
+    /// Difference kind.
+    pub kind: ReplayFrameDiffKind,
+}
+
+impl ReplayFrameDiff {
+    fn reason_text(&self) -> String {
+        match &self.kind {
+            ReplayFrameDiffKind::DtMismatch { left, right } => {
+                format!("dt mismatch ({left} != {right})")
+            }
+            ReplayFrameDiffKind::InputCountMismatch { left, right } => {
+                format!("input count mismatch ({left} != {right})")
+            }
+            ReplayFrameDiffKind::SnapshotMismatch { field } => {
+                format!("snapshot mismatch ({field})")
+            }
+            ReplayFrameDiffKind::MissingFrame { missing_side } => {
+                format!("missing frame on {missing_side}")
+            }
+        }
+    }
+}
+
+/// Bounded deterministic diff report between two replay recordings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplayDiff {
+    /// Number of frames in the left recording.
+    pub frames_left: usize,
+    /// Number of frames in the right recording.
+    pub frames_right: usize,
+    /// Number of frame indices present in both recordings.
+    pub common_frames: usize,
+    /// Total duration of the left recording in seconds.
+    pub total_duration_left: f64,
+    /// Total duration of the right recording in seconds.
+    pub total_duration_right: f64,
+    /// Determinism hash of the left recording.
+    pub hash_left: u64,
+    /// Determinism hash of the right recording.
+    pub hash_right: u64,
+    /// Total number of divergent frames found (may exceed stored details).
+    pub divergence_count: usize,
+    /// First divergent frame, if any.
+    pub first_divergence: Option<ReplayFrameDiff>,
+    /// Bounded list of first divergences (at most [`MAX_REPLAY_DIFF_DETAILS`]).
+    pub divergences: Vec<ReplayFrameDiff>,
+}
+
+impl ReplayDiff {
+    /// Whether both recordings are identical by frame and metadata content.
+    #[must_use]
+    pub fn is_identical(&self) -> bool {
+        self.divergence_count == 0
+            && self.frames_left == self.frames_right
+            && self.hash_left == self.hash_right
+    }
+
+    /// First divergent frame, if any.
+    #[must_use]
+    pub fn first_divergence(&self) -> Option<&ReplayFrameDiff> {
+        self.first_divergence.as_ref()
+    }
+
+    /// Human-readable deterministic summary for CLI/UI/tests.
+    #[must_use]
+    pub fn summary_string(&self) -> String {
+        if self.is_identical() {
+            return format!(
+                "replay identical: frames={}, duration={:.6}s, hash={:016x}",
+                self.frames_left, self.total_duration_left, self.hash_left
+            );
+        }
+        let mut out = format!(
+            "replay diff: left_frames={}, right_frames={}, common_frames={}, divergences={}, hash_left={:016x}, hash_right={:016x}, duration_delta={:.6}s",
+            self.frames_left,
+            self.frames_right,
+            self.common_frames,
+            self.divergence_count,
+            self.hash_left,
+            self.hash_right,
+            self.total_duration_right - self.total_duration_left,
+        );
+        if let Some(first) = &self.first_divergence {
+            out.push_str("; first=#");
+            out.push_str(&first.frame_index.to_string());
+            out.push(' ');
+            out.push_str(&first.reason_text());
+        } else if self.hash_left != self.hash_right {
+            out.push_str("; metadata/hash mismatch");
+        }
+        out
+    }
+}
+
+impl ReplayRecording {
+    /// Compare two recordings exactly (bitwise/field equality after validation).
+    ///
+    /// Both recordings are validated first. The comparison is deterministic and
+    /// reports the first and up to [`MAX_REPLAY_DIFF_DETAILS`] divergent frames.
+    pub fn diff(&self, other: &Self) -> Result<ReplayDiff, ReplayError> {
+        self.diff_with_tolerance(other, 0.0, 0.0)
+    }
+
+    /// Compare two recordings exactly (alias for [`Self::diff`]).
+    pub fn diff_exact(&self, other: &Self) -> Result<ReplayDiff, ReplayError> {
+        self.diff(other)
+    }
+
+    /// Compare two recordings with per-field tolerances.
+    ///
+    /// `dt_eps` applies to frame delta times (`f32`, seconds) and `coord_eps`
+    /// applies to cursor/scroll coordinates (`f64`). Both tolerances must be
+    /// finite and non-negative. Both recordings are validated before comparison.
+    pub fn diff_with_tolerance(
+        &self,
+        other: &Self,
+        dt_eps: f32,
+        coord_eps: f64,
+    ) -> Result<ReplayDiff, ReplayError> {
+        validate_tolerance(dt_eps, "dt_eps")?;
+        validate_tolerance_f64(coord_eps, "coord_eps")?;
+        self.validate()?;
+        other.validate()?;
+
+        let frames_left = self.frames.len();
+        let frames_right = other.frames.len();
+        let common_frames = if frames_left < frames_right {
+            frames_left
+        } else {
+            frames_right
+        };
+        let mut divergence_count: usize = 0;
+        let mut first_divergence: Option<ReplayFrameDiff> = None;
+        let mut divergences: Vec<ReplayFrameDiff> = Vec::new();
+
+        for index in 0..common_frames {
+            let Some(left) = self.frames.get(index) else {
+                break;
+            };
+            let Some(right) = other.frames.get(index) else {
+                break;
+            };
+            if let Some(kind) = diff_frames(left, right, dt_eps, coord_eps) {
+                divergence_count = divergence_count.saturating_add(1);
+                let diff = ReplayFrameDiff {
+                    frame_index: index,
+                    kind,
+                };
+                if first_divergence.is_none() {
+                    first_divergence = Some(diff.clone());
+                }
+                if divergences.len() < MAX_REPLAY_DIFF_DETAILS {
+                    divergences.push(diff);
+                }
+            }
+        }
+
+        if frames_left != frames_right {
+            let (missing_side, start, end) = if frames_left < frames_right {
+                (ReplayDiffSide::Left, frames_left, frames_right)
+            } else {
+                (ReplayDiffSide::Right, frames_right, frames_left)
+            };
+            let missing = end.saturating_sub(start);
+            divergence_count = divergence_count.saturating_add(missing);
+            let mut index = start;
+            while index < end && divergences.len() < MAX_REPLAY_DIFF_DETAILS {
+                let diff = ReplayFrameDiff {
+                    frame_index: index,
+                    kind: ReplayFrameDiffKind::MissingFrame { missing_side },
+                };
+                if first_divergence.is_none() {
+                    first_divergence = Some(diff.clone());
+                }
+                divergences.push(diff);
+                index = index.saturating_add(1);
+            }
+            if first_divergence.is_none() && missing > 0 {
+                first_divergence = Some(ReplayFrameDiff {
+                    frame_index: start,
+                    kind: ReplayFrameDiffKind::MissingFrame { missing_side },
+                });
+            }
+        }
+
+        Ok(ReplayDiff {
+            frames_left,
+            frames_right,
+            common_frames,
+            total_duration_left: self.total_duration_seconds,
+            total_duration_right: other.total_duration_seconds,
+            hash_left: self.determinism_hash(),
+            hash_right: other.determinism_hash(),
+            divergence_count,
+            first_divergence,
+            divergences,
+        })
+    }
+
+    /// Verify that two recordings are equivalent; returns a typed mismatch error.
+    ///
+    /// Equivalence requires identical frame count, identical frame content
+    /// (exact comparison) and identical determinism hash.
+    pub fn verify_equivalent(&self, other: &Self) -> Result<(), ReplayError> {
+        let diff = self.diff(other)?;
+        if diff.is_identical() {
+            return Ok(());
+        }
+        let frame_index = diff
+            .first_divergence
+            .as_ref()
+            .map_or(diff.common_frames, |item| item.frame_index);
+        let message = if let Some(first) = diff.first_divergence.as_ref() {
+            first.reason_text()
+        } else if diff.hash_left != diff.hash_right {
+            "metadata/hash mismatch".to_owned()
+        } else {
+            "recordings differ".to_owned()
+        };
+        Err(ReplayError::ReplayMismatch {
+            frame_index,
+            message,
+        })
+    }
+
+    /// Copy a bounded frame subrange into a new recording with the same metadata.
+    ///
+    /// The range is `[start_frame, start_frame + count)` within the existing
+    /// frame list. The resulting recording is validated before return.
+    pub fn subrange(&self, start_frame: usize, count: usize) -> Result<Self, ReplayError> {
+        self.validate()?;
+        let end = start_frame
+            .checked_add(count)
+            .ok_or_else(|| ReplayError::InvalidInput("subrange end overflows usize".to_owned()))?;
+        if end > self.frames.len() {
+            return Err(ReplayError::InvalidInput(format!(
+                "subrange [{start_frame}..{end}) is outside recording length {}",
+                self.frames.len()
+            )));
+        }
+        let mut frames = Vec::with_capacity(count);
+        for frame in self.frames.iter().skip(start_frame).take(count) {
+            frames.push(frame.clone());
+        }
+        Self::from_frames(self.version, self.metadata.clone(), frames)
+    }
+}
+
+fn validate_tolerance(value: f32, field: &'static str) -> Result<(), ReplayError> {
+    if !value.is_finite() {
+        return Err(ReplayError::NonFinite { field });
+    }
+    if value < 0.0 {
+        return Err(ReplayError::InvalidInput(format!(
+            "{field} must be non-negative"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_tolerance_f64(value: f64, field: &'static str) -> Result<(), ReplayError> {
+    if !value.is_finite() {
+        return Err(ReplayError::NonFinite { field });
+    }
+    if value < 0.0 {
+        return Err(ReplayError::InvalidInput(format!(
+            "{field} must be non-negative"
+        )));
+    }
+    Ok(())
+}
+
+fn diff_frames(
+    left: &ReplayFrame,
+    right: &ReplayFrame,
+    dt_eps: f32,
+    coord_eps: f64,
+) -> Option<ReplayFrameDiffKind> {
+    if !dt_eq(left.dt_seconds, right.dt_seconds, dt_eps) {
+        return Some(ReplayFrameDiffKind::DtMismatch {
+            left: left.dt_seconds,
+            right: right.dt_seconds,
+        });
+    }
+    let left_inputs = left.input_count();
+    let right_inputs = right.input_count();
+    if left_inputs != right_inputs {
+        return Some(ReplayFrameDiffKind::InputCountMismatch {
+            left: left_inputs,
+            right: right_inputs,
+        });
+    }
+    if left.snapshot.keys_down != right.snapshot.keys_down {
+        return Some(ReplayFrameDiffKind::SnapshotMismatch { field: "keys_down" });
+    }
+    if left.snapshot.keys_pressed != right.snapshot.keys_pressed {
+        return Some(ReplayFrameDiffKind::SnapshotMismatch {
+            field: "keys_pressed",
+        });
+    }
+    if left.snapshot.keys_released != right.snapshot.keys_released {
+        return Some(ReplayFrameDiffKind::SnapshotMismatch {
+            field: "keys_released",
+        });
+    }
+    if left.snapshot.mouse_buttons_down != right.snapshot.mouse_buttons_down {
+        return Some(ReplayFrameDiffKind::SnapshotMismatch {
+            field: "mouse_buttons_down",
+        });
+    }
+    if left.snapshot.mouse_buttons_pressed != right.snapshot.mouse_buttons_pressed {
+        return Some(ReplayFrameDiffKind::SnapshotMismatch {
+            field: "mouse_buttons_pressed",
+        });
+    }
+    if left.snapshot.mouse_buttons_released != right.snapshot.mouse_buttons_released {
+        return Some(ReplayFrameDiffKind::SnapshotMismatch {
+            field: "mouse_buttons_released",
+        });
+    }
+    if !coord_eq(left.snapshot.cursor.0, right.snapshot.cursor.0, coord_eps)
+        || !coord_eq(left.snapshot.cursor.1, right.snapshot.cursor.1, coord_eps)
+    {
+        return Some(ReplayFrameDiffKind::SnapshotMismatch { field: "cursor" });
+    }
+    if !coord_eq(
+        left.snapshot.scroll_delta.0,
+        right.snapshot.scroll_delta.0,
+        coord_eps,
+    ) || !coord_eq(
+        left.snapshot.scroll_delta.1,
+        right.snapshot.scroll_delta.1,
+        coord_eps,
+    ) {
+        return Some(ReplayFrameDiffKind::SnapshotMismatch {
+            field: "scroll_delta",
+        });
+    }
+    if left.snapshot.focused != right.snapshot.focused {
+        return Some(ReplayFrameDiffKind::SnapshotMismatch { field: "focused" });
+    }
+    None
+}
+
+fn dt_eq(left: f32, right: f32, eps: f32) -> bool {
+    if left == right {
+        return true;
+    }
+    if eps == 0.0 {
+        return false;
+    }
+    let diff = (left - right).abs();
+    diff <= eps
+}
+
+fn coord_eq(left: f64, right: f64, eps: f64) -> bool {
+    if left == right {
+        return true;
+    }
+    if eps == 0.0 {
+        return false;
+    }
+    let diff = (left - right).abs();
+    diff <= eps
 }
 
 // ---------------------------------------------------------------------------
@@ -2533,6 +2974,13 @@ mod tests {
         let wrapped = ReplayError::Ogon(ogon_error);
         assert!(wrapped.source().is_some());
         assert!(wrapped.to_string().contains("OGON"));
+        let mismatch = ReplayError::ReplayMismatch {
+            frame_index: 3,
+            message: "dt mismatch".to_owned(),
+        };
+        assert!(mismatch.to_string().contains('3'));
+        assert!(mismatch.to_string().contains("dt mismatch"));
+        assert!(mismatch.source().is_none());
         for limit in [
             ReplayLimit::Frames,
             ReplayLimit::InputsPerFrame,
@@ -2545,6 +2993,315 @@ mod tests {
         ] {
             assert!(!limit.to_string().is_empty());
         }
+        Ok(())
+    }
+
+    fn recording_with_frames(frames: Vec<ReplayFrame>) -> Result<ReplayRecording, ReplayError> {
+        ReplayRecording::from_frames(REPLAY_VERSION, ReplayMetadata::default(), frames)
+    }
+
+    fn frame_with_dt(dt_seconds: f32) -> Result<ReplayFrame, ReplayError> {
+        ReplayFrame::from_snapshot(dt_seconds, &InputSnapshot::default())
+    }
+
+    fn frame_with_cursor(dt_seconds: f32, cursor: (f64, f64)) -> Result<ReplayFrame, ReplayError> {
+        let snapshot = InputSnapshot {
+            cursor,
+            ..InputSnapshot::default()
+        };
+        ReplayFrame::from_snapshot(dt_seconds, &snapshot)
+    }
+
+    fn frame_with_keys(
+        dt_seconds: f32,
+        keys_pressed: Vec<i32>,
+        keys_down: Vec<i32>,
+    ) -> Result<ReplayFrame, ReplayError> {
+        let snapshot = InputSnapshot {
+            keys_down,
+            keys_pressed,
+            ..InputSnapshot::default()
+        };
+        ReplayFrame::from_snapshot(dt_seconds, &snapshot)
+    }
+
+    #[test]
+    fn diff_identical_recordings_are_equal() -> Result<(), ReplayError> {
+        let left = sample_recording()?;
+        let right = sample_recording()?;
+        let diff = left.diff(&right)?;
+        assert!(diff.is_identical());
+        assert_eq!(diff.frames_left, left.len());
+        assert_eq!(diff.frames_right, right.len());
+        assert_eq!(diff.common_frames, left.len());
+        assert_eq!(diff.divergence_count, 0);
+        assert!(diff.first_divergence().is_none());
+        assert!(diff.divergences.is_empty());
+        assert_eq!(diff.hash_left, diff.hash_right);
+        assert_eq!(diff.hash_left, left.determinism_hash());
+        let summary = diff.summary_string();
+        assert!(summary.contains("replay identical"));
+        assert!(summary.contains("frames=4"));
+        assert_eq!(left.verify_equivalent(&right)?, ());
+        Ok(())
+    }
+
+    #[test]
+    fn diff_detects_dt_mismatch() -> Result<(), ReplayError> {
+        let left = recording_with_frames(vec![frame_with_dt(0.016)?, frame_with_dt(0.020)?])?;
+        let right = recording_with_frames(vec![frame_with_dt(0.016)?, frame_with_dt(0.033)?])?;
+        let diff = left.diff_exact(&right)?;
+        assert!(!diff.is_identical());
+        assert_eq!(diff.divergence_count, 1);
+        let first = diff
+            .first_divergence()
+            .ok_or_else(|| ReplayError::InvalidInput("expected first divergence".to_owned()))?;
+        assert_eq!(first.frame_index, 1);
+        match &first.kind {
+            ReplayFrameDiffKind::DtMismatch { left, right } => {
+                assert!((*left - 0.020_f32).abs() < 0.000_1);
+                assert!((*right - 0.033_f32).abs() < 0.000_1);
+            }
+            other => {
+                return Err(ReplayError::InvalidInput(format!(
+                    "unexpected diff kind: {other:?}"
+                )));
+            }
+        }
+        let summary = diff.summary_string();
+        assert!(summary.contains("replay diff"));
+        assert!(summary.contains("first=#1"));
+        assert!(summary.contains("dt mismatch"));
+        let err = expect_error(left.verify_equivalent(&right))?;
+        match err {
+            ReplayError::ReplayMismatch {
+                frame_index,
+                message,
+            } => {
+                assert_eq!(frame_index, 1);
+                assert!(message.contains("dt mismatch"));
+            }
+            other => {
+                return Err(ReplayError::InvalidInput(format!(
+                    "unexpected error: {other:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diff_detects_input_value_count_and_type_mismatches() -> Result<(), ReplayError> {
+        let base = InputSnapshot::default();
+        let left = recording_with_frames(vec![ReplayFrame::from_snapshot(0.016, &base)?])?;
+
+        // Value mismatch with identical total input count: keys_pressed differs.
+        let same_count_left =
+            recording_with_frames(vec![frame_with_keys(0.016, vec![65], vec![65])?])?;
+        let value_changed =
+            recording_with_frames(vec![frame_with_keys(0.016, vec![66], vec![65])?])?;
+        let diff = same_count_left.diff(&value_changed)?;
+        let first = diff
+            .first_divergence()
+            .ok_or_else(|| ReplayError::InvalidInput("expected divergence".to_owned()))?;
+        assert_eq!(
+            first.kind,
+            ReplayFrameDiffKind::SnapshotMismatch {
+                field: "keys_pressed"
+            }
+        );
+
+        // Count mismatch (same field type, different number of inputs).
+        let count_changed =
+            recording_with_frames(vec![frame_with_keys(0.016, vec![65, 66], vec![65, 66])?])?;
+        let diff = left.diff(&count_changed)?;
+        let first = diff
+            .first_divergence()
+            .ok_or_else(|| ReplayError::InvalidInput("expected divergence".to_owned()))?;
+        assert!(matches!(
+            first.kind,
+            ReplayFrameDiffKind::InputCountMismatch { .. }
+        ));
+
+        // Value mismatch in a different field with identical total input count.
+        let mouse_left = recording_with_frames(vec![ReplayFrame::from_snapshot(
+            0.016,
+            &InputSnapshot {
+                mouse_buttons_pressed: vec![1],
+                mouse_buttons_down: vec![1],
+                ..InputSnapshot::default()
+            },
+        )?])?;
+        let mouse_changed = recording_with_frames(vec![ReplayFrame::from_snapshot(
+            0.016,
+            &InputSnapshot {
+                mouse_buttons_pressed: vec![1],
+                mouse_buttons_down: vec![2],
+                ..InputSnapshot::default()
+            },
+        )?])?;
+        let diff = mouse_left.diff(&mouse_changed)?;
+        let first = diff
+            .first_divergence()
+            .ok_or_else(|| ReplayError::InvalidInput("expected divergence".to_owned()))?;
+        assert_eq!(
+            first.kind,
+            ReplayFrameDiffKind::SnapshotMismatch {
+                field: "mouse_buttons_down"
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn diff_detects_length_mismatch_prefix() -> Result<(), ReplayError> {
+        let left = recording_with_frames(vec![frame_with_dt(0.016)?, frame_with_dt(0.016)?])?;
+        let right = recording_with_frames(vec![
+            frame_with_dt(0.016)?,
+            frame_with_dt(0.016)?,
+            frame_with_dt(0.016)?,
+        ])?;
+        let diff = left.diff(&right)?;
+        assert!(!diff.is_identical());
+        assert_eq!(diff.common_frames, 2);
+        assert_eq!(diff.divergence_count, 1);
+        let first = diff
+            .first_divergence()
+            .ok_or_else(|| ReplayError::InvalidInput("expected divergence".to_owned()))?;
+        assert_eq!(first.frame_index, 2);
+        assert_eq!(
+            first.kind,
+            ReplayFrameDiffKind::MissingFrame {
+                missing_side: ReplayDiffSide::Left
+            }
+        );
+        assert!(diff.summary_string().contains("missing frame on left"));
+        Ok(())
+    }
+
+    #[test]
+    fn diff_with_tolerance_accepts_small_delta_and_rejects_large() -> Result<(), ReplayError> {
+        let left = recording_with_frames(vec![frame_with_cursor(0.016, (10.0, 20.0))?])?;
+        let right = recording_with_frames(vec![frame_with_cursor(0.017, (10.5, 20.25))?])?;
+
+        let within = left.diff_with_tolerance(&right, 0.01, 0.5)?;
+        assert!(within.is_identical() || within.divergence_count == 0);
+        assert_eq!(within.first_divergence(), None);
+
+        let outside = left.diff_with_tolerance(&right, 0.0001, 0.1)?;
+        assert!(!outside.is_identical());
+        assert!(outside.divergence_count >= 1);
+        let first = outside
+            .first_divergence()
+            .ok_or_else(|| ReplayError::InvalidInput("expected divergence".to_owned()))?;
+        assert!(matches!(first.kind, ReplayFrameDiffKind::DtMismatch { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn diff_rejects_invalid_tolerances() -> Result<(), ReplayError> {
+        let recording = sample_recording()?;
+        let err = expect_error(recording.diff_with_tolerance(&recording, f32::NAN, 0.0))?;
+        assert_eq!(err, ReplayError::NonFinite { field: "dt_eps" });
+        let err = expect_error(recording.diff_with_tolerance(&recording, -0.1, 0.0))?;
+        assert!(matches!(err, ReplayError::InvalidInput(_)));
+        let err = expect_error(recording.diff_with_tolerance(&recording, 0.0, f64::INFINITY))?;
+        assert_eq!(err, ReplayError::NonFinite { field: "coord_eps" });
+        let err = expect_error(recording.diff_with_tolerance(&recording, 0.0, -1.0))?;
+        assert!(matches!(err, ReplayError::InvalidInput(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn diff_empty_recordings_and_metadata_hash_difference() -> Result<(), ReplayError> {
+        let empty_a = ReplayRecording::new();
+        let empty_b = ReplayRecording::new();
+        let diff = empty_a.diff(&empty_b)?;
+        assert!(diff.is_identical());
+        assert!(diff.summary_string().contains("replay identical"));
+
+        let mut meta = ReplayRecording::new();
+        meta.set_metadata(ReplayMetadata::new("другая")?)?;
+        let diff = empty_a.diff(&meta)?;
+        assert!(!diff.is_identical());
+        assert_eq!(diff.divergence_count, 0);
+        assert!(diff.first_divergence().is_none());
+        assert_ne!(diff.hash_left, diff.hash_right);
+        assert!(diff.summary_string().contains("metadata/hash mismatch"));
+        let err = expect_error(empty_a.verify_equivalent(&meta))?;
+        assert!(matches!(err, ReplayError::ReplayMismatch { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn diff_rejects_invalid_recordings() -> Result<(), ReplayError> {
+        let valid = sample_recording()?;
+        let invalid = ReplayRecording {
+            version: 2,
+            metadata: ReplayMetadata::default(),
+            frames: Vec::new(),
+            total_inputs: 0,
+            total_duration_seconds: 0.0,
+        };
+        let err = expect_error(valid.diff(&invalid))?;
+        assert!(matches!(err, ReplayError::InvalidVersion { .. }));
+        let err = expect_error(invalid.diff(&valid))?;
+        assert!(matches!(err, ReplayError::InvalidVersion { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn diff_is_deterministic_and_bounded() -> Result<(), ReplayError> {
+        let mut left_frames = Vec::new();
+        let mut right_frames = Vec::new();
+        for index in 0..40_u16 {
+            left_frames.push(frame_with_dt(0.016)?);
+            let dt = if index % 2 == 0 { 0.016 } else { 0.020 };
+            right_frames.push(frame_with_dt(dt)?);
+        }
+        let left = recording_with_frames(left_frames)?;
+        let right = recording_with_frames(right_frames)?;
+        let diff_a = left.diff(&right)?;
+        let diff_b = left.diff(&right)?;
+        assert_eq!(diff_a, diff_b);
+        assert_eq!(diff_a.divergence_count, 20);
+        assert_eq!(diff_a.divergences.len(), MAX_REPLAY_DIFF_DETAILS);
+        let first = diff_a
+            .first_divergence()
+            .ok_or_else(|| ReplayError::InvalidInput("expected divergence".to_owned()))?;
+        assert_eq!(first.frame_index, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn subrange_copies_frames_and_validates_bounds() -> Result<(), ReplayError> {
+        let recording = sample_recording()?;
+        let sub = recording.subrange(1, 2)?;
+        assert_eq!(sub.len(), 2);
+        assert_eq!(sub.metadata(), recording.metadata());
+        assert_eq!(sub.frame(0), recording.frame(1));
+        assert_eq!(sub.frame(1), recording.frame(2));
+        assert!(sub.total_duration_seconds() > 0.0);
+        sub.validate()?;
+
+        let empty = recording.subrange(4, 0)?;
+        assert!(empty.is_empty());
+        assert_eq!(empty.metadata(), recording.metadata());
+
+        let err = expect_error(recording.subrange(3, 2))?;
+        assert!(matches!(err, ReplayError::InvalidInput(_)));
+        let err = expect_error(recording.subrange(usize::MAX, 1))?;
+        assert!(matches!(err, ReplayError::InvalidInput(_)));
+
+        let invalid = ReplayRecording {
+            version: 2,
+            metadata: ReplayMetadata::default(),
+            frames: Vec::new(),
+            total_inputs: 0,
+            total_duration_seconds: 0.0,
+        };
+        let err = expect_error(invalid.subrange(0, 0))?;
+        assert!(matches!(err, ReplayError::InvalidVersion { .. }));
         Ok(())
     }
 }

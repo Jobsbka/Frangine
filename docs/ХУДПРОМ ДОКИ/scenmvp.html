@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ХудПром - СЦЕНАРИСТ MVP B2C</title>
+    <style>
+        :root {
+            --accent: #4CAF50;
+            --primary: #2a2a3a;
+            --secondary: #3a3a5a;
+            --text: #e0e0e0;
+            --background: #1e1e2e;
+            --card: #2d2d3e;
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background);
+            color: var(--text);
+            line-height: 1.8;
+            padding: 20px;
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+        }
+        
+        header {
+            text-align: center;
+            margin-bottom: 40px;
+            padding: 20px;
+            border-bottom: 2px solid var(--accent);
+        }
+        
+        h1 {
+            color: var(--accent);
+            font-size: 2.8rem;
+            margin-bottom: 15px;
+        }
+        
+        h2 {
+            color: var(--accent);
+            padding-bottom: 10px;
+            margin: 30px 0 20px;
+            border-bottom: 1px solid #444;
+        }
+        
+        h3 {
+            color: #a0e0a0;
+            margin: 25px 0 15px;
+        }
+        
+        .badge {
+            display: inline-block;
+            background-color: var(--accent);
+            color: white;
+            padding: 3px 10px;
+            border-radius: 20px;
+            font-size: 0.9rem;
+            margin-left: 10px;
+            vertical-align: middle;
+        }
+        
+        .section {
+            background-color: var(--card);
+            border-radius: 10px;
+            padding: 30px;
+            margin: 30px 0;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border: 1px solid #444;
+        }
+        
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: 25px;
+            margin: 25px 0;
+        }
+        
+        .card {
+            background-color: #252536;
+            border-radius: 8px;
+            padding: 25px;
+            border: 1px solid #444;
+        }
+        
+        .card h3 {
+            color: var(--accent);
+            margin-top: 0;
+        }
+        
+        ul {
+            padding-left: 25px;
+            margin: 15px 0;
+        }
+        
+        li {
+            margin: 12px 0;
+        }
+        
+        .code-block {
+            background-color: #1a1a2a;
+            border-left: 4px solid var(--accent);
+            padding: 20px;
+            margin: 25px 0;
+            border-radius: 0 5px 5px 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 1rem;
+            line-height: 1.6;
+        }
+        
+        .timeline {
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+            margin: 25px 0;
+        }
+        
+        .milestone {
+            background: #2a2a4a;
+            padding: 20px;
+            border-radius: 8px;
+            border-left: 4px solid var(--accent);
+        }
+        
+        .milestone-header {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 10px;
+        }
+        
+        .prompt-box {
+            background: linear-gradient(135deg, #1a1a2a 0%, #2a2a3a 100%);
+            border: 2px solid var(--accent);
+            border-radius: 8px;
+            padding: 30px;
+            margin-top: 40px;
+        }
+        
+        @media (max-width: 768px) {
+            .grid {
+                grid-template-columns: 1fr;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>СЦЕНАРИСТ: MVP B2C <span class="badge">Community Edition</span></h1>
+            <p>Минимально жизнеспособный продукт для индивидуальных создателей</p>
+        </header>
+
+        <div class="section" id="tech">
+            <h2>Технический стек</h2>
+            <div class="grid">
+                <div class="card">
+                    <h3>Язык и стандарт</h3>
+                    <ul>
+                        <li>Python</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+
+        <div class="section" id="modules">
+            <h2>Модульная архитектура MVP</h2>
+            <p>Система спроектирована как набор независимых модулей для упрощения разработки и тестирования</p>
+            
+            <h3>Ключевые модули MVP</h3>
+            <div class="grid">
+                <div class="card">
+                    <h3>Ядро системы</h3>
+                    <ul>
+                        <li>Менеджер проектов</li>
+                        <li>Система событий</li>
+                        <li>Интерфейсы модулей</li>
+                        <li>Плагинная система</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h3>Текстовый редактор</h3>
+                    <ul>
+                        <li>Поддержка Fountain-формата</li>
+                        <li>Контекстное создание элементов</li>
+                        <li>Подсветка элементов мира</li>
+                        <li>Навигация по сценам</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h3>Управление элементами</h3>
+                    <ul>
+                        <li>База персонажей</li>
+                        <li>База локаций</li>
+                        <li>База организаций</li>
+                        <li>База артефактов</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h3>Визуализация</h3>
+                    <ul>
+                        <li>World Graph (граф связей)</li>
+                        <li>Character Web (отношения)</li>
+                        <li>Chrono Map (таймлайн)</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h3>Импорт/Экспорт</h3>
+                    <ul>
+                        <li>Формат HUP (ХудПром)</li>
+                        <li>PDF для печати</li>
+                        <li>DOCX для Word</li>
+                        <li>FDX (Final Draft)</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h3>Пользовательский интерфейс</h3>
+                    <ul>
+                        <li>Главное окно с док-панелями</li>
+                        <li>Панель навигации</li>
+                        <li>Панель элементов</li>
+                        <li>Система настроек</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+
+        <div class="section" id="features">
+            <h2>Функциональные требования MVP</h2>
+            
+            <div class="grid">
+                <div class="card">
+                    <h3>Основной функционал</h3>
+                    <ul>
+                        <li>Создание/сохранение/загрузка проектов</li>
+                        <li>Профессиональное редактирование сценариев</li>
+                        <li>Автоформатирование по стандартам</li>
+                        <li>Управление версиями (локальное)</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h3>Работа с элементами</h3>
+                    <ul>
+                        <li>Создание элементов через контекстное меню</li>
+                        <li>Редактирование свойств элементов</li>
+                        <li>Цветовая классификация типов</li>
+                        <li>Автоматическая привязка к сценам</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h3>Визуализация</h3>
+                    <ul>
+                        <li>World Graph: Отображение связей</li>
+                        <li>Character Web: Диаграммы отношений</li>
+                        <li>Chrono Map: Таймлайн сцен</li>
+                        <li>Базовые фильтры и поиск</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h3>Экспорт</h3>
+                    <ul>
+                        <li>Экспорт в PDF (с подсветкой)</li>
+                        <li>Экспорт в Fountain-формат</li>
+                        <li>Экспорт в DOCX (форматированный)</li>
+                        <li>Экспорт данных в HUP</li>
+                    </ul>
+                </div>
+            </div>
+            
+            <h3>Пример реализации: Контекстное создание элементов</h3>
+            <div class="code-block">
+void ScriptEditor::contextMenuEvent(QContextMenuEvent* event) {
+    QMenu* menu = new QMenu(this);
+    
+    if (hasSelectedText()) {
+        QString selected = selectedText();
+        
+        // Меню создания элементов
+        QMenu* createMenu = menu->addMenu("Создать элемент");
+        createMenu->addAction("Персонаж", [this, selected]() {
+            emit createElementRequested(selected, ElementType::Character);
+        });
+        createMenu->addAction("Локация", [this, selected]() {
+            emit createElementRequested(selected, ElementType::Location);
+        });
+        createMenu->addAction("Организация", [this, selected]() {
+            emit createElementRequested(selected, ElementType::Organization);
+        });
+        createMenu->addAction("Артефакт", [this, selected]() {
+            emit createElementRequested(selected, ElementType::Artifact);
+        });
+        
+        // Меню привязки к существующим элементам
+        if (!elements.isEmpty()) {
+            QMenu* assignMenu = menu->addMenu("Привязать к элементу");
+            for (auto element : elements) {
+                assignMenu->addAction(element->name(), [this, element]() {
+                    emit assignToElementRequested(element);
+                });
+            }
+        }
+    }
+    
+    menu->addSeparator();
+    menu->addAction("Настройки...");
+    
+    menu->exec(event->globalPos());
+    delete menu;
+}
+            </div>
+        </div>
+
+        <div class="section" id="timeline">
+            <h2>Дорожная карта разработки</h2>
+            <p>6-недельный план для создания MVP</p>
+            
+            <div class="timeline">
+                <div class="milestone">
+                    <div class="milestone-header">
+                        <h3>Неделя 1: Ядро системы</h3>
+                        <span class="badge">Core</span>
+                    </div>
+                    <ul>
+                        <li>Архитектура приложения</li>
+                        <li>Система модулей</li>
+                        <li>Менеджер проектов</li>
+                        <li>Формат хранения (SQLite)</li>
+                    </ul>
+                </div>
+                
+                <div class="milestone">
+                    <div class="milestone-header">
+                        <h3>Неделя 2: Редактор и элементы</h3>
+                        <span class="badge">Editor</span>
+                    </div>
+                    <ul>
+                        <li>Текстовый редактор на QScintilla</li>
+                        <li>Подсветка синтаксиса Fountain</li>
+                        <li>Система элементов (базовая)</li>
+                        <li>Контекстное создание элементов</li>
+                    </ul>
+                </div>
+                
+                <div class="milestone">
+                    <div class="milestone-header">
+                        <h3>Неделя 3: Визуализация (часть 1)</h3>
+                        <span class="badge">Visualization</span>
+                    </div>
+                    <ul>
+                        <li>World Graph (базовый)</li>
+                        <li>Автоматическая компоновка графа</li>
+                        <li>Навигация по элементам</li>
+                        <li>Цветовая кодировка типов</li>
+                    </ul>
+                </div>
+                
+                <div class="milestone">
+                    <div class="milestone-header">
+                        <h3>Неделя 4: Визуализация (часть 2)</h3>
+                        <span class="badge">Visualization</span>
+                    </div>
+                    <ul>
+                        <li>Character Web (отношения)</li>
+                        <li>Chrono Map (таймлайн)</li>
+                        <li>Синхронизация с редактором</li>
+                        <li>Экспорт графов в PNG</li>
+                    </ul>
+                </div>
+                
+                <div class="milestone">
+                    <div class="milestone-header">
+                        <h3>Неделя 5: Экспорт и интеграция</h3>
+                        <span class="badge">Export</span>
+                    </div>
+                    <ul>
+                        <li>Экспорт в PDF/DOCX</li>
+                        <li>Экспорт в Fountain/FDX</li>
+                        <li>Базовый экспорт HUP</li>
+                        <li>Система настроек</li>
+                    </ul>
+                </div>
+                
+                <div class="milestone">
+                    <div class="milestone-header">
+                        <h3>Неделя 6: Тестирование и релиз</h3>
+                        <span class="badge">Release</span>
+                    </div>
+                    <ul>
+                        <li>Модульное тестирование</li>
+                        <li>Интеграционное тестирование</li>
+                        <li>Исправление ошибок</li>
+                        <li>Сборка для Windows/Linux</li>
+                        <li>Документация для пользователей</li>
+                    </ul>
+                </div>
+            </div>
+        </div>
+
+        <div class="prompt-box">
+            <h2>Промпт для LLM-разработчика</h2>
+            
+            <h3>Задача</h3>
+            <p>Разработать MVP СЦЕНАРИСТА (B2C Community Edition)</p>
+            
+            <h3>Требования к архитектуре</h3>
+            <ul>
+                <li>Модульная система с четкими интерфейсами</li>
+                <li>Возможность расширения в будущем</li>
+                <li>Разделение на core, editor, visualization, data, ui</li>
+                <li>Использование паттерна MVC/MVVM</li>
+            </ul>
+            
+            <h3>Основной функционал MVP</h3>
+            <div class="code-block">
+// ТРЕБУЕМЫЙ ФУНКЦИОНАЛ MVP:
+// 1. Система проектов
+//   - Создание/сохранение/загрузка проектов (SQLite)
+//   - Управление версиями (локальное)
+//
+// 2. Текстовый редактор
+//   - Поддержка Fountain-формата
+//   - Подсветка элементов (персонажи/локации/организации/артефакты)
+//   - Контекстное меню для создания элементов
+//
+// 3. Управление элементами
+//   - Создание/редактирование персонажей
+//   - Создание/редактирование локаций
+//   - Создание/редактирование организаций
+//   - Создание/редактирование артефактов
+//   - Автоматическая привязка к сценам
+//
+// 4. Визуализация
+//   - World Graph (граф связей между элементами)
+//   - Character Web (отношения между персонажами)
+//   - Chrono Map (хронология сцен)
+//   - Базовые фильтры и поиск
+//
+// 5. Экспорт
+//   - PDF (с подсветкой элементов)
+//   - DOCX (форматированный текст)
+//   - Fountain (plain text)
+//   - HUP (базовый формат для ХудПром)
+//
+// 6. Пользовательский интерфейс
+//   - Главное окно с докируемыми панелями
+//   - Настраиваемый интерфейс
+//   - Система настроек
+            </div>
+                        
+            <h3>Ожидаемый результат</h3>
+            <p>Работоспособное приложение с открытым исходным кодом, готовое к распространению под лицензией GPLv3, с возможностью дальнейшего расширения функционала.</p>
+        </div>
+
+        <footer style="text-align: center; margin-top: 50px; padding: 20px; color: #a0a0c0;">
+            <p>ХудПром - СЦЕНАРИСТ MVP B2C | Техническая спецификация v1.0</p>
+            <p>© 2025 ХудПром | Community Edition - Бесплатно для всех создателей</p>
+        </footer>
+    </div>
+</body>
+</html>

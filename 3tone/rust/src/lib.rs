@@ -53,7 +53,13 @@ pub mod collab;
 /// Deterministic 3D collision primitives, shape queries, and swept TOI tests.
 pub mod collision3d;
 pub mod compress;
+/// CUDA/PTX color grading and tone-mapping kernels with CPU parity reference.
+pub mod cuda_grade;
+/// CUDA/PTX particle integration compute kernels with CPU parity reference.
+pub mod cuda_particles;
 pub mod dcc_bake;
+/// GA-DCC sculpt brushes (draw/inflate/grab/smooth/flatten/pinch).
+pub mod dcc_sculpt;
 pub mod dialogue;
 pub mod dsl;
 pub mod dsp;
@@ -90,6 +96,8 @@ pub mod locale;
 pub mod location_ops;
 pub mod lod;
 pub mod material;
+/// Procedural material graph evaluation, preview baking, and OGON persistence.
+pub mod material_graph;
 pub mod math;
 /// Editable mesh topology and attribute operations with typed validation errors.
 pub mod mesh_edit;
@@ -165,6 +173,8 @@ pub mod ui_immediate;
 pub mod ui_node_editor;
 pub mod ui_render;
 pub mod ui_text;
+/// Video/NLE project model, CPU frame compositor, and PNG export.
+pub mod video;
 pub use runtime::{ExecutionError, Executor, NodeKernel, Value};
 
 /// Stable identifier assigned to a node for the lifetime of a graph.

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased ? 02.01.2027 wave 10 (recovered, gates 14:05 GMT+3 green)
+
+### Added
+- **Editor:** Localization QA UI (`localization_ui.rs`), Replay/QA Inspector UI (`replay_ui.rs`), Play/Test mode UI (`playtest_ui.rs`), DCC rig save/load `scenes/mesh.rig.ogon` + IK controls, Ragdoll preview/UI, Materials workspace, Animation workspace, Story/Scenario runtime preview.
+- **Engine systems:** MaterialLibrary, procedural MaterialGraph, GA-DCC sculpt brushes + texture paint, VFX ParticleConfig/PresetLibrary/snapshot + GPU instanced particles (GL 4.6 readback) + CUDA/PTX particle step, HDR Radiance RGBE + OpenEXR codecs, glTF nodes/scenes/cameras/COLOR_0/TANGENT, audio DSP effects + DAW (DawProject/MIDI/WAV), realtime WASAPI transport/capture/loopback, color grading CPU/GL/CUDA (RTX 3060), PBR texture maps, AI BT Utility/Perception + NavGrid FlowField/crowd + NavGrid OGON, Game Scene/PlaytestState OGON + PlaytestRunner, physics SpringDistance, spring/ragdoll tests, Video/NLE core, QA replay diff/UI/CLI, script/plugin CLI, cook compression + verify-pack, HTML docs/audit (`docs/GA_FIRST_UNIFIED_OBJECTS_AUDIT.md`).
+- **Recovery:** restored all tracked wave-10 files from OpenCode snapshot blobs after an external rollback; fixed merge conflicts (HDR+EXR, effects+realtime audio, glTF scenes/cameras+colors/tangents, main CLI commands) and clippy/dead-code cleanup.
+
+### Gates (02.01.2027 ~14:05 GMT+3)
+- fmt ok; clippy --all-targets -D warnings ok; MSRV 1.70 --all-targets ok; cargo doc ok.
+- test --all-targets: lib **3220 passed, 0 failed, 4 ignored**; bins 47; editor 238; iso_rpg 43; lan_demo 48; arena_demo 11.
+- Real GL: pbr-render-check `rgba(38,229,89,255)` / `rgba(213,73,38,255)`; particle-render-check RTX 3060 GL 4.6 `left=rgba(229,22,22,232) right=rgba(20,203,41,214)` 1 draw call; native-render-check ok; headless/native smokes ok.
+- Real WASAPI: audio-play-check 0 underruns; audio-capture-check input+loopback capture ok.
+
+
 All notable changes to the Rust implementation of 3Tone are recorded here.
 
 ## Unreleased — 31.12.2026–02.01.2027 (gates 02.01.2027 01:05 GMT+3 green)

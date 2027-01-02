@@ -792,11 +792,17 @@ pub enum Panel {
     Outliner,
     /// Combined timeline/log view for the bottom dock.
     TimelineLog,
+    /// Localization QA panel (string catalog / overflow / pseudo-locale).
+    Localization,
+    /// Replay/QA inspector panel (recording inspect/verify/playback/diff).
+    Replay,
+    /// Play/Test mode panel (2D scene playtest, save/load, input).
+    Playtest,
 }
 
 impl Panel {
     /// Panel order used by digit shortcuts 1..6, F6/F7 and the view menu.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 17] = [
         Self::Viewport,
         Self::NodeGraph,
         Self::Inspector,
@@ -811,6 +817,9 @@ impl Panel {
         Self::Materials,
         Self::Outliner,
         Self::TimelineLog,
+        Self::Localization,
+        Self::Replay,
+        Self::Playtest,
     ];
 
     /// Panels docked in the collapsible bottom strip by default.
@@ -845,6 +854,9 @@ impl Panel {
             Self::Materials => "editor.materials",
             Self::Outliner => "editor.outliner",
             Self::TimelineLog => "editor.timeline_log",
+            Self::Localization => "editor.localization",
+            Self::Replay => "editor.replay",
+            Self::Playtest => "editor.playtest",
         }
     }
 
@@ -867,6 +879,9 @@ impl Panel {
             Self::Materials => s.panel_materials,
             Self::Outliner => s.panel_outliner,
             Self::TimelineLog => s.panel_timeline_log,
+            Self::Localization => s.panel_localization,
+            Self::Replay => s.panel_replay,
+            Self::Playtest => s.panel_playtest,
         }
     }
 
@@ -889,6 +904,9 @@ impl Panel {
             Self::Materials => s.toggle_materials,
             Self::Outliner => s.toggle_outliner,
             Self::TimelineLog => s.toggle_timeline_log,
+            Self::Localization => s.toggle_localization,
+            Self::Replay => s.toggle_replay,
+            Self::Playtest => s.toggle_playtest,
         }
     }
 
@@ -909,7 +927,10 @@ impl Panel {
             | Self::Content
             | Self::Profiler
             | Self::Outliner
-            | Self::TimelineLog => Workspace::World,
+            | Self::TimelineLog
+            | Self::Localization
+            | Self::Replay
+            | Self::Playtest => Workspace::World,
         }
     }
 }
@@ -1523,6 +1544,7 @@ pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
         let story = Panel::Story.id();
         let dcc = Panel::Dcc.id();
         let animation = Panel::Animation.id();
+        let playtest = Panel::Playtest.id();
         match workspace {
             Workspace::World => {
                 layout.open_panel(outliner)?;
@@ -1531,6 +1553,7 @@ pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
                 layout.split_leaf(viewport, SplitDir::Horizontal, 0.70, inspector)?;
                 layout.focus_panel(inspector)?;
                 layout.open_panel(story)?;
+                layout.open_panel(playtest)?;
                 layout.focus_panel(inspector)?;
                 layout.focus_panel(content)?;
                 layout.open_panel(console)?;
@@ -1578,9 +1601,13 @@ pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
                 layout.focus_panel(content)?;
             }
             Workspace::Diagnostics => {
+                let localization = Panel::Localization.id();
+                let replay = Panel::Replay.id();
                 layout.open_panel(console)?;
                 layout.split_leaf(console, SplitDir::Horizontal, 0.68, inspector)?;
                 layout.split_leaf(console, SplitDir::Vertical, 0.62, profiler)?;
+                layout.split_leaf(inspector, SplitDir::Vertical, 0.55, localization)?;
+                layout.split_leaf(localization, SplitDir::Vertical, 0.50, replay)?;
                 layout.focus_panel(console)?;
             }
             Workspace::Animation => {
@@ -3140,6 +3167,12 @@ pub struct EditorModel {
     pub asset_browser: AssetBrowserState,
     /// Materials library/editor state (T-318b).
     pub materials: crate::materials_ui::MaterialsState,
+    /// Localization QA workspace state (string catalog / overflow / pseudo).
+    pub localization: crate::localization_ui::LocalizationState,
+    /// Replay/QA workspace state (recording inspect/verify/playback/diff).
+    pub replay: crate::replay_ui::ReplayUiState,
+    /// Play/Test mode workspace state (2D scene playtest).
+    pub playtest: crate::playtest_ui::PlaytestUiState,
     /// Active LAN location collaboration session, if any.
     pub session: Option<SessionState>,
     /// Session modal and LAN discovery listener state.
@@ -3247,6 +3280,9 @@ impl EditorModel {
             animation: AnimationWorkspaceState::new(&project_dir),
             asset_browser: AssetBrowserState::new(&project_dir),
             materials: crate::materials_ui::MaterialsState::new(&project_dir),
+            localization: crate::localization_ui::LocalizationState::new(),
+            replay: crate::replay_ui::ReplayUiState::new(),
+            playtest: crate::playtest_ui::PlaytestUiState::new(),
             session: None,
             session_panel: SessionPanelState::new(),
             session_preferred_name: None,
@@ -9878,6 +9914,220 @@ impl EditorModel {
         }
         self.rigging.vertex = vertex;
         Ok(())
+    }
+
+    /// Start/restart ragdoll preview from the current rigging skeleton.
+    pub fn rigging_ragdoll_start(&mut self) {
+        match self
+            .rigging
+            .ragdoll
+            .start_demo_ragdoll(&self.rigging.skeleton)
+        {
+            Ok(()) => {
+                let joints = self.rigging.skeleton.len();
+                let bodies = self
+                    .rigging
+                    .ragdoll
+                    .ragdoll
+                    .as_ref()
+                    .map_or(0, threetone::ragdoll::Ragdoll::len);
+                let text = lang::msg_ragdoll_started(self.lang, joints, bodies);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = true;
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text = lang::msg_ragdoll_error(self.lang, &error);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = false;
+                self.rigging.ragdoll.playing = false;
+                self.log_error(&text);
+                self.status = text;
+            }
+        }
+    }
+
+    /// Reset active ragdoll to its initial pose.
+    pub fn rigging_ragdoll_reset(&mut self) {
+        match self.rigging.ragdoll.reset_ragdoll(&self.rigging.skeleton) {
+            Ok(()) => {
+                let text = lang::msg_ragdoll_reset(self.lang);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = true;
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text = lang::msg_ragdoll_error(self.lang, &error);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = false;
+                self.log_error(&text);
+                self.status = text;
+            }
+        }
+    }
+
+    /// Toggle ragdoll play/pause.
+    pub fn rigging_ragdoll_toggle_play(&mut self) {
+        if self.rigging.ragdoll.ragdoll.is_none() {
+            self.rigging_ragdoll_start();
+            if self.rigging.ragdoll.ragdoll.is_some() {
+                self.rigging.ragdoll.playing = true;
+            }
+            return;
+        }
+        self.rigging.ragdoll.playing = !self.rigging.ragdoll.playing;
+    }
+
+    /// Step ragdoll by one fixed frame.
+    pub fn rigging_ragdoll_step(&mut self) {
+        if self.rigging.ragdoll.ragdoll.is_none() {
+            self.rigging_ragdoll_start();
+            if self.rigging.ragdoll.ragdoll.is_none() {
+                return;
+            }
+        }
+        match self.rigging.ragdoll.step_ragdoll_fixed() {
+            Ok(()) => {
+                let text = lang::msg_ragdoll_step(
+                    self.lang,
+                    self.rigging.ragdoll.step_count,
+                    self.rigging.ragdoll.sim_time_s,
+                );
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = true;
+                self.status = text;
+            }
+            Err(error) => {
+                let text = lang::msg_ragdoll_error(self.lang, &error);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = false;
+                self.rigging.ragdoll.playing = false;
+                self.log_error(&text);
+                self.status = text;
+            }
+        }
+    }
+
+    /// Apply impulse to selected ragdoll joint.
+    pub fn rigging_ragdoll_impulse(&mut self, impulse: [f32; 3]) {
+        if self.rigging.ragdoll.ragdoll.is_none() {
+            self.rigging_ragdoll_start();
+            if self.rigging.ragdoll.ragdoll.is_none() {
+                return;
+            }
+        }
+        // Ensure selected joint is valid.
+        if self.rigging.ragdoll.selected_joint.is_none() {
+            self.rigging.ragdoll.selected_joint = self
+                .rigging
+                .ragdoll
+                .ragdoll
+                .as_ref()
+                .and_then(|r| r.root_joint().or(Some(0)));
+        }
+        let joint = self.rigging.ragdoll.selected_joint.unwrap_or(0);
+        match self.rigging.ragdoll.apply_impulse_to_selected(impulse) {
+            Ok(()) => {
+                let text = lang::msg_ragdoll_impulse(self.lang, joint);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = true;
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text = lang::msg_ragdoll_error(self.lang, &error);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = false;
+                self.log_error(&text);
+                self.status = text;
+            }
+        }
+    }
+
+    /// Save ragdoll state to default path atomically.
+    pub fn rigging_ragdoll_save(&mut self) {
+        let path = self.rigging.ragdoll.last_path.clone().unwrap_or_else(|| {
+            PathBuf::from(crate::rigging::RagdollPreviewState::DEFAULT_SAVE_PATH)
+        });
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    let text =
+                        lang::msg_ragdoll_error(self.lang, &format!("create save dir: {error}"));
+                    self.rigging.ragdoll.last_message = text.clone();
+                    self.rigging.ragdoll.last_ok = false;
+                    self.log_error(&text);
+                    self.status = text;
+                    return;
+                }
+            }
+        }
+        match self.rigging.ragdoll.save_ragdoll_state(&path) {
+            Ok(()) => {
+                let path_text = path.display().to_string();
+                let text = lang::msg_ragdoll_saved(self.lang, &path_text);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = true;
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text = lang::msg_ragdoll_error(self.lang, &error);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = false;
+                self.log_error(&text);
+                self.status = text;
+            }
+        }
+    }
+
+    /// Load ragdoll state from default path.
+    pub fn rigging_ragdoll_load(&mut self) {
+        let path = self.rigging.ragdoll.last_path.clone().unwrap_or_else(|| {
+            PathBuf::from(crate::rigging::RagdollPreviewState::DEFAULT_SAVE_PATH)
+        });
+        if self.rigging.ragdoll.ragdoll.is_none() {
+            self.rigging_ragdoll_start();
+            if self.rigging.ragdoll.ragdoll.is_none() {
+                return;
+            }
+        }
+        match self.rigging.ragdoll.load_ragdoll_state(&path) {
+            Ok(()) => {
+                let path_text = path.display().to_string();
+                let text = lang::msg_ragdoll_loaded(self.lang, &path_text);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = true;
+                self.log_info(&text);
+                self.status = text;
+            }
+            Err(error) => {
+                let text = lang::msg_ragdoll_error(self.lang, &error);
+                self.rigging.ragdoll.last_message = text.clone();
+                self.rigging.ragdoll.last_ok = false;
+                self.log_error(&text);
+                self.status = text;
+            }
+        }
+    }
+
+    /// Advance ragdoll simulation when playing (called from editor update/tick).
+    pub fn rigging_ragdoll_tick(&mut self, dt: f32) {
+        if !self.rigging.ragdoll.playing || self.rigging.ragdoll.ragdoll.is_none() {
+            return;
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let clamped = dt.clamp(0.0, 0.1);
+        if let Err(error) = self.rigging.ragdoll.step_ragdoll(clamped) {
+            let text = lang::msg_ragdoll_error(self.lang, &error);
+            self.rigging.ragdoll.last_message = text;
+            self.rigging.ragdoll.last_ok = false;
+            self.rigging.ragdoll.playing = false;
+        }
     }
 
     // -- Content actions ----------------------------------------------------

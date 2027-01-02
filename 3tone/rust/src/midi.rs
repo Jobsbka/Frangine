@@ -13,7 +13,8 @@
 
 use crate::audio::{AudioBuffer, AudioError, AudioSpec};
 use crate::audio_asset::{AudioAsset, AudioAssetError};
-use std::collections::{BTreeMap, VecDeque};
+use crate::ogon::{OgonDocument, OgonError, OgonMetadata, OgonNode, OgonValue};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 
@@ -2274,6 +2275,2988 @@ pub fn render_midi_to_pcm(
     })
 }
 
+// ---------------------------------------------------------------------------
+// DAW project core (T-320h)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of DAW tracks in one project.
+pub const MAX_DAW_TRACKS: usize = 64;
+/// Maximum number of clips on one DAW track.
+pub const MAX_DAW_CLIPS_PER_TRACK: usize = 1024;
+/// Maximum number of source events in one clip (before repeat expansion).
+pub const MAX_DAW_EVENTS_PER_CLIP: usize = 65_536;
+/// Maximum number of project tempo changes after the initial tempo.
+pub const MAX_DAW_TEMPO_CHANGES: usize = 4096;
+/// Maximum repeat count of one clip.
+pub const MAX_DAW_CLIP_REPEAT: u32 = 64;
+/// Maximum absolute timeline tick accepted by the DAW model.
+///
+/// The value equals the largest 4-byte SMF variable-length quantity, so every
+/// delta between consecutive events fits into an SMF track.
+pub const MAX_DAW_TICK: u64 = 0x0FFF_FFFF;
+/// Maximum UTF-8 byte length of a project, track, or clip name.
+pub const MAX_DAW_NAME_BYTES: usize = 128;
+/// Maximum linear gain of one DAW track.
+pub const MAX_DAW_TRACK_GAIN: f64 = 4.0;
+/// Maximum linear gain of the DAW master bus.
+pub const MAX_DAW_MASTER_GAIN: f64 = 4.0;
+/// Minimum BPM representable by a 24-bit SMF tempo meta event.
+pub const MIN_DAW_BPM: f64 = 60_000_000.0 / 16_777_215.0;
+/// Maximum BPM representable by a 24-bit SMF tempo meta event.
+pub const MAX_DAW_BPM: f64 = 60_000_000.0;
+/// OGON format identifier for [`DawProject`].
+pub const DAW_PROJECT_OGON_FORMAT: &str = "3tone.audio.daw_project";
+/// OGON schema version for [`DawProject`].
+pub const DAW_PROJECT_OGON_SCHEMA: &str = "1";
+/// Maximum UTF-8 byte length of an OGON DAW project source or output.
+pub const MAX_DAW_OGON_BYTES: usize = 1024 * 1024;
+
+/// Typed errors produced by the DAW project model, arrangement, mixer, and
+/// OGON codec.
+#[derive(Debug)]
+pub enum DawError {
+    /// Underlying MIDI parsing/timeline error.
+    Midi(MidiError),
+    /// Underlying offline synthesis/WAV error.
+    Audio(MidiAudioError),
+    /// Underlying OGON parsing/serialization error.
+    Ogon(OgonError),
+    /// Project has no tracks.
+    EmptyProject,
+    /// A project/track/clip name is empty, too long, or contains control characters.
+    InvalidName {
+        /// Field path of the offending name.
+        context: String,
+        /// Russian reason.
+        reason: &'static str,
+    },
+    /// Time division is zero or has the SMPTE bit set.
+    InvalidDivision(u16),
+    /// Initial tempo or tempo change BPM is non-finite or outside the SMF range.
+    InvalidBpm(f64),
+    /// Track or master gain is non-finite or outside `0..=4`.
+    InvalidGain(f64),
+    /// Track pan is non-finite or outside `-1..=1`.
+    InvalidPan(f64),
+    /// MIDI channel is outside `0..=15`.
+    InvalidChannel(u8),
+    /// Two tracks share the same name.
+    DuplicateTrackName(String),
+    /// Two clips on one track share the same name.
+    DuplicateClipName {
+        /// Zero-based track index.
+        track: usize,
+        /// Duplicated clip name.
+        name: String,
+    },
+    /// A configured collection size or flattened event count limit was exceeded.
+    LimitExceeded {
+        /// Russian description of the counter.
+        kind: &'static str,
+        /// Configured limit.
+        limit: usize,
+        /// Actual or lower-bound count.
+        found: usize,
+    },
+    /// Checked tick arithmetic overflowed or left the valid timeline range.
+    TickOverflow,
+    /// A tempo change has an invalid tick or ordering.
+    InvalidTempoChange {
+        /// Zero-based tempo-change index.
+        index: usize,
+        /// Russian reason.
+        reason: &'static str,
+    },
+    /// A clip has invalid placement, length, repeat, offset, or event contents.
+    InvalidClip {
+        /// Zero-based track index.
+        track: usize,
+        /// Zero-based clip index.
+        clip: usize,
+        /// Russian reason.
+        reason: &'static str,
+    },
+    /// A MIDI event stored in a clip is invalid.
+    InvalidEvent {
+        /// Zero-based track index.
+        track: usize,
+        /// Zero-based clip index.
+        clip: usize,
+        /// Zero-based event index.
+        event: usize,
+        /// Russian reason.
+        reason: &'static str,
+    },
+    /// Effective master gain (`project.master_gain * options.master_gain`) exceeds
+    /// [`MAX_SYNTH_MASTER_GAIN`] or is not finite.
+    MasterGainOverflow(f64),
+    /// OGON schema version is not supported.
+    UnsupportedSchema(String),
+    /// JSON input was passed to an OGON-only DAW entry point.
+    JsonNotAllowed,
+    /// Serialized OGON source exceeds [`MAX_DAW_OGON_BYTES`].
+    OgonTooLarge {
+        /// Actual or configured size in bytes.
+        size: usize,
+        /// Configured limit in bytes.
+        limit: usize,
+    },
+    /// Strict OGON document shape/type/value error.
+    Serialization(String),
+}
+
+impl fmt::Display for DawError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Midi(error) => write!(f, "ошибка DAW: MIDI: {error}"),
+            Self::Audio(error) => write!(f, "ошибка DAW: аудио: {error}"),
+            Self::Ogon(error) => write!(f, "ошибка DAW: OGON: {error}"),
+            Self::EmptyProject => f.write_str("ошибка DAW: проект не содержит треков"),
+            Self::InvalidName { context, reason } => {
+                write!(f, "ошибка DAW: некорректное имя {context}: {reason}")
+            }
+            Self::InvalidDivision(division) => {
+                write!(f, "ошибка DAW: некорректное деление времени {division}")
+            }
+            Self::InvalidBpm(bpm) => write!(f, "ошибка DAW: некорректный темп {bpm} BPM"),
+            Self::InvalidGain(gain) => write!(f, "ошибка DAW: некорректное усиление {gain}"),
+            Self::InvalidPan(pan) => write!(f, "ошибка DAW: некорректная панорама {pan}"),
+            Self::InvalidChannel(channel) => {
+                write!(f, "ошибка DAW: некорректный MIDI-канал {channel}")
+            }
+            Self::DuplicateTrackName(name) => {
+                write!(f, "ошибка DAW: повторяющееся имя трека «{name}»")
+            }
+            Self::DuplicateClipName { track, name } => {
+                write!(
+                    f,
+                    "ошибка DAW: повторяющееся имя клипа «{name}» на треке {track}"
+                )
+            }
+            Self::LimitExceeded { kind, limit, found } => {
+                write!(f, "ошибка DAW: превышен лимит ({kind}: {found} > {limit})")
+            }
+            Self::TickOverflow => {
+                f.write_str("ошибка DAW: переполнение или выход тиков за диапазон")
+            }
+            Self::InvalidTempoChange { index, reason } => {
+                write!(
+                    f,
+                    "ошибка DAW: некорректное темповое изменение {index}: {reason}"
+                )
+            }
+            Self::InvalidClip {
+                track,
+                clip,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "ошибка DAW: некорректный клип {clip} трека {track}: {reason}"
+                )
+            }
+            Self::InvalidEvent {
+                track,
+                clip,
+                event,
+                reason,
+            } => write!(
+                f,
+                "ошибка DAW: некорректное событие {event} клипа {clip} трека {track}: {reason}"
+            ),
+            Self::MasterGainOverflow(gain) => {
+                write!(
+                    f,
+                    "ошибка DAW: суммарное усиление мастера вне диапазона: {gain}"
+                )
+            }
+            Self::UnsupportedSchema(schema) => {
+                write!(f, "ошибка DAW: неподдерживаемая схема OGON «{schema}»")
+            }
+            Self::JsonNotAllowed => f.write_str("ошибка DAW: JSON не поддерживается, нужен OGON"),
+            Self::OgonTooLarge { size, limit } => write!(
+                f,
+                "ошибка DAW: OGON слишком большой: {size} байт (лимит {limit})"
+            ),
+            Self::Serialization(message) => write!(f, "ошибка DAW: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for DawError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Midi(error) => Some(error),
+            Self::Audio(error) => Some(error),
+            Self::Ogon(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<MidiError> for DawError {
+    fn from(value: MidiError) -> Self {
+        Self::Midi(value)
+    }
+}
+
+impl From<MidiAudioError> for DawError {
+    fn from(value: MidiAudioError) -> Self {
+        Self::Audio(value)
+    }
+}
+
+impl From<OgonError> for DawError {
+    fn from(value: OgonError) -> Self {
+        Self::Ogon(value)
+    }
+}
+
+/// Tempo change at an absolute tick, expressed in beats per minute.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DawTempoChange {
+    /// Absolute project tick (`> 0`, strictly ascending across changes).
+    pub tick: u64,
+    /// Tempo in BPM (`MIN_DAW_BPM..=MAX_DAW_BPM`).
+    pub bpm: f64,
+}
+
+/// One clip on a DAW track.
+///
+/// `events` are delta-timed MIDI events (`delta_ticks` relative to the previous
+/// event in this clip). The clip plays the source window
+/// `[offset_ticks, offset_ticks + length_ticks]`; events before `offset_ticks`
+/// are skipped, events beyond the window are rejected by validation. End-of-track
+/// meta events are ignored during arrangement flattening. Each of the `repeat`
+/// passes is placed at `start_tick + pass * length_ticks`, preserving event
+/// order inside and between clips at equal ticks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DawClip {
+    /// Optional display name (when present, non-empty and unique on the track).
+    pub name: Option<String>,
+    /// Timeline position of the first pass in ticks.
+    pub start_tick: u64,
+    /// Number of consecutive passes (`1..=MAX_DAW_CLIP_REPEAT`).
+    pub repeat: u32,
+    /// Length of one pass / loop period in ticks (`> 0`).
+    pub length_ticks: u64,
+    /// Source offset inside the clip in ticks (`< length_ticks`).
+    pub offset_ticks: u64,
+    /// Delta-timed clip events.
+    pub events: Vec<MidiEvent>,
+}
+
+/// One DAW mixer/arrangement track.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DawTrack {
+    /// Non-empty, project-unique track name.
+    pub name: String,
+    /// MIDI channel (`0..=15`) used for track-level CC7/CC10 export.
+    pub channel: u8,
+    /// Linear mixer gain (`0..=4`).
+    pub gain: f64,
+    /// Stereo mixer pan (`-1..=1`, constant-power law).
+    pub pan: f64,
+    /// Muted tracks are omitted from arrangement export and rendering.
+    pub muted: bool,
+    /// If any track is soloed, only non-muted soloed tracks are audible.
+    pub solo: bool,
+    /// Clips in deterministic track order.
+    pub clips: Vec<DawClip>,
+}
+
+/// Deterministic DAW project / arrangement model.
+///
+/// Arrangement semantics:
+/// * The project timeline length is the maximum `clip.start_tick + repeat *
+///   length_ticks` over all clips (including muted tracks), extended by the
+///   last tempo-change tick when it lies beyond the last clip.
+/// * Audibility: a track is audible when it is not muted and either no track is
+///   soloed or this track is soloed.
+/// * [`DawProject::to_midi_file`] emits SMF format 1: a dedicated tempo track
+///   (`TrackName` "Tempo Map", tempo meta events, EOT at project end) followed
+///   by one track per audible DAW track. Track name meta, CC7
+///   (`min(gain, 1) * 127`), and CC10 (constant-power pan mapped to `0..=127`)
+///   are emitted at tick 0 before clip events; clip events can override them.
+///   Muted/non-soloed tracks are omitted. Because SMF CC7 cannot represent
+///   gain above 1.0, gains `> 1` are clamped in SMF export; exact gain up to 4
+///   is applied by [`DawProject::render_to_pcm`].
+/// * [`DawProject::render_to_pcm`] synthesizes each audible DAW track with the
+///   existing offline MIDI synthesizer (independent channel state per track,
+///   so tracks sharing a MIDI channel do not interfere), then mixes tracks with
+///   their exact linear gain and constant-power pan, applies the effective
+///   master gain (`project.master_gain * options.master_gain`) once, and
+///   soft-clips the final sum with `tanh` into `[-1, 1]`.
+/// * An empty project (zero tracks) is rejected with [`DawError::EmptyProject`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DawProject {
+    /// Non-empty project name.
+    pub name: String,
+    /// Ticks per quarter note (`1..=0x7FFF`).
+    pub division: u16,
+    /// Initial tempo at tick 0 in BPM.
+    pub initial_bpm: f64,
+    /// Tempo changes after tick 0.
+    pub tempo_changes: Vec<DawTempoChange>,
+    /// Tracks in deterministic arrangement order.
+    pub tracks: Vec<DawTrack>,
+    /// Linear master bus gain (`0..=4`).
+    pub master_gain: f64,
+}
+
+fn validate_daw_name(name: &str, context: &str) -> Result<(), DawError> {
+    if name.trim().is_empty() {
+        return Err(DawError::InvalidName {
+            context: context.to_owned(),
+            reason: "имя не должно быть пустым",
+        });
+    }
+    if name.len() > MAX_DAW_NAME_BYTES {
+        return Err(DawError::InvalidName {
+            context: context.to_owned(),
+            reason: "имя превышает лимит длины",
+        });
+    }
+    if name.chars().any(char::is_control) {
+        return Err(DawError::InvalidName {
+            context: context.to_owned(),
+            reason: "имя содержит управляющие символы",
+        });
+    }
+    Ok(())
+}
+
+fn bpm_to_micros(bpm: f64) -> Result<u32, DawError> {
+    if !(MIN_DAW_BPM..=MAX_DAW_BPM).contains(&bpm) {
+        return Err(DawError::InvalidBpm(bpm));
+    }
+    let micros = (60_000_000.0 / bpm).round();
+    if !(1.0..=16_777_215.0).contains(&micros) {
+        return Err(DawError::InvalidBpm(bpm));
+    }
+    Ok(micros as u32)
+}
+
+fn micros_to_bpm(micros: u32) -> Result<f64, DawError> {
+    if micros == 0 {
+        return Err(DawError::InvalidBpm(0.0));
+    }
+    let bpm = 60_000_000.0 / f64::from(micros);
+    if !(MIN_DAW_BPM..=MAX_DAW_BPM).contains(&bpm) {
+        return Err(DawError::InvalidBpm(bpm));
+    }
+    Ok(bpm)
+}
+
+fn is_known_meta_type(meta_type: u8) -> bool {
+    matches!(
+        meta_type,
+        0x2F | 0x51 | 0x58 | 0x59 | 0x03 | 0x01 | 0x02 | 0x04..=0x09
+    )
+}
+
+fn daw_channel_message_error(message: MidiMessage) -> Option<&'static str> {
+    match message {
+        MidiMessage::NoteOff {
+            channel,
+            key,
+            velocity,
+        } => {
+            if channel > 15 {
+                return Some("MIDI-канал вне диапазона 0..=15");
+            }
+            if key > 127 || velocity > 127 {
+                return Some("key/velocity вне диапазона 0..=127");
+            }
+        }
+        MidiMessage::NoteOn {
+            channel,
+            key,
+            velocity,
+        } => {
+            if channel > 15 {
+                return Some("MIDI-канал вне диапазона 0..=15");
+            }
+            if key > 127 {
+                return Some("key вне диапазона 0..=127");
+            }
+            if velocity == 0 || velocity > 127 {
+                return Some("velocity NoteOn должна быть в диапазоне 1..=127");
+            }
+        }
+        MidiMessage::PolyPressure {
+            channel,
+            key,
+            pressure,
+        } => {
+            if channel > 15 {
+                return Some("MIDI-канал вне диапазона 0..=15");
+            }
+            if key > 127 || pressure > 127 {
+                return Some("key/pressure вне диапазона 0..=127");
+            }
+        }
+        MidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        } => {
+            if channel > 15 {
+                return Some("MIDI-канал вне диапазона 0..=15");
+            }
+            if controller > 127 || value > 127 {
+                return Some("controller/value вне диапазона 0..=127");
+            }
+        }
+        MidiMessage::ProgramChange { channel, program } => {
+            if channel > 15 {
+                return Some("MIDI-канал вне диапазона 0..=15");
+            }
+            if program > 127 {
+                return Some("program вне диапазона 0..=127");
+            }
+        }
+        MidiMessage::ChannelPressure { channel, pressure } => {
+            if channel > 15 {
+                return Some("MIDI-канал вне диапазона 0..=15");
+            }
+            if pressure > 127 {
+                return Some("pressure вне диапазона 0..=127");
+            }
+        }
+        MidiMessage::PitchBend { channel, value } => {
+            if channel > 15 {
+                return Some("MIDI-канал вне диапазона 0..=15");
+            }
+            if value > PITCH_BEND_MAX {
+                return Some("pitch bend вне диапазона 0..=16383");
+            }
+        }
+    }
+    None
+}
+
+fn daw_meta_event_error(meta: &MidiMeta) -> Option<&'static str> {
+    match meta {
+        MidiMeta::Tempo { .. } => {
+            Some("темповые события в клипе запрещены; используйте tempo_changes проекта")
+        }
+        MidiMeta::TimeSignature {
+            numerator,
+            denominator_pow2,
+            ..
+        } => {
+            if *numerator == 0 || *denominator_pow2 > 15 {
+                Some("некорректный размер такта")
+            } else {
+                None
+            }
+        }
+        MidiMeta::KeySignature { sharps_flats, .. } => {
+            if *sharps_flats < -7 || *sharps_flats > 7 {
+                Some("тональность вне диапазона -7..=7")
+            } else {
+                None
+            }
+        }
+        MidiMeta::TrackName(text) => {
+            if text.len() > MAX_EVENT_DATA_BYTES {
+                Some("длина имени трека превышает лимит")
+            } else {
+                None
+            }
+        }
+        MidiMeta::Text { text, .. } => {
+            if text.len() > MAX_EVENT_DATA_BYTES {
+                Some("длина текста превышает лимит")
+            } else {
+                None
+            }
+        }
+        MidiMeta::EndOfTrack => None,
+        MidiMeta::Unknown { meta_type, data } => {
+            if is_known_meta_type(*meta_type) {
+                Some("Unknown содержит известный тип мета-события")
+            } else if data.len() > MAX_EVENT_DATA_BYTES {
+                Some("длина данных мета-события превышает лимит")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn validate_daw_event(
+    event: &MidiEvent,
+    track: usize,
+    clip: usize,
+    event_index: usize,
+) -> Result<(), DawError> {
+    let error = |reason: &'static str| DawError::InvalidEvent {
+        track,
+        clip,
+        event: event_index,
+        reason,
+    };
+    match &event.kind {
+        MidiEventKind::Channel(message) => {
+            if let Some(reason) = daw_channel_message_error(*message) {
+                return Err(error(reason));
+            }
+        }
+        MidiEventKind::Meta(meta) => {
+            if let Some(reason) = daw_meta_event_error(meta) {
+                return Err(error(reason));
+            }
+        }
+        MidiEventKind::SysEx { data } => {
+            if data.len() > MAX_EVENT_DATA_BYTES {
+                return Err(error("длина SysEx превышает лимит"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_daw_track_header<'a>(
+    track: &'a DawTrack,
+    track_index: usize,
+    track_names: &mut BTreeSet<&'a str>,
+) -> Result<(), DawError> {
+    validate_daw_name(&track.name, &format!("tracks[{track_index}].name"))?;
+    if !track_names.insert(track.name.as_str()) {
+        return Err(DawError::DuplicateTrackName(track.name.clone()));
+    }
+    if track.channel > 15 {
+        return Err(DawError::InvalidChannel(track.channel));
+    }
+    if !track.gain.is_finite() || track.gain < 0.0 || track.gain > MAX_DAW_TRACK_GAIN {
+        return Err(DawError::InvalidGain(track.gain));
+    }
+    if !track.pan.is_finite() || !(-1.0..=1.0).contains(&track.pan) {
+        return Err(DawError::InvalidPan(track.pan));
+    }
+    if track.clips.len() > MAX_DAW_CLIPS_PER_TRACK {
+        return Err(DawError::LimitExceeded {
+            kind: "число клипов на треке",
+            limit: MAX_DAW_CLIPS_PER_TRACK,
+            found: track.clips.len(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_daw_clip_placement<'a>(
+    clip: &'a DawClip,
+    track_index: usize,
+    clip_index: usize,
+    clip_names: &mut BTreeSet<&'a str>,
+) -> Result<(u64, u64), DawError> {
+    if let Some(name) = clip.name.as_deref() {
+        validate_daw_name(
+            name,
+            &format!("tracks[{track_index}].clips[{clip_index}].name"),
+        )?;
+        if !clip_names.insert(name) {
+            return Err(DawError::DuplicateClipName {
+                track: track_index,
+                name: name.to_owned(),
+            });
+        }
+    }
+    if clip.repeat == 0 || clip.repeat > MAX_DAW_CLIP_REPEAT {
+        return Err(DawError::InvalidClip {
+            track: track_index,
+            clip: clip_index,
+            reason: "repeat вне диапазона 1..=MAX_DAW_CLIP_REPEAT",
+        });
+    }
+    if clip.length_ticks == 0 || clip.length_ticks > MAX_DAW_TICK {
+        return Err(DawError::InvalidClip {
+            track: track_index,
+            clip: clip_index,
+            reason: "length_ticks вне диапазона 1..=MAX_DAW_TICK",
+        });
+    }
+    if clip.offset_ticks >= clip.length_ticks {
+        return Err(DawError::InvalidClip {
+            track: track_index,
+            clip: clip_index,
+            reason: "offset_ticks должен быть меньше length_ticks",
+        });
+    }
+    if clip.start_tick > MAX_DAW_TICK {
+        return Err(DawError::InvalidClip {
+            track: track_index,
+            clip: clip_index,
+            reason: "start_tick вне диапазона",
+        });
+    }
+    let window_end = clip
+        .offset_ticks
+        .checked_add(clip.length_ticks)
+        .ok_or(DawError::TickOverflow)?;
+    if window_end > MAX_DAW_TICK {
+        return Err(DawError::TickOverflow);
+    }
+    let repeat_ticks = u64::from(clip.repeat)
+        .checked_mul(clip.length_ticks)
+        .ok_or(DawError::TickOverflow)?;
+    let clip_end = clip
+        .start_tick
+        .checked_add(repeat_ticks)
+        .ok_or(DawError::TickOverflow)?;
+    if clip_end > MAX_DAW_TICK {
+        return Err(DawError::TickOverflow);
+    }
+    Ok((window_end, clip_end))
+}
+
+fn validate_daw_clip_events(
+    clip: &DawClip,
+    track_index: usize,
+    clip_index: usize,
+    window_end: u64,
+) -> Result<usize, DawError> {
+    if clip.events.len() > MAX_DAW_EVENTS_PER_CLIP {
+        return Err(DawError::LimitExceeded {
+            kind: "события клипа",
+            limit: MAX_DAW_EVENTS_PER_CLIP,
+            found: clip.events.len(),
+        });
+    }
+    let mut abs_tick = 0_u64;
+    let mut included = 0_usize;
+    for (event_index, event) in clip.events.iter().enumerate() {
+        validate_daw_event(event, track_index, clip_index, event_index)?;
+        abs_tick = abs_tick
+            .checked_add(u64::from(event.delta_ticks))
+            .ok_or(DawError::TickOverflow)?;
+        if abs_tick > window_end {
+            return Err(DawError::InvalidClip {
+                track: track_index,
+                clip: clip_index,
+                reason: "событие выходит за пределы окна клипа",
+            });
+        }
+        if abs_tick >= clip.offset_ticks
+            && !matches!(event.kind, MidiEventKind::Meta(MidiMeta::EndOfTrack))
+        {
+            included = included.checked_add(1).ok_or(DawError::TickOverflow)?;
+        }
+    }
+    Ok(included)
+}
+
+impl DawProject {
+    /// Validate all project invariants, ranges, names, event contents, and
+    /// flattened event-count limits.
+    ///
+    /// This method is transactional and side-effect free. It rejects an empty
+    /// project, invalid division/BPM/gain/pan/channel values, duplicate or
+    /// malformed names, clip tick overflow, events outside the clip window,
+    /// tempo meta events inside clips, invalid MIDI message ranges, and
+    /// arrangements whose repeat expansion would exceed SMF event limits.
+    pub fn validate(&self) -> Result<(), DawError> {
+        validate_daw_name(&self.name, "project.name")?;
+        if self.division == 0 || self.division & 0x8000 != 0 {
+            return Err(DawError::InvalidDivision(self.division));
+        }
+        bpm_to_micros(self.initial_bpm)?;
+        if !(0.0..=MAX_DAW_MASTER_GAIN).contains(&self.master_gain) {
+            return Err(DawError::InvalidGain(self.master_gain));
+        }
+        if self.tracks.is_empty() {
+            return Err(DawError::EmptyProject);
+        }
+        if self.tracks.len() > MAX_DAW_TRACKS {
+            return Err(DawError::LimitExceeded {
+                kind: "число треков",
+                limit: MAX_DAW_TRACKS,
+                found: self.tracks.len(),
+            });
+        }
+        if self.tempo_changes.len() > MAX_DAW_TEMPO_CHANGES {
+            return Err(DawError::LimitExceeded {
+                kind: "число изменений темпа",
+                limit: MAX_DAW_TEMPO_CHANGES,
+                found: self.tempo_changes.len(),
+            });
+        }
+        let mut total_ticks = 0_u64;
+        let per_track_expanded = self.validate_tracks(&mut total_ticks)?;
+        self.validate_tempo_changes(&mut total_ticks)?;
+        self.validate_event_totals(&per_track_expanded)?;
+        if total_ticks > MAX_DAW_TICK {
+            return Err(DawError::TickOverflow);
+        }
+        Ok(())
+    }
+
+    fn validate_tracks(&self, total_ticks: &mut u64) -> Result<Vec<usize>, DawError> {
+        let mut per_track_expanded = Vec::with_capacity(self.tracks.len());
+        let mut track_names: BTreeSet<&str> = BTreeSet::new();
+        for (track_index, track) in self.tracks.iter().enumerate() {
+            validate_daw_track_header(track, track_index, &mut track_names)?;
+            let mut clip_names: BTreeSet<&str> = BTreeSet::new();
+            let mut track_expanded = 0_usize;
+            for (clip_index, clip) in track.clips.iter().enumerate() {
+                let (window_end, clip_end) =
+                    validate_daw_clip_placement(clip, track_index, clip_index, &mut clip_names)?;
+                if clip_end > *total_ticks {
+                    *total_ticks = clip_end;
+                }
+                let included = validate_daw_clip_events(clip, track_index, clip_index, window_end)?;
+                let expanded = included
+                    .checked_mul(clip.repeat as usize)
+                    .ok_or(DawError::TickOverflow)?;
+                let with_overhead = expanded.checked_add(4).ok_or(DawError::TickOverflow)?;
+                if with_overhead > MAX_EVENTS_PER_TRACK {
+                    return Err(DawError::LimitExceeded {
+                        kind: "события трека после repeat",
+                        limit: MAX_EVENTS_PER_TRACK,
+                        found: with_overhead,
+                    });
+                }
+                track_expanded = track_expanded
+                    .checked_add(expanded)
+                    .ok_or(DawError::TickOverflow)?;
+                if track_expanded
+                    .checked_add(4)
+                    .ok_or(DawError::TickOverflow)?
+                    > MAX_EVENTS_PER_TRACK
+                {
+                    return Err(DawError::LimitExceeded {
+                        kind: "события трека после repeat",
+                        limit: MAX_EVENTS_PER_TRACK,
+                        found: track_expanded.saturating_add(4),
+                    });
+                }
+            }
+            per_track_expanded.push(track_expanded);
+        }
+        Ok(per_track_expanded)
+    }
+
+    fn validate_tempo_changes(&self, total_ticks: &mut u64) -> Result<(), DawError> {
+        for (index, change) in self.tempo_changes.iter().enumerate() {
+            if change.tick == 0 || change.tick > MAX_DAW_TICK {
+                return Err(DawError::InvalidTempoChange {
+                    index,
+                    reason: "tick должен быть в диапазоне 1..=MAX_DAW_TICK",
+                });
+            }
+            if index > 0 && change.tick <= self.tempo_changes[index - 1].tick {
+                return Err(DawError::InvalidTempoChange {
+                    index,
+                    reason: "тики изменений темпа должны строго возрастать",
+                });
+            }
+            bpm_to_micros(change.bpm)?;
+            if change.tick > *total_ticks {
+                *total_ticks = change.tick;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_event_totals(&self, per_track_expanded: &[usize]) -> Result<(), DawError> {
+        let tempo_track_events = self
+            .tempo_changes
+            .len()
+            .checked_add(3)
+            .ok_or(DawError::TickOverflow)?;
+        if tempo_track_events > MAX_EVENTS_PER_TRACK {
+            return Err(DawError::LimitExceeded {
+                kind: "события темпового трека",
+                limit: MAX_EVENTS_PER_TRACK,
+                found: tempo_track_events,
+            });
+        }
+        let mut total_events = tempo_track_events;
+        for expanded in per_track_expanded {
+            total_events = total_events
+                .checked_add(expanded.checked_add(4).ok_or(DawError::TickOverflow)?)
+                .ok_or(DawError::TickOverflow)?;
+            if total_events > MAX_TOTAL_EVENTS {
+                return Err(DawError::LimitExceeded {
+                    kind: "суммарные события проекта",
+                    limit: MAX_TOTAL_EVENTS,
+                    found: total_events,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic SMF writer (additive, used by DAW export tests)
+// ---------------------------------------------------------------------------
+
+fn push_vlq(out: &mut Vec<u8>, value: u32) -> Result<(), MidiError> {
+    if value > MAX_DAW_TICK as u32 {
+        return Err(MidiError::LimitExceeded);
+    }
+    let mut buffer = [0_u8; 4];
+    buffer[3] = (value & 0x7F) as u8;
+    let mut remaining = value >> 7;
+    let mut index = 3_usize;
+    while remaining > 0 {
+        index -= 1;
+        buffer[index] = ((remaining & 0x7F) as u8) | 0x80;
+        remaining >>= 7;
+    }
+    out.extend_from_slice(&buffer[index..]);
+    Ok(())
+}
+
+fn push_bounded_payload(out: &mut Vec<u8>, payload: &[u8]) -> Result<(), MidiError> {
+    if payload.len() > MAX_EVENT_DATA_BYTES {
+        return Err(MidiError::LimitExceeded);
+    }
+    let length = u32::try_from(payload.len()).map_err(|_| MidiError::LimitExceeded)?;
+    push_vlq(out, length)?;
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn encode_channel_message_to_smf(message: MidiMessage, out: &mut Vec<u8>) -> Result<(), MidiError> {
+    match message {
+        MidiMessage::NoteOff {
+            channel,
+            key,
+            velocity,
+        } => {
+            if channel > 15 || key > 127 || velocity > 127 {
+                return Err(MidiError::InvalidData);
+            }
+            out.extend_from_slice(&[0x80 | channel, key, velocity]);
+        }
+        MidiMessage::NoteOn {
+            channel,
+            key,
+            velocity,
+        } => {
+            if channel > 15 || key > 127 || velocity == 0 || velocity > 127 {
+                return Err(MidiError::InvalidData);
+            }
+            out.extend_from_slice(&[0x90 | channel, key, velocity]);
+        }
+        MidiMessage::PolyPressure {
+            channel,
+            key,
+            pressure,
+        } => {
+            if channel > 15 || key > 127 || pressure > 127 {
+                return Err(MidiError::InvalidData);
+            }
+            out.extend_from_slice(&[0xA0 | channel, key, pressure]);
+        }
+        MidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        } => {
+            if channel > 15 || controller > 127 || value > 127 {
+                return Err(MidiError::InvalidData);
+            }
+            out.extend_from_slice(&[0xB0 | channel, controller, value]);
+        }
+        MidiMessage::ProgramChange { channel, program } => {
+            if channel > 15 || program > 127 {
+                return Err(MidiError::InvalidData);
+            }
+            out.extend_from_slice(&[0xC0 | channel, program]);
+        }
+        MidiMessage::ChannelPressure { channel, pressure } => {
+            if channel > 15 || pressure > 127 {
+                return Err(MidiError::InvalidData);
+            }
+            out.extend_from_slice(&[0xD0 | channel, pressure]);
+        }
+        MidiMessage::PitchBend { channel, value } => {
+            if channel > 15 || value > PITCH_BEND_MAX {
+                return Err(MidiError::InvalidData);
+            }
+            let lsb = (value & 0x7F) as u8;
+            let msb = ((value >> 7) & 0x7F) as u8;
+            out.extend_from_slice(&[0xE0 | channel, lsb, msb]);
+        }
+    }
+    Ok(())
+}
+
+fn encode_meta_to_smf(meta: &MidiMeta, out: &mut Vec<u8>) -> Result<(), MidiError> {
+    match meta {
+        MidiMeta::Tempo {
+            microseconds_per_quarter,
+        } => {
+            if *microseconds_per_quarter == 0 || *microseconds_per_quarter > 16_777_215 {
+                return Err(MidiError::InvalidMeta);
+            }
+            out.extend_from_slice(&[
+                0x51,
+                0x03,
+                ((*microseconds_per_quarter >> 16) & 0xFF) as u8,
+                ((*microseconds_per_quarter >> 8) & 0xFF) as u8,
+                (*microseconds_per_quarter & 0xFF) as u8,
+            ]);
+        }
+        MidiMeta::TimeSignature {
+            numerator,
+            denominator_pow2,
+            clocks_per_click,
+            thirty_seconds_per_quarter,
+        } => {
+            if *numerator == 0 || *denominator_pow2 > 15 {
+                return Err(MidiError::InvalidMeta);
+            }
+            out.extend_from_slice(&[
+                0x58,
+                0x04,
+                *numerator,
+                *denominator_pow2,
+                *clocks_per_click,
+                *thirty_seconds_per_quarter,
+            ]);
+        }
+        MidiMeta::KeySignature {
+            sharps_flats,
+            minor,
+        } => {
+            if !(-7..=7).contains(sharps_flats) {
+                return Err(MidiError::InvalidMeta);
+            }
+            out.extend_from_slice(&[0x59, 0x02, *sharps_flats as u8, u8::from(*minor)]);
+        }
+        MidiMeta::TrackName(text) => {
+            out.push(0x03);
+            push_bounded_payload(out, text.as_bytes())?;
+        }
+        MidiMeta::Text { kind, text } => {
+            let meta_type = match kind {
+                MetaTextKind::Text => 0x01,
+                MetaTextKind::Copyright => 0x02,
+                MetaTextKind::InstrumentName => 0x04,
+                MetaTextKind::Lyric => 0x05,
+                MetaTextKind::Marker => 0x06,
+                MetaTextKind::CuePoint => 0x07,
+                MetaTextKind::ProgramName => 0x08,
+                MetaTextKind::DeviceName => 0x09,
+            };
+            out.push(meta_type);
+            push_bounded_payload(out, text.as_bytes())?;
+        }
+        MidiMeta::EndOfTrack => out.extend_from_slice(&[0x2F, 0x00]),
+        MidiMeta::Unknown { meta_type, data } => {
+            if is_known_meta_type(*meta_type) {
+                return Err(MidiError::InvalidMeta);
+            }
+            out.push(*meta_type);
+            push_bounded_payload(out, data)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_midi_event_to_smf(event: &MidiEvent, out: &mut Vec<u8>) -> Result<(), MidiError> {
+    push_vlq(out, event.delta_ticks)?;
+    match &event.kind {
+        MidiEventKind::Channel(message) => encode_channel_message_to_smf(*message, out)?,
+        MidiEventKind::Meta(meta) => {
+            out.push(0xFF);
+            encode_meta_to_smf(meta, out)?;
+        }
+        MidiEventKind::SysEx { data } => {
+            out.push(0xF0);
+            push_bounded_payload(out, data)?;
+        }
+    }
+    Ok(())
+}
+
+impl MidiFile {
+    /// Encode this model as a canonical deterministic Standard MIDI File byte
+    /// vector (format 0 or 1, full status bytes, no running status).
+    ///
+    /// The writer validates format/track-count/division rules, per-track and
+    /// total event limits, payload lengths, channel-message ranges, and requires
+    /// every track to end with exactly one final `EndOfTrack` event (as produced
+    /// by [`MidiFile::parse`]). Output byte size is bounded by
+    /// [`MAX_MIDI_FILE_BYTES`].
+    pub fn to_smf_bytes(&self) -> Result<Vec<u8>, MidiError> {
+        if self.division & 0x8000 != 0 {
+            return Err(MidiError::UnsupportedDivision);
+        }
+        if self.division == 0 {
+            return Err(MidiError::InvalidData);
+        }
+        if self.tracks.is_empty() || self.tracks.len() > MAX_TRACKS {
+            return Err(MidiError::LimitExceeded);
+        }
+        if self.format == MidiFormat::Format0 && self.tracks.len() != 1 {
+            return Err(MidiError::InvalidHeader);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MThd");
+        out.extend_from_slice(&6_u32.to_be_bytes());
+        let format_raw: u16 = match self.format {
+            MidiFormat::Format0 => 0,
+            MidiFormat::Format1 => 1,
+        };
+        out.extend_from_slice(&format_raw.to_be_bytes());
+        let track_count = u16::try_from(self.tracks.len()).map_err(|_| MidiError::LimitExceeded)?;
+        out.extend_from_slice(&track_count.to_be_bytes());
+        out.extend_from_slice(&self.division.to_be_bytes());
+
+        let mut total_events = 0_usize;
+        for track in &self.tracks {
+            if track.events.is_empty() || track.events.len() > MAX_EVENTS_PER_TRACK {
+                return Err(MidiError::LimitExceeded);
+            }
+            total_events = total_events
+                .checked_add(track.events.len())
+                .ok_or(MidiError::LimitExceeded)?;
+            if total_events > MAX_TOTAL_EVENTS {
+                return Err(MidiError::LimitExceeded);
+            }
+            for (index, event) in track.events.iter().enumerate() {
+                let is_eot = matches!(event.kind, MidiEventKind::Meta(MidiMeta::EndOfTrack));
+                let is_last = index + 1 == track.events.len();
+                if is_eot != is_last {
+                    return Err(MidiError::InvalidChunk);
+                }
+            }
+            let mut body = Vec::new();
+            for event in &track.events {
+                encode_midi_event_to_smf(event, &mut body)?;
+                if body.len() > MAX_MIDI_FILE_BYTES {
+                    return Err(MidiError::LimitExceeded);
+                }
+            }
+            if out.len().saturating_add(8).saturating_add(body.len()) > MAX_MIDI_FILE_BYTES {
+                return Err(MidiError::LimitExceeded);
+            }
+            out.extend_from_slice(b"MTrk");
+            let body_len = u32::try_from(body.len()).map_err(|_| MidiError::LimitExceeded)?;
+            out.extend_from_slice(&body_len.to_be_bytes());
+            out.extend_from_slice(&body);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone)]
+struct FlatDawEvent {
+    tick: u64,
+    order: u64,
+    kind: MidiEventKind,
+}
+
+struct FlatDawTrack {
+    name: String,
+    channel: u8,
+    gain: f64,
+    pan: f64,
+    audible: bool,
+    events: Vec<FlatDawEvent>,
+}
+
+struct FlatDawProject {
+    division: u16,
+    tempo_events: Vec<TempoEvent>,
+    total_ticks: u64,
+    tracks: Vec<FlatDawTrack>,
+}
+
+struct AbsDawEvent {
+    tick: u64,
+    order: u64,
+    kind: MidiEventKind,
+}
+
+fn daw_gain_to_cc7(gain: f64) -> u8 {
+    (gain.clamp(0.0, 1.0) * 127.0).round().clamp(0.0, 127.0) as u8
+}
+
+fn daw_pan_to_cc10(pan: f64) -> u8 {
+    (((pan.clamp(-1.0, 1.0) + 1.0) * 0.5 * 127.0).round()) as u8
+}
+
+fn abs_events_to_midi_track(
+    mut events: Vec<AbsDawEvent>,
+    end_tick: u64,
+    name: Option<String>,
+) -> Result<MidiTrack, DawError> {
+    events.sort_by_key(|event| (event.tick, event.order));
+    let mut output = Vec::with_capacity(events.len().saturating_add(1));
+    let mut last_tick = 0_u64;
+    for event in events {
+        let delta = event
+            .tick
+            .checked_sub(last_tick)
+            .ok_or(DawError::TickOverflow)?;
+        let delta_ticks = u32::try_from(delta).map_err(|_| DawError::TickOverflow)?;
+        output.push(MidiEvent {
+            delta_ticks,
+            kind: event.kind,
+        });
+        last_tick = event.tick;
+    }
+    let eot_delta = end_tick
+        .checked_sub(last_tick)
+        .ok_or(DawError::TickOverflow)?;
+    let eot_ticks = u32::try_from(eot_delta).map_err(|_| DawError::TickOverflow)?;
+    output.push(MidiEvent {
+        delta_ticks: eot_ticks,
+        kind: MidiEventKind::Meta(MidiMeta::EndOfTrack),
+    });
+    if output.len() > MAX_EVENTS_PER_TRACK {
+        return Err(DawError::LimitExceeded {
+            kind: "события MIDI-трека",
+            limit: MAX_EVENTS_PER_TRACK,
+            found: output.len(),
+        });
+    }
+    Ok(MidiTrack {
+        events: output,
+        name,
+    })
+}
+
+fn build_daw_tempo_track(flat: &FlatDawProject) -> Result<MidiTrack, DawError> {
+    let mut events = Vec::with_capacity(flat.tempo_events.len().saturating_add(1));
+    events.push(AbsDawEvent {
+        tick: 0,
+        order: 0,
+        kind: MidiEventKind::Meta(MidiMeta::TrackName("Tempo Map".to_owned())),
+    });
+    for (index, tempo) in flat.tempo_events.iter().enumerate() {
+        events.push(AbsDawEvent {
+            tick: tempo.tick,
+            order: 1_u64
+                .checked_add(index as u64)
+                .ok_or(DawError::TickOverflow)?,
+            kind: MidiEventKind::Meta(MidiMeta::Tempo {
+                microseconds_per_quarter: tempo.microseconds_per_quarter,
+            }),
+        });
+    }
+    abs_events_to_midi_track(events, flat.total_ticks, Some("Tempo Map".to_owned()))
+}
+
+fn build_daw_flat_midi_track(
+    flat: &FlatDawProject,
+    track: &FlatDawTrack,
+    include_mixer_controls: bool,
+) -> Result<MidiTrack, DawError> {
+    let mut events = Vec::with_capacity(track.events.len().saturating_add(4));
+    events.push(AbsDawEvent {
+        tick: 0,
+        order: 0,
+        kind: MidiEventKind::Meta(MidiMeta::TrackName(track.name.clone())),
+    });
+    let order_base = if include_mixer_controls {
+        events.push(AbsDawEvent {
+            tick: 0,
+            order: 1,
+            kind: MidiEventKind::Channel(MidiMessage::ControlChange {
+                channel: track.channel,
+                controller: 7,
+                value: daw_gain_to_cc7(track.gain),
+            }),
+        });
+        events.push(AbsDawEvent {
+            tick: 0,
+            order: 2,
+            kind: MidiEventKind::Channel(MidiMessage::ControlChange {
+                channel: track.channel,
+                controller: 10,
+                value: daw_pan_to_cc10(track.pan),
+            }),
+        });
+        3_u64
+    } else {
+        1_u64
+    };
+    for event in &track.events {
+        events.push(AbsDawEvent {
+            tick: event.tick,
+            order: order_base
+                .checked_add(event.order)
+                .ok_or(DawError::TickOverflow)?,
+            kind: event.kind.clone(),
+        });
+    }
+    abs_events_to_midi_track(events, flat.total_ticks, Some(track.name.clone()))
+}
+
+impl DawProject {
+    fn flatten_validated(&self) -> Result<FlatDawProject, DawError> {
+        let mut tempo_events = Vec::with_capacity(self.tempo_changes.len().saturating_add(1));
+        tempo_events.push(TempoEvent {
+            tick: 0,
+            microseconds_per_quarter: bpm_to_micros(self.initial_bpm)?,
+        });
+        for change in &self.tempo_changes {
+            tempo_events.push(TempoEvent {
+                tick: change.tick,
+                microseconds_per_quarter: bpm_to_micros(change.bpm)?,
+            });
+        }
+        let mut total_ticks = 0_u64;
+        let any_solo = self.tracks.iter().any(|track| track.solo);
+        let mut flat_tracks = Vec::with_capacity(self.tracks.len());
+        for track in &self.tracks {
+            let mut events: Vec<FlatDawEvent> = Vec::new();
+            let mut order = 0_u64;
+            for clip in &track.clips {
+                let repeat_ticks = u64::from(clip.repeat)
+                    .checked_mul(clip.length_ticks)
+                    .ok_or(DawError::TickOverflow)?;
+                let clip_end = clip
+                    .start_tick
+                    .checked_add(repeat_ticks)
+                    .ok_or(DawError::TickOverflow)?;
+                if clip_end > total_ticks {
+                    total_ticks = clip_end;
+                }
+                let mut included: Vec<(u64, usize)> = Vec::new();
+                let mut abs_tick = 0_u64;
+                for (event_index, event) in clip.events.iter().enumerate() {
+                    abs_tick = abs_tick
+                        .checked_add(u64::from(event.delta_ticks))
+                        .ok_or(DawError::TickOverflow)?;
+                    if abs_tick < clip.offset_ticks {
+                        continue;
+                    }
+                    if matches!(event.kind, MidiEventKind::Meta(MidiMeta::EndOfTrack)) {
+                        continue;
+                    }
+                    included.push((abs_tick - clip.offset_ticks, event_index));
+                }
+                for pass in 0..clip.repeat {
+                    let pass_offset = u64::from(pass)
+                        .checked_mul(clip.length_ticks)
+                        .ok_or(DawError::TickOverflow)?;
+                    let base_tick = clip
+                        .start_tick
+                        .checked_add(pass_offset)
+                        .ok_or(DawError::TickOverflow)?;
+                    for &(relative_tick, event_index) in &included {
+                        let tick = base_tick
+                            .checked_add(relative_tick)
+                            .ok_or(DawError::TickOverflow)?;
+                        order = order.checked_add(1).ok_or(DawError::TickOverflow)?;
+                        let event = clip.events.get(event_index).ok_or(DawError::TickOverflow)?;
+                        events.push(FlatDawEvent {
+                            tick,
+                            order,
+                            kind: event.kind.clone(),
+                        });
+                    }
+                }
+            }
+            events.sort_by_key(|event| (event.tick, event.order));
+            let audible = !track.muted && (!any_solo || track.solo);
+            flat_tracks.push(FlatDawTrack {
+                name: track.name.clone(),
+                channel: track.channel,
+                gain: track.gain,
+                pan: track.pan,
+                audible,
+                events,
+            });
+        }
+        if let Some(last_tempo) = tempo_events.last() {
+            if last_tempo.tick > total_ticks {
+                total_ticks = last_tempo.tick;
+            }
+        }
+        if total_ticks > MAX_DAW_TICK {
+            return Err(DawError::TickOverflow);
+        }
+        Ok(FlatDawProject {
+            division: self.division,
+            tempo_events,
+            total_ticks,
+            tracks: flat_tracks,
+        })
+    }
+
+    /// Flatten the arrangement into a deterministic SMF format-1 [`MidiFile`].
+    ///
+    /// Track 0 is the tempo track (`TrackName` "Tempo Map", tempo meta events,
+    /// EOT at project end). Every audible track follows in project order, with
+    /// `TrackName`, initial CC7 (`min(gain, 1) * 127`), initial CC10
+    /// (constant-power pan in `0..=127`), and its flattened clip events sorted
+    /// by `(absolute_tick, clip_index, pass_index, event_index)`.
+    ///
+    /// Events at equal ticks keep deterministic order; `EndOfTrack` meta events
+    /// inside clips are not copied; each output track ends with exactly one EOT.
+    /// Muted tracks and, when any track is soloed, non-soloed tracks are
+    /// omitted. The result is validated by [`MidiFile::to_smf_bytes`] when
+    /// serialized.
+    pub fn to_midi_file(&self) -> Result<MidiFile, DawError> {
+        self.validate()?;
+        let flat = self.flatten_validated()?;
+        let tempo_track = build_daw_tempo_track(&flat)?;
+        let mut tracks = Vec::with_capacity(flat.tracks.len().saturating_add(1));
+        tracks.push(tempo_track);
+        for track in &flat.tracks {
+            if !track.audible {
+                continue;
+            }
+            tracks.push(build_daw_flat_midi_track(&flat, track, true)?);
+        }
+        if tracks.len() > MAX_TRACKS {
+            return Err(DawError::LimitExceeded {
+                kind: "число MIDI-треков",
+                limit: MAX_TRACKS,
+                found: tracks.len(),
+            });
+        }
+        let file = MidiFile {
+            format: MidiFormat::Format1,
+            division: flat.division,
+            tracks,
+        };
+        // Force flattening/tempo-map validation up front so callers receive a
+        // typed error before serializing bytes.
+        let _ = file.tempo_map()?;
+        Ok(file)
+    }
+
+    /// Render the DAW arrangement into deterministic interleaved PCM.
+    ///
+    /// Each audible track is synthesized independently with the existing
+    /// offline MIDI synthesizer (its own 16-channel state; clip CC7/CC10 and
+    /// pitch bend work as in [`render_midi_to_pcm`]), then mixed with exact
+    /// linear `track.gain` and constant-power `track.pan` (stereo only),
+    /// multiplied once by `project.master_gain * options.master_gain`, and
+    /// soft-clipped with `tanh`. Muted tracks are skipped; if any track is
+    /// soloed, non-soloed tracks are skipped. A project whose audible tracks
+    /// are silent renders silence whose length follows the project timeline
+    /// and the release tail of audible notes.
+    ///
+    /// All render limits (`max_duration_seconds`, `max_samples`, MIDI buffer
+    /// ceilings, [`MAX_SYNTH_VOICES`] globally across tracks,
+    /// [`MAX_RENDER_NOTES`]) are checked before allocating the output buffer.
+    pub fn render_to_pcm(&self, options: &MidiRenderOptions) -> Result<PcmRender, DawError> {
+        self.validate()?;
+        validate_render_options(options)?;
+        let effective_master = self.master_gain * options.master_gain;
+        if !(0.0..=MAX_SYNTH_MASTER_GAIN).contains(&effective_master) {
+            return Err(DawError::MasterGainOverflow(effective_master));
+        }
+        let flat = self.flatten_validated()?;
+        let tempo_track = build_daw_tempo_track(&flat)?;
+        let tempo_map = TempoMap::from_events(u32::from(flat.division), &flat.tempo_events)?;
+        let timeline_end = tempo_map.ticks_to_seconds(flat.total_ticks)?;
+        let mut inputs: Vec<DawTrackRenderInput> = Vec::new();
+        for track in &flat.tracks {
+            if track.audible {
+                inputs.push(build_daw_render_input(&flat, &tempo_track, track)?);
+            }
+        }
+        let (frames, pass_duration) = compute_daw_render_frames(options, timeline_end, &inputs)?;
+
+        let base_note_sum = inputs.iter().try_fold(0_usize, |acc, input| {
+            acc.checked_add(input.base_notes.len())
+                .ok_or(MidiAudioError::LimitExceeded)
+        })?;
+        let total_notes = base_note_sum
+            .checked_mul(options.loop_count as usize)
+            .ok_or(MidiAudioError::LimitExceeded)?;
+        if total_notes > MAX_RENDER_NOTES {
+            return Err(MidiAudioError::LimitExceeded.into());
+        }
+
+        let mut scheduled: Vec<DawScheduledTrack> = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let (mut notes, mut controls) =
+                build_render_schedule(&input.timeline, &input.base_notes, options, pass_duration)?;
+            notes.sort_by_key(|note| note.start_frame);
+            controls.sort_by_key(|event| event.frame);
+            scheduled.push(DawScheduledTrack {
+                notes,
+                controls,
+                gain: input.gain,
+                pan_left: input.pan_left,
+                pan_right: input.pan_right,
+            });
+        }
+        validate_daw_voice_limit(&scheduled, frames)?;
+        let (samples, max_peak) =
+            render_daw_samples(frames, &scheduled, options, effective_master)?;
+        let duration_seconds = if frames == 0 {
+            0.0
+        } else {
+            frames as f64 / f64::from(options.sample_rate)
+        };
+        Ok(PcmRender {
+            sample_rate: options.sample_rate,
+            channels: options.channels,
+            samples,
+            duration_seconds,
+            max_peak: max_peak as f32,
+            note_count: total_notes,
+        })
+    }
+
+    /// Render the project and write it as a WAV file through the existing
+    /// [`PcmRender::write_wav`] / [`AudioAsset::save_wav`] path.
+    ///
+    /// Rendering errors and all size/sample limits are returned as typed
+    /// [`DawError`] values; the file is written only after a complete render.
+    pub fn write_wav(
+        &self,
+        path: impl AsRef<Path>,
+        options: &MidiRenderOptions,
+    ) -> Result<(), DawError> {
+        let render = self.render_to_pcm(options)?;
+        render.write_wav(path).map_err(DawError::Audio)
+    }
+}
+
+fn build_daw_render_input(
+    flat: &FlatDawProject,
+    tempo_track: &MidiTrack,
+    track: &FlatDawTrack,
+) -> Result<DawTrackRenderInput, DawError> {
+    let track_midi = build_daw_flat_midi_track(flat, track, false)?;
+    let file = MidiFile {
+        format: MidiFormat::Format1,
+        division: flat.division,
+        tracks: vec![tempo_track.clone(), track_midi],
+    };
+    let timeline = MidiTimeline::from_file(&file)?;
+    let (base_notes, max_note_end, has_sounding) = build_base_notes(&file, timeline.tempo_map())?;
+    let (pan_left, pan_right) = if track.pan <= -1.0 {
+        (1.0, 0.0)
+    } else if track.pan >= 1.0 {
+        (0.0, 1.0)
+    } else {
+        let angle = (track.pan + 1.0) * std::f64::consts::FRAC_PI_4;
+        (angle.cos(), angle.sin())
+    };
+    Ok(DawTrackRenderInput {
+        gain: track.gain,
+        pan_left,
+        pan_right,
+        timeline,
+        base_notes,
+        max_note_end,
+        has_sounding,
+    })
+}
+
+fn compute_daw_render_frames(
+    options: &MidiRenderOptions,
+    timeline_end: f64,
+    inputs: &[DawTrackRenderInput],
+) -> Result<(usize, f64), DawError> {
+    let mut pass_duration = timeline_end;
+    if !pass_duration.is_finite() || pass_duration < 0.0 {
+        return Err(MidiAudioError::LimitExceeded.into());
+    }
+    for input in inputs {
+        if input.has_sounding {
+            let last_note_end = input.max_note_end + options.synth.release_seconds;
+            if !last_note_end.is_finite() || last_note_end < 0.0 {
+                return Err(MidiAudioError::LimitExceeded.into());
+            }
+            if last_note_end > pass_duration {
+                pass_duration = last_note_end;
+            }
+        }
+    }
+    let total_duration =
+        options.start_offset_seconds + pass_duration * f64::from(options.loop_count);
+    if !total_duration.is_finite()
+        || total_duration < 0.0
+        || total_duration > options.max_duration_seconds
+        || total_duration > MAX_RENDER_DURATION_SECONDS
+    {
+        return Err(MidiAudioError::LimitExceeded.into());
+    }
+    let frames_float = (total_duration * f64::from(options.sample_rate)).ceil();
+    if !frames_float.is_finite() || frames_float < 0.0 || frames_float > usize::MAX as f64 {
+        return Err(MidiAudioError::LimitExceeded.into());
+    }
+    let frames = frames_float as usize;
+    let total_samples = frames
+        .checked_mul(usize::from(options.channels))
+        .ok_or(MidiAudioError::LimitExceeded)?;
+    if frames > crate::audio::MAX_BUFFER_FRAMES
+        || total_samples > crate::audio::MAX_BUFFER_SAMPLES
+        || total_samples > options.max_samples
+    {
+        return Err(MidiAudioError::LimitExceeded.into());
+    }
+    Ok((frames, pass_duration))
+}
+
+struct DawTrackRenderInput {
+    gain: f64,
+    pan_left: f64,
+    pan_right: f64,
+    timeline: MidiTimeline,
+    base_notes: Vec<BaseNote>,
+    max_note_end: f64,
+    has_sounding: bool,
+}
+
+struct DawScheduledTrack {
+    notes: Vec<RenderNote>,
+    controls: Vec<ControlEvent>,
+    gain: f64,
+    pan_left: f64,
+    pan_right: f64,
+}
+
+struct DawTrackVoiceState {
+    channel_states: [ChannelState; 16],
+    voices: Vec<Voice>,
+    control_index: usize,
+    note_index: usize,
+}
+
+fn validate_daw_voice_limit(
+    schedules: &[DawScheduledTrack],
+    frames: usize,
+) -> Result<(), MidiAudioError> {
+    let total_notes = schedules
+        .iter()
+        .try_fold(0_usize, |acc, track| acc.checked_add(track.notes.len()))
+        .ok_or(MidiAudioError::LimitExceeded)?;
+    let capacity = total_notes
+        .checked_mul(2)
+        .ok_or(MidiAudioError::LimitExceeded)?;
+    let mut sweep: Vec<(usize, i8)> = Vec::with_capacity(capacity);
+    for track in schedules {
+        for note in &track.notes {
+            if note.gate_seconds <= 0.0 || note.span_frames == 0 || note.start_frame >= frames {
+                continue;
+            }
+            let end_frame = note
+                .start_frame
+                .checked_add(note.span_frames)
+                .ok_or(MidiAudioError::LimitExceeded)?;
+            sweep.push((note.start_frame, 1));
+            sweep.push((end_frame, -1));
+        }
+    }
+    sweep.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    let mut active = 0_i32;
+    for (_, delta) in sweep {
+        active += i32::from(delta);
+        if active > MAX_SYNTH_VOICES as i32 {
+            return Err(MidiAudioError::LimitExceeded);
+        }
+    }
+    Ok(())
+}
+
+fn render_daw_samples(
+    frames: usize,
+    schedules: &[DawScheduledTrack],
+    options: &MidiRenderOptions,
+    effective_master: f64,
+) -> Result<(Vec<f32>, f64), MidiAudioError> {
+    let channels_usize = usize::from(options.channels);
+    let total_samples = frames
+        .checked_mul(channels_usize)
+        .ok_or(MidiAudioError::LimitExceeded)?;
+    let mut samples = vec![0.0_f32; total_samples];
+    let synth = options.synth;
+    let stereo = options.channels == 2;
+    let inv_sample_rate = 1.0 / f64::from(options.sample_rate);
+    let max_frequency = f64::from(options.sample_rate) * 0.49;
+    let mut states: Vec<DawTrackVoiceState> = schedules
+        .iter()
+        .map(|_| DawTrackVoiceState {
+            channel_states: [ChannelState::new(); 16],
+            voices: Vec::with_capacity(MAX_SYNTH_VOICES),
+            control_index: 0,
+            note_index: 0,
+        })
+        .collect();
+    let mut max_peak = 0.0_f64;
+    for frame in 0..frames {
+        let mut mono_sum = 0.0_f64;
+        let mut left_sum = 0.0_f64;
+        let mut right_sum = 0.0_f64;
+        for (schedule, state) in schedules.iter().zip(states.iter_mut()) {
+            apply_due_controls(
+                frame,
+                &mut state.control_index,
+                &schedule.controls,
+                &mut state.channel_states,
+                &synth,
+            );
+            spawn_due_notes(
+                frame,
+                &mut state.note_index,
+                &schedule.notes,
+                &mut state.voices,
+                &synth,
+            )?;
+            let (first, second) = mix_voices(
+                frame,
+                &mut state.voices,
+                &state.channel_states,
+                &synth,
+                inv_sample_rate,
+                max_frequency,
+                stereo,
+            );
+            if stereo {
+                left_sum += first * schedule.gain * schedule.pan_left;
+                right_sum += second * schedule.gain * schedule.pan_right;
+            } else {
+                mono_sum += first * schedule.gain;
+            }
+        }
+        let (out_left, out_right) = if stereo {
+            (
+                (left_sum * effective_master).tanh(),
+                (right_sum * effective_master).tanh(),
+            )
+        } else {
+            ((mono_sum * effective_master).tanh(), 0.0_f64)
+        };
+        if !out_left.is_finite() || !out_right.is_finite() {
+            return Err(MidiAudioError::NonFiniteOutput);
+        }
+        let sample_index = frame * channels_usize;
+        let left_f32 = out_left as f32;
+        let right_f32 = out_right as f32;
+        if !left_f32.is_finite() || !right_f32.is_finite() {
+            return Err(MidiAudioError::NonFiniteOutput);
+        }
+        samples[sample_index] = left_f32;
+        if stereo {
+            samples[sample_index + 1] = right_f32;
+        }
+        let peak = out_left
+            .abs()
+            .max(if stereo { out_right.abs() } else { 0.0 });
+        if peak > max_peak {
+            max_peak = peak;
+        }
+    }
+    Ok((samples, max_peak))
+}
+
+fn sanitize_import_name(raw: Option<&str>, fallback: &str) -> String {
+    let cleaned: String = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    let mut base = if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned
+    };
+    if base.len() > MAX_DAW_NAME_BYTES {
+        let mut end = MAX_DAW_NAME_BYTES;
+        while end > 0 && !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        base.truncate(end);
+        base = base.trim().to_owned();
+        if base.is_empty() {
+            fallback.clone_into(&mut base);
+        }
+    }
+    base
+}
+
+fn unique_daw_name(base: String, used: &mut BTreeSet<String>) -> String {
+    if !used.contains(&base) {
+        used.insert(base.clone());
+        return base;
+    }
+    let mut suffix = 2_u32;
+    loop {
+        let suffix_text = format!(" {suffix}");
+        let mut truncated = base.clone();
+        if truncated.len().saturating_add(suffix_text.len()) > MAX_DAW_NAME_BYTES {
+            let mut end = MAX_DAW_NAME_BYTES.saturating_sub(suffix_text.len());
+            while end > 0 && !truncated.is_char_boundary(end) {
+                end -= 1;
+            }
+            truncated.truncate(end);
+        }
+        let candidate = format!("{}{}", truncated.trim_end(), suffix_text);
+        if !used.contains(&candidate) {
+            used.insert(candidate.clone());
+            return candidate;
+        }
+        suffix = suffix.saturating_add(1);
+    }
+}
+
+fn validate_import_file(file: &MidiFile) -> Result<(), DawError> {
+    if file.division & 0x8000 != 0 {
+        return Err(DawError::Midi(MidiError::UnsupportedDivision));
+    }
+    if file.division == 0 {
+        return Err(DawError::Midi(MidiError::InvalidData));
+    }
+    if file.tracks.is_empty() || file.tracks.len() > MAX_TRACKS {
+        return Err(DawError::Midi(MidiError::LimitExceeded));
+    }
+    if file.format == MidiFormat::Format0 && file.tracks.len() != 1 {
+        return Err(DawError::Midi(MidiError::InvalidHeader));
+    }
+    let mut total_events = 0_usize;
+    for track in &file.tracks {
+        if track.events.len() > MAX_EVENTS_PER_TRACK {
+            return Err(DawError::Midi(MidiError::LimitExceeded));
+        }
+        total_events = total_events
+            .checked_add(track.events.len())
+            .ok_or(MidiError::LimitExceeded)?;
+        if total_events > MAX_TOTAL_EVENTS {
+            return Err(DawError::Midi(MidiError::LimitExceeded));
+        }
+    }
+    Ok(())
+}
+
+struct ImportedTrackEvents {
+    total_ticks: u64,
+    events: Vec<MidiEvent>,
+    source_name: Option<String>,
+    first_channel: Option<u8>,
+}
+
+fn collect_import_track_events(
+    track: &MidiTrack,
+    track_index: usize,
+) -> Result<ImportedTrackEvents, DawError> {
+    let total_ticks = track.total_ticks()?;
+    if total_ticks > MAX_DAW_TICK {
+        return Err(DawError::TickOverflow);
+    }
+    let mut clip_events: Vec<MidiEvent> = Vec::new();
+    let mut pending_delta = 0_u64;
+    let mut abs_tick = 0_u64;
+    let mut source_name: Option<String> = None;
+    let mut first_channel: Option<u8> = None;
+    for (event_index, event) in track.events.iter().enumerate() {
+        abs_tick = abs_tick
+            .checked_add(u64::from(event.delta_ticks))
+            .ok_or(DawError::TickOverflow)?;
+        match &event.kind {
+            MidiEventKind::Meta(MidiMeta::Tempo {
+                microseconds_per_quarter,
+            }) => {
+                if *microseconds_per_quarter == 0 || *microseconds_per_quarter > 16_777_215 {
+                    return Err(DawError::Midi(MidiError::InvalidMeta));
+                }
+                pending_delta = pending_delta
+                    .checked_add(u64::from(event.delta_ticks))
+                    .ok_or(DawError::TickOverflow)?;
+                continue;
+            }
+            MidiEventKind::Meta(MidiMeta::EndOfTrack) => {
+                pending_delta = pending_delta
+                    .checked_add(u64::from(event.delta_ticks))
+                    .ok_or(DawError::TickOverflow)?;
+                continue;
+            }
+            MidiEventKind::Meta(MidiMeta::TrackName(text)) => {
+                if source_name.is_none() && !text.trim().is_empty() {
+                    source_name = Some(text.clone());
+                }
+                pending_delta = pending_delta
+                    .checked_add(u64::from(event.delta_ticks))
+                    .ok_or(DawError::TickOverflow)?;
+                continue;
+            }
+            _ => {}
+        }
+        validate_daw_event(event, track_index, 0, event_index)?;
+        if let MidiEventKind::Channel(message) = &event.kind {
+            if first_channel.is_none() {
+                first_channel = Some(message.channel().min(15));
+            }
+        }
+        let combined_delta = pending_delta
+            .checked_add(u64::from(event.delta_ticks))
+            .ok_or(DawError::TickOverflow)?;
+        let delta_ticks = u32::try_from(combined_delta).map_err(|_| DawError::TickOverflow)?;
+        clip_events.push(MidiEvent {
+            delta_ticks,
+            kind: event.kind.clone(),
+        });
+        pending_delta = 0;
+    }
+    Ok(ImportedTrackEvents {
+        total_ticks,
+        events: clip_events,
+        source_name,
+        first_channel,
+    })
+}
+
+fn convert_imported_track(
+    format: MidiFormat,
+    track: &MidiTrack,
+    track_index: usize,
+    track_number: usize,
+    used_names: &mut BTreeSet<String>,
+) -> Result<Option<DawTrack>, DawError> {
+    let imported = collect_import_track_events(track, track_index)?;
+    if imported.events.is_empty() && format != MidiFormat::Format0 {
+        return Ok(None);
+    }
+    let raw_name = imported.source_name.as_deref().or(track.name.as_deref());
+    let fallback = format!("Track {track_number}");
+    let base_name = sanitize_import_name(raw_name, &fallback);
+    let track_name = unique_daw_name(base_name, used_names);
+    let clips = if imported.events.is_empty() {
+        Vec::new()
+    } else {
+        vec![DawClip {
+            name: None,
+            start_tick: 0,
+            repeat: 1,
+            length_ticks: imported.total_ticks.max(1),
+            offset_ticks: 0,
+            events: imported.events,
+        }]
+    };
+    Ok(Some(DawTrack {
+        name: track_name,
+        channel: imported.first_channel.unwrap_or(0),
+        gain: 1.0,
+        pan: 0.0,
+        muted: false,
+        solo: false,
+        clips,
+    }))
+}
+
+/// Import a parsed [`MidiFile`] into a DAW project.
+///
+/// Format 0 produces one DAW track; format 1 produces one DAW track per
+/// non-empty source track (conductor tracks containing only tempo/name/EOT
+/// events are skipped when other tracks exist). All tempo meta events are
+/// collected into `initial_bpm`/`tempo_changes` via [`MidiFile::tempo_map`].
+/// Tempo, track-name, and EOT meta events are removed from clips; the timing of
+/// remaining delta-timed events is preserved. Each source track becomes one
+/// clip at tick 0 with `length_ticks = max(track.total_ticks, 1)`, `repeat = 1`,
+/// `offset_ticks = 0`; default mixer values are `gain = 1`, `pan = 0`,
+/// `muted = false`, `solo = false`. Track names are sanitized, limited to
+/// [`MAX_DAW_NAME_BYTES`], and made unique deterministically.
+pub fn import_midi_file(file: &MidiFile, name: Option<&str>) -> Result<DawProject, DawError> {
+    validate_import_file(file)?;
+    let project_name = match name {
+        Some(value) => {
+            validate_daw_name(value, "project.name")?;
+            value.to_owned()
+        }
+        None => "Imported MIDI".to_owned(),
+    };
+    let tempo_map = file.tempo_map()?;
+    let tempo_slice = tempo_map.events();
+    let initial_event = tempo_slice
+        .first()
+        .ok_or(DawError::Midi(MidiError::InvalidMeta))?;
+    if initial_event.tick != 0 {
+        return Err(DawError::Midi(MidiError::InvalidMeta));
+    }
+    let initial_bpm = micros_to_bpm(initial_event.microseconds_per_quarter)?;
+    let mut tempo_changes = Vec::new();
+    for tempo in tempo_slice.iter().skip(1) {
+        if tempo.tick > MAX_DAW_TICK {
+            return Err(DawError::TickOverflow);
+        }
+        tempo_changes.push(DawTempoChange {
+            tick: tempo.tick,
+            bpm: micros_to_bpm(tempo.microseconds_per_quarter)?,
+        });
+    }
+
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    let mut daw_tracks: Vec<DawTrack> = Vec::new();
+    for (track_index, track) in file.tracks.iter().enumerate() {
+        let track_number = daw_tracks.len() + 1;
+        if let Some(daw_track) = convert_imported_track(
+            file.format,
+            track,
+            track_index,
+            track_number,
+            &mut used_names,
+        )? {
+            daw_tracks.push(daw_track);
+        }
+    }
+    if daw_tracks.is_empty() {
+        let fallback = "Track 1".to_owned();
+        let first_track_name = file.tracks.first().and_then(|track| track.name.as_deref());
+        let base_name = sanitize_import_name(first_track_name, &fallback);
+        let track_name = unique_daw_name(base_name, &mut used_names);
+        daw_tracks.push(DawTrack {
+            name: track_name,
+            channel: 0,
+            gain: 1.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            clips: Vec::new(),
+        });
+    }
+    let project = DawProject {
+        name: project_name,
+        division: file.division,
+        initial_bpm,
+        tempo_changes,
+        tracks: daw_tracks,
+        master_gain: 1.0,
+    };
+    project.validate()?;
+    Ok(project)
+}
+
+fn daw_ogon_error(message: impl Into<String>) -> DawError {
+    DawError::Serialization(message.into())
+}
+
+fn daw_ogon_expect_fields(
+    attributes: &BTreeMap<String, OgonValue>,
+    fields: &[&str],
+    context: &str,
+) -> Result<(), DawError> {
+    for key in attributes.keys() {
+        if !fields.contains(&key.as_str()) {
+            return Err(daw_ogon_error(format!("{context}: неизвестное поле {key}")));
+        }
+    }
+    for name in fields {
+        if !attributes.contains_key(*name) {
+            return Err(daw_ogon_error(format!(
+                "{context}: отсутствует поле {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn daw_ogon_u64(value: &OgonValue, context: &str) -> Result<u64, DawError> {
+    match value {
+        OgonValue::Int(number) if *number >= 0 => Ok(*number as u64),
+        _ => Err(daw_ogon_error(format!(
+            "{context}: ожидалось неотрицательное целое"
+        ))),
+    }
+}
+
+fn daw_ogon_i64(value: &OgonValue, context: &str) -> Result<i64, DawError> {
+    match value {
+        OgonValue::Int(number) => Ok(*number),
+        _ => Err(daw_ogon_error(format!("{context}: ожидалось целое"))),
+    }
+}
+
+fn daw_ogon_f64(value: &OgonValue, context: &str) -> Result<f64, DawError> {
+    let number = match value {
+        OgonValue::Float(number) => *number,
+        OgonValue::Int(number) => *number as f64,
+        _ => return Err(daw_ogon_error(format!("{context}: ожидалось число"))),
+    };
+    if !number.is_finite() {
+        return Err(daw_ogon_error(format!(
+            "{context}: недопустимое неконечное число"
+        )));
+    }
+    Ok(number)
+}
+
+fn daw_ogon_bool(value: &OgonValue, context: &str) -> Result<bool, DawError> {
+    match value {
+        OgonValue::Bool(flag) => Ok(*flag),
+        _ => Err(daw_ogon_error(format!("{context}: ожидался bool"))),
+    }
+}
+
+fn daw_ogon_string<'a>(value: &'a OgonValue, context: &str) -> Result<&'a str, DawError> {
+    match value {
+        OgonValue::String(text) => Ok(text),
+        _ => Err(daw_ogon_error(format!("{context}: ожидалась строка"))),
+    }
+}
+
+fn daw_ogon_object<'a>(
+    value: &'a OgonValue,
+    context: &str,
+) -> Result<&'a BTreeMap<String, OgonValue>, DawError> {
+    match value {
+        OgonValue::Object(entries) => Ok(entries),
+        _ => Err(daw_ogon_error(format!("{context}: ожидался объект"))),
+    }
+}
+
+fn daw_ogon_array<'a>(value: &'a OgonValue, context: &str) -> Result<&'a [OgonValue], DawError> {
+    match value {
+        OgonValue::Array(values) => Ok(values.as_slice()),
+        _ => Err(daw_ogon_error(format!("{context}: ожидался массив"))),
+    }
+}
+
+fn daw_ogon_base64(value: &OgonValue, context: &str) -> Result<Vec<u8>, DawError> {
+    match value {
+        OgonValue::Base64(bytes) => Ok(bytes.clone()),
+        _ => Err(daw_ogon_error(format!(
+            "{context}: ожидались двоичные данные BASE64"
+        ))),
+    }
+}
+
+fn daw_ogon_field<'a>(
+    object: &'a BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<&'a OgonValue, DawError> {
+    object
+        .get(key)
+        .ok_or_else(|| daw_ogon_error(format!("{context}: отсутствует поле {key}")))
+}
+
+fn daw_ogon_u64_field(
+    object: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<u64, DawError> {
+    daw_ogon_u64(
+        daw_ogon_field(object, key, context)?,
+        &format!("{context}.{key}"),
+    )
+}
+
+fn daw_ogon_i64_field(
+    object: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<i64, DawError> {
+    daw_ogon_i64(
+        daw_ogon_field(object, key, context)?,
+        &format!("{context}.{key}"),
+    )
+}
+
+fn daw_ogon_f64_field(
+    object: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<f64, DawError> {
+    daw_ogon_f64(
+        daw_ogon_field(object, key, context)?,
+        &format!("{context}.{key}"),
+    )
+}
+
+fn daw_ogon_bool_field(
+    object: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<bool, DawError> {
+    daw_ogon_bool(
+        daw_ogon_field(object, key, context)?,
+        &format!("{context}.{key}"),
+    )
+}
+
+fn daw_ogon_string_field(
+    object: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<String, DawError> {
+    Ok(daw_ogon_string(
+        daw_ogon_field(object, key, context)?,
+        &format!("{context}.{key}"),
+    )?
+    .to_owned())
+}
+
+fn daw_ogon_optional_string_field(
+    object: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<Option<String>, DawError> {
+    match daw_ogon_field(object, key, context)? {
+        OgonValue::Null => Ok(None),
+        OgonValue::String(text) => Ok(Some(text.clone())),
+        _ => Err(daw_ogon_error(format!(
+            "{context}.{key}: ожидалась строка или null"
+        ))),
+    }
+}
+
+fn daw_ogon_u8(value: &OgonValue, context: &str) -> Result<u8, DawError> {
+    let raw = daw_ogon_u64(value, context)?;
+    u8::try_from(raw).map_err(|_| daw_ogon_error(format!("{context}: значение вне диапазона u8")))
+}
+
+fn daw_ogon_u16(value: &OgonValue, context: &str) -> Result<u16, DawError> {
+    let raw = daw_ogon_u64(value, context)?;
+    u16::try_from(raw).map_err(|_| daw_ogon_error(format!("{context}: значение вне диапазона u16")))
+}
+
+fn daw_ogon_u32(value: &OgonValue, context: &str) -> Result<u32, DawError> {
+    let raw = daw_ogon_u64(value, context)?;
+    u32::try_from(raw).map_err(|_| daw_ogon_error(format!("{context}: значение вне диапазона u32")))
+}
+
+fn daw_ogon_u8_field(
+    object: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<u8, DawError> {
+    daw_ogon_u8(
+        daw_ogon_field(object, key, context)?,
+        &format!("{context}.{key}"),
+    )
+}
+
+fn daw_ogon_u16_field(
+    object: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<u16, DawError> {
+    daw_ogon_u16(
+        daw_ogon_field(object, key, context)?,
+        &format!("{context}.{key}"),
+    )
+}
+
+fn daw_ogon_u32_field(
+    object: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<u32, DawError> {
+    daw_ogon_u32(
+        daw_ogon_field(object, key, context)?,
+        &format!("{context}.{key}"),
+    )
+}
+
+fn daw_text_kind_name(kind: MetaTextKind) -> &'static str {
+    match kind {
+        MetaTextKind::Text => "text",
+        MetaTextKind::Copyright => "copyright",
+        MetaTextKind::InstrumentName => "instrument_name",
+        MetaTextKind::Lyric => "lyric",
+        MetaTextKind::Marker => "marker",
+        MetaTextKind::CuePoint => "cue_point",
+        MetaTextKind::ProgramName => "program_name",
+        MetaTextKind::DeviceName => "device_name",
+    }
+}
+
+fn daw_text_kind_from_name(name: &str) -> Option<MetaTextKind> {
+    match name {
+        "text" => Some(MetaTextKind::Text),
+        "copyright" => Some(MetaTextKind::Copyright),
+        "instrument_name" => Some(MetaTextKind::InstrumentName),
+        "lyric" => Some(MetaTextKind::Lyric),
+        "marker" => Some(MetaTextKind::Marker),
+        "cue_point" => Some(MetaTextKind::CuePoint),
+        "program_name" => Some(MetaTextKind::ProgramName),
+        "device_name" => Some(MetaTextKind::DeviceName),
+        _ => None,
+    }
+}
+
+fn daw_int_value(value: u64) -> Result<OgonValue, DawError> {
+    let converted = i64::try_from(value)
+        .map_err(|_| daw_ogon_error("целое значение вне диапазона OGON int"))?;
+    Ok(OgonValue::Int(converted))
+}
+
+fn daw_channel_message_to_ogon(message: MidiMessage, object: &mut BTreeMap<String, OgonValue>) {
+    match message {
+        MidiMessage::NoteOff {
+            channel,
+            key,
+            velocity,
+        } => {
+            object.insert("kind".to_owned(), OgonValue::String("note_off".to_owned()));
+            object.insert("channel".to_owned(), OgonValue::Int(i64::from(channel)));
+            object.insert("key".to_owned(), OgonValue::Int(i64::from(key)));
+            object.insert("velocity".to_owned(), OgonValue::Int(i64::from(velocity)));
+        }
+        MidiMessage::NoteOn {
+            channel,
+            key,
+            velocity,
+        } => {
+            object.insert("kind".to_owned(), OgonValue::String("note_on".to_owned()));
+            object.insert("channel".to_owned(), OgonValue::Int(i64::from(channel)));
+            object.insert("key".to_owned(), OgonValue::Int(i64::from(key)));
+            object.insert("velocity".to_owned(), OgonValue::Int(i64::from(velocity)));
+        }
+        MidiMessage::PolyPressure {
+            channel,
+            key,
+            pressure,
+        } => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("poly_pressure".to_owned()),
+            );
+            object.insert("channel".to_owned(), OgonValue::Int(i64::from(channel)));
+            object.insert("key".to_owned(), OgonValue::Int(i64::from(key)));
+            object.insert("pressure".to_owned(), OgonValue::Int(i64::from(pressure)));
+        }
+        MidiMessage::ControlChange {
+            channel,
+            controller,
+            value,
+        } => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("control_change".to_owned()),
+            );
+            object.insert("channel".to_owned(), OgonValue::Int(i64::from(channel)));
+            object.insert(
+                "controller".to_owned(),
+                OgonValue::Int(i64::from(controller)),
+            );
+            object.insert("value".to_owned(), OgonValue::Int(i64::from(value)));
+        }
+        MidiMessage::ProgramChange { channel, program } => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("program_change".to_owned()),
+            );
+            object.insert("channel".to_owned(), OgonValue::Int(i64::from(channel)));
+            object.insert("program".to_owned(), OgonValue::Int(i64::from(program)));
+        }
+        MidiMessage::ChannelPressure { channel, pressure } => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("channel_pressure".to_owned()),
+            );
+            object.insert("channel".to_owned(), OgonValue::Int(i64::from(channel)));
+            object.insert("pressure".to_owned(), OgonValue::Int(i64::from(pressure)));
+        }
+        MidiMessage::PitchBend { channel, value } => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("pitch_bend".to_owned()),
+            );
+            object.insert("channel".to_owned(), OgonValue::Int(i64::from(channel)));
+            object.insert("value".to_owned(), OgonValue::Int(i64::from(value)));
+        }
+    }
+}
+
+fn daw_meta_to_ogon(meta: &MidiMeta, object: &mut BTreeMap<String, OgonValue>) {
+    match meta {
+        MidiMeta::Tempo {
+            microseconds_per_quarter,
+        } => {
+            object.insert("kind".to_owned(), OgonValue::String("tempo".to_owned()));
+            object.insert(
+                "microseconds_per_quarter".to_owned(),
+                OgonValue::Int(i64::from(*microseconds_per_quarter)),
+            );
+        }
+        MidiMeta::TimeSignature {
+            numerator,
+            denominator_pow2,
+            clocks_per_click,
+            thirty_seconds_per_quarter,
+        } => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("time_signature".to_owned()),
+            );
+            object.insert(
+                "numerator".to_owned(),
+                OgonValue::Int(i64::from(*numerator)),
+            );
+            object.insert(
+                "denominator_pow2".to_owned(),
+                OgonValue::Int(i64::from(*denominator_pow2)),
+            );
+            object.insert(
+                "clocks_per_click".to_owned(),
+                OgonValue::Int(i64::from(*clocks_per_click)),
+            );
+            object.insert(
+                "thirty_seconds_per_quarter".to_owned(),
+                OgonValue::Int(i64::from(*thirty_seconds_per_quarter)),
+            );
+        }
+        MidiMeta::KeySignature {
+            sharps_flats,
+            minor,
+        } => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("key_signature".to_owned()),
+            );
+            object.insert(
+                "sharps_flats".to_owned(),
+                OgonValue::Int(i64::from(*sharps_flats)),
+            );
+            object.insert("minor".to_owned(), OgonValue::Bool(*minor));
+        }
+        MidiMeta::TrackName(text) => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("track_name".to_owned()),
+            );
+            object.insert("text".to_owned(), OgonValue::String(text.clone()));
+        }
+        MidiMeta::Text { kind, text } => {
+            object.insert("kind".to_owned(), OgonValue::String("text".to_owned()));
+            object.insert(
+                "text_kind".to_owned(),
+                OgonValue::String(daw_text_kind_name(*kind).to_owned()),
+            );
+            object.insert("text".to_owned(), OgonValue::String(text.clone()));
+        }
+        MidiMeta::EndOfTrack => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("end_of_track".to_owned()),
+            );
+        }
+        MidiMeta::Unknown { meta_type, data } => {
+            object.insert(
+                "kind".to_owned(),
+                OgonValue::String("unknown_meta".to_owned()),
+            );
+            object.insert(
+                "meta_type".to_owned(),
+                OgonValue::Int(i64::from(*meta_type)),
+            );
+            object.insert("data".to_owned(), OgonValue::Base64(data.clone()));
+        }
+    }
+}
+
+fn daw_event_to_ogon(event: &MidiEvent) -> Result<OgonValue, DawError> {
+    let mut object = BTreeMap::new();
+    object.insert(
+        "delta".to_owned(),
+        daw_int_value(u64::from(event.delta_ticks))?,
+    );
+    match &event.kind {
+        MidiEventKind::Channel(message) => daw_channel_message_to_ogon(*message, &mut object),
+        MidiEventKind::Meta(meta) => daw_meta_to_ogon(meta, &mut object),
+        MidiEventKind::SysEx { data } => {
+            object.insert("kind".to_owned(), OgonValue::String("sysex".to_owned()));
+            object.insert("data".to_owned(), OgonValue::Base64(data.clone()));
+        }
+    }
+    Ok(OgonValue::Object(object))
+}
+
+fn daw_channel_event_from_ogon(
+    kind: &str,
+    object: &BTreeMap<String, OgonValue>,
+    context: &str,
+) -> Result<Option<MidiEventKind>, DawError> {
+    let message = match kind {
+        "note_off" => {
+            daw_ogon_expect_fields(
+                object,
+                &["delta", "kind", "channel", "key", "velocity"],
+                context,
+            )?;
+            MidiMessage::NoteOff {
+                channel: daw_ogon_u8_field(object, "channel", context)?,
+                key: daw_ogon_u8_field(object, "key", context)?,
+                velocity: daw_ogon_u8_field(object, "velocity", context)?,
+            }
+        }
+        "note_on" => {
+            daw_ogon_expect_fields(
+                object,
+                &["delta", "kind", "channel", "key", "velocity"],
+                context,
+            )?;
+            MidiMessage::NoteOn {
+                channel: daw_ogon_u8_field(object, "channel", context)?,
+                key: daw_ogon_u8_field(object, "key", context)?,
+                velocity: daw_ogon_u8_field(object, "velocity", context)?,
+            }
+        }
+        "poly_pressure" => {
+            daw_ogon_expect_fields(
+                object,
+                &["delta", "kind", "channel", "key", "pressure"],
+                context,
+            )?;
+            MidiMessage::PolyPressure {
+                channel: daw_ogon_u8_field(object, "channel", context)?,
+                key: daw_ogon_u8_field(object, "key", context)?,
+                pressure: daw_ogon_u8_field(object, "pressure", context)?,
+            }
+        }
+        "control_change" => {
+            daw_ogon_expect_fields(
+                object,
+                &["delta", "kind", "channel", "controller", "value"],
+                context,
+            )?;
+            MidiMessage::ControlChange {
+                channel: daw_ogon_u8_field(object, "channel", context)?,
+                controller: daw_ogon_u8_field(object, "controller", context)?,
+                value: daw_ogon_u8_field(object, "value", context)?,
+            }
+        }
+        "program_change" => {
+            daw_ogon_expect_fields(object, &["delta", "kind", "channel", "program"], context)?;
+            MidiMessage::ProgramChange {
+                channel: daw_ogon_u8_field(object, "channel", context)?,
+                program: daw_ogon_u8_field(object, "program", context)?,
+            }
+        }
+        "channel_pressure" => {
+            daw_ogon_expect_fields(object, &["delta", "kind", "channel", "pressure"], context)?;
+            MidiMessage::ChannelPressure {
+                channel: daw_ogon_u8_field(object, "channel", context)?,
+                pressure: daw_ogon_u8_field(object, "pressure", context)?,
+            }
+        }
+        "pitch_bend" => {
+            daw_ogon_expect_fields(object, &["delta", "kind", "channel", "value"], context)?;
+            MidiMessage::PitchBend {
+                channel: daw_ogon_u8_field(object, "channel", context)?,
+                value: daw_ogon_u16_field(object, "value", context)?,
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(MidiEventKind::Channel(message)))
+}
+
+fn daw_meta_event_from_ogon(
+    kind: &str,
+    object: &BTreeMap<String, OgonValue>,
+    context: &str,
+) -> Result<Option<MidiEventKind>, DawError> {
+    let meta = match kind {
+        "tempo" => {
+            daw_ogon_expect_fields(
+                object,
+                &["delta", "kind", "microseconds_per_quarter"],
+                context,
+            )?;
+            MidiMeta::Tempo {
+                microseconds_per_quarter: daw_ogon_u32_field(
+                    object,
+                    "microseconds_per_quarter",
+                    context,
+                )?,
+            }
+        }
+        "time_signature" => {
+            daw_ogon_expect_fields(
+                object,
+                &[
+                    "delta",
+                    "kind",
+                    "numerator",
+                    "denominator_pow2",
+                    "clocks_per_click",
+                    "thirty_seconds_per_quarter",
+                ],
+                context,
+            )?;
+            MidiMeta::TimeSignature {
+                numerator: daw_ogon_u8_field(object, "numerator", context)?,
+                denominator_pow2: daw_ogon_u8_field(object, "denominator_pow2", context)?,
+                clocks_per_click: daw_ogon_u8_field(object, "clocks_per_click", context)?,
+                thirty_seconds_per_quarter: daw_ogon_u8_field(
+                    object,
+                    "thirty_seconds_per_quarter",
+                    context,
+                )?,
+            }
+        }
+        "key_signature" => {
+            daw_ogon_expect_fields(object, &["delta", "kind", "sharps_flats", "minor"], context)?;
+            let sharps = daw_ogon_i64_field(object, "sharps_flats", context)?;
+            let sharps_flats = i8::try_from(sharps).map_err(|_| {
+                daw_ogon_error(format!("{context}.sharps_flats: значение вне диапазона i8"))
+            })?;
+            MidiMeta::KeySignature {
+                sharps_flats,
+                minor: daw_ogon_bool_field(object, "minor", context)?,
+            }
+        }
+        "track_name" => {
+            daw_ogon_expect_fields(object, &["delta", "kind", "text"], context)?;
+            MidiMeta::TrackName(daw_ogon_string_field(object, "text", context)?)
+        }
+        "text" => {
+            daw_ogon_expect_fields(object, &["delta", "kind", "text_kind", "text"], context)?;
+            let text_kind_name = daw_ogon_string_field(object, "text_kind", context)?;
+            let text_kind = daw_text_kind_from_name(&text_kind_name).ok_or_else(|| {
+                daw_ogon_error(format!(
+                    "{context}.text_kind: неизвестный вид текста {text_kind_name}"
+                ))
+            })?;
+            MidiMeta::Text {
+                kind: text_kind,
+                text: daw_ogon_string_field(object, "text", context)?,
+            }
+        }
+        "end_of_track" => {
+            daw_ogon_expect_fields(object, &["delta", "kind"], context)?;
+            MidiMeta::EndOfTrack
+        }
+        "unknown_meta" => {
+            daw_ogon_expect_fields(object, &["delta", "kind", "meta_type", "data"], context)?;
+            let meta_type = daw_ogon_u8_field(object, "meta_type", context)?;
+            let data = daw_ogon_base64(
+                daw_ogon_field(object, "data", context)?,
+                &format!("{context}.data"),
+            )?;
+            MidiMeta::Unknown { meta_type, data }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(MidiEventKind::Meta(meta)))
+}
+
+fn daw_event_from_ogon(value: &OgonValue, context: &str) -> Result<MidiEvent, DawError> {
+    let object = daw_ogon_object(value, context)?;
+    let kind = daw_ogon_string(
+        daw_ogon_field(object, "kind", context)?,
+        &format!("{context}.kind"),
+    )?;
+    let delta = daw_ogon_u32_field(object, "delta", context)?;
+    let event_kind = if let Some(channel) = daw_channel_event_from_ogon(kind, object, context)? {
+        channel
+    } else if let Some(meta) = daw_meta_event_from_ogon(kind, object, context)? {
+        meta
+    } else if kind == "sysex" {
+        daw_ogon_expect_fields(object, &["delta", "kind", "data"], context)?;
+        let data = daw_ogon_base64(
+            daw_ogon_field(object, "data", context)?,
+            &format!("{context}.data"),
+        )?;
+        MidiEventKind::SysEx { data }
+    } else {
+        return Err(daw_ogon_error(format!(
+            "{context}.kind: неизвестный вид события {kind}"
+        )));
+    };
+    Ok(MidiEvent {
+        delta_ticks: delta,
+        kind: event_kind,
+    })
+}
+
+fn daw_clip_to_ogon(clip: &DawClip) -> Result<OgonValue, DawError> {
+    let mut object = BTreeMap::new();
+    object.insert(
+        "name".to_owned(),
+        match &clip.name {
+            Some(name) => OgonValue::String(name.clone()),
+            None => OgonValue::Null,
+        },
+    );
+    object.insert("start_tick".to_owned(), daw_int_value(clip.start_tick)?);
+    object.insert("repeat".to_owned(), OgonValue::Int(i64::from(clip.repeat)));
+    object.insert("length_ticks".to_owned(), daw_int_value(clip.length_ticks)?);
+    object.insert("offset_ticks".to_owned(), daw_int_value(clip.offset_ticks)?);
+    let mut events = Vec::with_capacity(clip.events.len());
+    for event in &clip.events {
+        events.push(daw_event_to_ogon(event)?);
+    }
+    object.insert("events".to_owned(), OgonValue::Array(events));
+    Ok(OgonValue::Object(object))
+}
+
+fn daw_track_to_ogon(track: &DawTrack) -> Result<OgonValue, DawError> {
+    let mut object = BTreeMap::new();
+    object.insert("name".to_owned(), OgonValue::String(track.name.clone()));
+    object.insert(
+        "channel".to_owned(),
+        OgonValue::Int(i64::from(track.channel)),
+    );
+    object.insert("gain".to_owned(), OgonValue::Float(track.gain));
+    object.insert("pan".to_owned(), OgonValue::Float(track.pan));
+    object.insert("muted".to_owned(), OgonValue::Bool(track.muted));
+    object.insert("solo".to_owned(), OgonValue::Bool(track.solo));
+    let mut clips = Vec::with_capacity(track.clips.len());
+    for clip in &track.clips {
+        clips.push(daw_clip_to_ogon(clip)?);
+    }
+    object.insert("clips".to_owned(), OgonValue::Array(clips));
+    Ok(OgonValue::Object(object))
+}
+
+fn daw_validate_ogon_metadata(metadata: &OgonMetadata) -> Result<(), DawError> {
+    match metadata.version.as_deref() {
+        Some("1.0") => {}
+        Some(other) => {
+            return Err(daw_ogon_error(format!(
+                "версия OGON должна быть \"1.0\", получено {other:?}"
+            )))
+        }
+        None => {
+            return Err(daw_ogon_error(
+                "в метаданных OGON отсутствует #!ogon version 1.0",
+            ))
+        }
+    }
+    let format = metadata
+        .custom
+        .get("format")
+        .ok_or_else(|| daw_ogon_error("в метаданных OGON отсутствует #!format"))?;
+    if format != DAW_PROJECT_OGON_FORMAT {
+        return Err(daw_ogon_error(format!(
+            "формат OGON должен быть {DAW_PROJECT_OGON_FORMAT:?}, получено {format:?}"
+        )));
+    }
+    let schema = metadata
+        .custom
+        .get("schema")
+        .ok_or_else(|| daw_ogon_error("в метаданных OGON отсутствует #!schema"))?;
+    if schema != DAW_PROJECT_OGON_SCHEMA {
+        return Err(DawError::UnsupportedSchema(schema.clone()));
+    }
+    for key in metadata.custom.keys() {
+        if key != "format" && key != "schema" {
+            return Err(daw_ogon_error(format!(
+                "метаданные OGON содержат неподдерживаемое поле #!{key}"
+            )));
+        }
+    }
+    if metadata.author.is_some() {
+        return Err(daw_ogon_error(
+            "метаданные OGON не должны содержать #!author",
+        ));
+    }
+    if metadata.description.is_some() {
+        return Err(daw_ogon_error(
+            "метаданные OGON не должны содержать #!description",
+        ));
+    }
+    Ok(())
+}
+
+fn daw_tempo_changes_from_ogon(
+    attributes: &BTreeMap<String, OgonValue>,
+) -> Result<Vec<DawTempoChange>, DawError> {
+    let tempo_values = daw_ogon_array(
+        daw_ogon_field(attributes, "tempo_changes", "project")?,
+        "project.tempo_changes",
+    )?;
+    if tempo_values.len() > MAX_DAW_TEMPO_CHANGES {
+        return Err(DawError::LimitExceeded {
+            kind: "число изменений темпа",
+            limit: MAX_DAW_TEMPO_CHANGES,
+            found: tempo_values.len(),
+        });
+    }
+    let mut tempo_changes = Vec::with_capacity(tempo_values.len());
+    for (index, value) in tempo_values.iter().enumerate() {
+        let context = format!("project.tempo_changes[{index}]");
+        let object = daw_ogon_object(value, &context)?;
+        daw_ogon_expect_fields(object, &["tick", "bpm"], &context)?;
+        tempo_changes.push(DawTempoChange {
+            tick: daw_ogon_u64_field(object, "tick", &context)?,
+            bpm: daw_ogon_f64_field(object, "bpm", &context)?,
+        });
+    }
+    Ok(tempo_changes)
+}
+
+fn daw_clip_from_ogon(
+    clip_value: &OgonValue,
+    clip_index: usize,
+    track_context: &str,
+) -> Result<DawClip, DawError> {
+    let clip_context = format!("{track_context}.clips[{clip_index}]");
+    let clip_object = daw_ogon_object(clip_value, &clip_context)?;
+    daw_ogon_expect_fields(
+        clip_object,
+        &[
+            "name",
+            "start_tick",
+            "repeat",
+            "length_ticks",
+            "offset_ticks",
+            "events",
+        ],
+        &clip_context,
+    )?;
+    let clip_name = daw_ogon_optional_string_field(clip_object, "name", &clip_context)?;
+    let start_tick = daw_ogon_u64_field(clip_object, "start_tick", &clip_context)?;
+    let repeat = daw_ogon_u32_field(clip_object, "repeat", &clip_context)?;
+    let length_ticks = daw_ogon_u64_field(clip_object, "length_ticks", &clip_context)?;
+    let offset_ticks = daw_ogon_u64_field(clip_object, "offset_ticks", &clip_context)?;
+    let event_values = daw_ogon_array(
+        daw_ogon_field(clip_object, "events", &clip_context)?,
+        &format!("{clip_context}.events"),
+    )?;
+    if event_values.len() > MAX_DAW_EVENTS_PER_CLIP {
+        return Err(DawError::LimitExceeded {
+            kind: "события клипа",
+            limit: MAX_DAW_EVENTS_PER_CLIP,
+            found: event_values.len(),
+        });
+    }
+    let mut events = Vec::with_capacity(event_values.len());
+    for (event_index, event_value) in event_values.iter().enumerate() {
+        events.push(daw_event_from_ogon(
+            event_value,
+            &format!("{clip_context}.events[{event_index}]"),
+        )?);
+    }
+    Ok(DawClip {
+        name: clip_name,
+        start_tick,
+        repeat,
+        length_ticks,
+        offset_ticks,
+        events,
+    })
+}
+
+fn daw_track_from_ogon(track_value: &OgonValue, track_index: usize) -> Result<DawTrack, DawError> {
+    let track_context = format!("project.tracks[{track_index}]");
+    let track_object = daw_ogon_object(track_value, &track_context)?;
+    daw_ogon_expect_fields(
+        track_object,
+        &["name", "channel", "gain", "pan", "muted", "solo", "clips"],
+        &track_context,
+    )?;
+    let track_name = daw_ogon_string_field(track_object, "name", &track_context)?;
+    let channel = daw_ogon_u8_field(track_object, "channel", &track_context)?;
+    let gain = daw_ogon_f64_field(track_object, "gain", &track_context)?;
+    let pan = daw_ogon_f64_field(track_object, "pan", &track_context)?;
+    let muted = daw_ogon_bool_field(track_object, "muted", &track_context)?;
+    let solo = daw_ogon_bool_field(track_object, "solo", &track_context)?;
+    let clip_values = daw_ogon_array(
+        daw_ogon_field(track_object, "clips", &track_context)?,
+        &format!("{track_context}.clips"),
+    )?;
+    if clip_values.len() > MAX_DAW_CLIPS_PER_TRACK {
+        return Err(DawError::LimitExceeded {
+            kind: "число клипов на треке",
+            limit: MAX_DAW_CLIPS_PER_TRACK,
+            found: clip_values.len(),
+        });
+    }
+    let mut clips = Vec::with_capacity(clip_values.len());
+    for (clip_index, clip_value) in clip_values.iter().enumerate() {
+        clips.push(daw_clip_from_ogon(clip_value, clip_index, &track_context)?);
+    }
+    Ok(DawTrack {
+        name: track_name,
+        channel,
+        gain,
+        pan,
+        muted,
+        solo,
+        clips,
+    })
+}
+
+impl DawProject {
+    /// Serialize the project to a canonical deterministic schema-1 OGON
+    /// [`OgonDocument`].
+    ///
+    /// The document has `#!ogon version 1.0`,
+    /// `#!format "3tone.audio.daw_project"`, `#!schema "1"`, and exactly one
+    /// `@DawProject project` node containing all project, tempo, track, clip,
+    /// and event fields. The project is validated before serialization.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, DawError> {
+        self.validate()?;
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_owned(), DAW_PROJECT_OGON_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), DAW_PROJECT_OGON_SCHEMA.to_owned());
+        let metadata = OgonMetadata {
+            version: Some("1.0".to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+        let mut node = OgonNode::new("DawProject", "project");
+        node.attributes
+            .insert("name".to_owned(), OgonValue::String(self.name.clone()));
+        node.attributes.insert(
+            "division".to_owned(),
+            OgonValue::Int(i64::from(self.division)),
+        );
+        node.attributes
+            .insert("initial_bpm".to_owned(), OgonValue::Float(self.initial_bpm));
+        node.attributes
+            .insert("master_gain".to_owned(), OgonValue::Float(self.master_gain));
+        let mut tempo_changes = Vec::with_capacity(self.tempo_changes.len());
+        for change in &self.tempo_changes {
+            let mut object = BTreeMap::new();
+            object.insert("tick".to_owned(), daw_int_value(change.tick)?);
+            object.insert("bpm".to_owned(), OgonValue::Float(change.bpm));
+            tempo_changes.push(OgonValue::Object(object));
+        }
+        node.attributes
+            .insert("tempo_changes".to_owned(), OgonValue::Array(tempo_changes));
+        let mut tracks = Vec::with_capacity(self.tracks.len());
+        for track in &self.tracks {
+            tracks.push(daw_track_to_ogon(track)?);
+        }
+        node.attributes
+            .insert("tracks".to_owned(), OgonValue::Array(tracks));
+        let mut document = OgonDocument::new();
+        document.metadata = metadata;
+        document.graph.add_node(node).map_err(DawError::Ogon)?;
+        Ok(document)
+    }
+
+    /// Parse a strict schema-1 OGON [`OgonDocument`] into a validated
+    /// [`DawProject`].
+    ///
+    /// The document must contain exactly one `@DawProject project` node with
+    /// the exact known fields, no extra graph content, valid metadata, known
+    /// event kinds, finite numbers, in-range integers, and within all DAW
+    /// limits. Unknown/missing/duplicate fields, wrong types, NaN/Infinity,
+    /// and limit violations are rejected with typed errors without returning a
+    /// partial project.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, DawError> {
+        daw_validate_ogon_metadata(&document.metadata)?;
+        if !document.schemas.is_empty() {
+            return Err(daw_ogon_error(
+                "OGON документ DAW не должен содержать схемы",
+            ));
+        }
+        if !document.graph.edges.is_empty() {
+            return Err(daw_ogon_error(
+                "OGON документ DAW не должен содержать рёбра",
+            ));
+        }
+        if !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(daw_ogon_error(
+                "OGON документ DAW не должен содержать data/table/template блоки",
+            ));
+        }
+        if document.graph.nodes.len() != 1 {
+            return Err(daw_ogon_error(
+                "OGON документ DAW должен содержать ровно один узел",
+            ));
+        }
+        let node = document
+            .graph
+            .node_by_id("project")
+            .ok_or_else(|| daw_ogon_error("OGON узел DAW 'project' отсутствует"))?;
+        if node.type_name != "DawProject" {
+            return Err(daw_ogon_error(format!(
+                "тип узла DAW должен быть 'DawProject', получено {:?}",
+                node.type_name
+            )));
+        }
+        if !node.tags.is_empty() {
+            return Err(daw_ogon_error("узел DAW OGON не должен содержать теги"));
+        }
+        daw_ogon_expect_fields(
+            &node.attributes,
+            &[
+                "name",
+                "division",
+                "initial_bpm",
+                "master_gain",
+                "tempo_changes",
+                "tracks",
+            ],
+            "project",
+        )?;
+        let name = daw_ogon_string_field(&node.attributes, "name", "project")?;
+        let division_raw = daw_ogon_u64_field(&node.attributes, "division", "project")?;
+        let division = u16::try_from(division_raw)
+            .map_err(|_| daw_ogon_error("project.division: значение вне диапазона u16"))?;
+        let initial_bpm = daw_ogon_f64_field(&node.attributes, "initial_bpm", "project")?;
+        let master_gain = daw_ogon_f64_field(&node.attributes, "master_gain", "project")?;
+
+        let tempo_changes = daw_tempo_changes_from_ogon(&node.attributes)?;
+        let track_values = daw_ogon_array(
+            daw_ogon_field(&node.attributes, "tracks", "project")?,
+            "project.tracks",
+        )?;
+        if track_values.len() > MAX_DAW_TRACKS {
+            return Err(DawError::LimitExceeded {
+                kind: "число треков",
+                limit: MAX_DAW_TRACKS,
+                found: track_values.len(),
+            });
+        }
+        let mut tracks = Vec::with_capacity(track_values.len());
+        for (track_index, track_value) in track_values.iter().enumerate() {
+            tracks.push(daw_track_from_ogon(track_value, track_index)?);
+        }
+        let project = DawProject {
+            name,
+            division,
+            initial_bpm,
+            tempo_changes,
+            tracks,
+            master_gain,
+        };
+        project.validate()?;
+        Ok(project)
+    }
+
+    /// Serialize the project to a canonical deterministic schema-1 OGON string.
+    ///
+    /// Output size is checked against [`MAX_DAW_OGON_BYTES`]. Invalid project
+    /// state is rejected before serialization.
+    pub fn to_ogon_string(&self) -> Result<String, DawError> {
+        let document = self.to_ogon_document()?;
+        let text = document.to_ogon().map_err(DawError::Ogon)?;
+        if text.len() > MAX_DAW_OGON_BYTES {
+            return Err(DawError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_DAW_OGON_BYTES,
+            });
+        }
+        Ok(text)
+    }
+
+    /// Parse a strict schema-1 OGON string into a validated [`DawProject`].
+    ///
+    /// JSON input, empty input, oversized input, malformed OGON, unknown/extra
+    /// fields, duplicates, broken types, NaN/Infinity, numeric overflow, and
+    /// limit violations are rejected with typed errors.
+    pub fn from_ogon_string(text: &str) -> Result<Self, DawError> {
+        if text.len() > MAX_DAW_OGON_BYTES {
+            return Err(DawError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_DAW_OGON_BYTES,
+            });
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(daw_ogon_error("OGON документ DAW пуст"));
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err(DawError::JsonNotAllowed);
+        }
+        let document = OgonDocument::parse(text).map_err(DawError::Ogon)?;
+        Self::from_ogon_document(&document)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3919,5 +6902,1492 @@ mod tests {
         let loaded = loaded?;
         assert_eq!(loaded.buffer().samples(), first.samples.as_slice());
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // DAW project core tests (T-320h)
+    // -----------------------------------------------------------------------
+
+    fn daw_note_events(key: u8, velocity: u8, note_ticks: u32) -> Vec<MidiEvent> {
+        vec![
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                    channel: 0,
+                    key,
+                    velocity,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: note_ticks,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOff {
+                    channel: 0,
+                    key,
+                    velocity: 0,
+                }),
+            },
+        ]
+    }
+
+    fn daw_clip(
+        start_tick: u64,
+        repeat: u32,
+        length_ticks: u64,
+        offset_ticks: u64,
+        key: u8,
+        velocity: u8,
+        note_ticks: u32,
+    ) -> DawClip {
+        DawClip {
+            name: None,
+            start_tick,
+            repeat,
+            length_ticks,
+            offset_ticks,
+            events: daw_note_events(key, velocity, note_ticks),
+        }
+    }
+
+    fn daw_track(name: &str, channel: u8, clips: Vec<DawClip>) -> DawTrack {
+        DawTrack {
+            name: name.to_owned(),
+            channel,
+            gain: 1.0,
+            pan: 0.0,
+            muted: false,
+            solo: false,
+            clips,
+        }
+    }
+
+    fn daw_simple_project(key: u8, velocity: u8) -> DawProject {
+        DawProject {
+            name: "Demo".to_owned(),
+            division: 480,
+            initial_bpm: 120.0,
+            tempo_changes: Vec::new(),
+            tracks: vec![daw_track(
+                "Lead",
+                0,
+                vec![daw_clip(0, 1, 480, 0, key, velocity, 480)],
+            )],
+            master_gain: 1.0,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn daw_full_project() -> DawProject {
+        let mut events = vec![
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                    channel: 1,
+                    key: 60,
+                    velocity: 100,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::PolyPressure {
+                    channel: 1,
+                    key: 60,
+                    pressure: 42,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::ControlChange {
+                    channel: 1,
+                    controller: 7,
+                    value: 100,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::ProgramChange {
+                    channel: 1,
+                    program: 12,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::ChannelPressure {
+                    channel: 1,
+                    pressure: 33,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::PitchBend {
+                    channel: 1,
+                    value: PITCH_BEND_CENTER + 100,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::TimeSignature {
+                    numerator: 4,
+                    denominator_pow2: 2,
+                    clocks_per_click: 24,
+                    thirty_seconds_per_quarter: 8,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::KeySignature {
+                    sharps_flats: -2,
+                    minor: true,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::TrackName("Clip name meta".to_owned())),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::Text {
+                    kind: MetaTextKind::Marker,
+                    text: "Кириллица".to_owned(),
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::Unknown {
+                    meta_type: 0x7E,
+                    data: vec![1, 2, 3, 4],
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::SysEx {
+                    data: vec![0x7D, 0x01, 0x02],
+                },
+            },
+            MidiEvent {
+                delta_ticks: 480,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOff {
+                    channel: 1,
+                    key: 60,
+                    velocity: 0,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::EndOfTrack),
+            },
+        ];
+        // Keep a second event kind reachable through a second clip.
+        events.push(MidiEvent {
+            delta_ticks: 0,
+            kind: MidiEventKind::Channel(MidiMessage::NoteOff {
+                channel: 1,
+                key: 61,
+                velocity: 3,
+            }),
+        });
+        let mut clip_a = DawClip {
+            name: Some("Main Clip".to_owned()),
+            start_tick: 0,
+            repeat: 2,
+            length_ticks: 480,
+            offset_ticks: 0,
+            events: events[..13].to_vec(),
+        };
+        clip_a.events.push(events[14].clone());
+        let clip_b = DawClip {
+            name: Some("Offset Clip".to_owned()),
+            start_tick: 240,
+            repeat: 2,
+            length_ticks: 480,
+            offset_ticks: 120,
+            events: vec![
+                MidiEvent {
+                    delta_ticks: 0,
+                    kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                        channel: 2,
+                        key: 70,
+                        velocity: 10,
+                    }),
+                },
+                MidiEvent {
+                    delta_ticks: 120,
+                    kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                        channel: 2,
+                        key: 72,
+                        velocity: 90,
+                    }),
+                },
+                MidiEvent {
+                    delta_ticks: 240,
+                    kind: MidiEventKind::Channel(MidiMessage::NoteOff {
+                        channel: 2,
+                        key: 72,
+                        velocity: 0,
+                    }),
+                },
+                MidiEvent {
+                    delta_ticks: 120,
+                    kind: MidiEventKind::Meta(MidiMeta::EndOfTrack),
+                },
+            ],
+        };
+        let mut piano = daw_track("Piano", 1, vec![clip_a, clip_b]);
+        piano.gain = 0.75;
+        piano.pan = -0.5;
+        let mut drums = daw_track(
+            "Drums",
+            9,
+            vec![DawClip {
+                name: None,
+                start_tick: 0,
+                repeat: 1,
+                length_ticks: 960,
+                offset_ticks: 0,
+                events: daw_note_events(36, 120, 240),
+            }],
+        );
+        drums.gain = 1.5;
+        drums.pan = 0.25;
+        drums.muted = true;
+        let mut synth = daw_track("Synth", 2, vec![daw_clip(0, 1, 960, 0, 69, 80, 480)]);
+        synth.solo = true;
+        DawProject {
+            name: "Full Project".to_owned(),
+            division: 480,
+            initial_bpm: 123.5,
+            tempo_changes: vec![
+                DawTempoChange {
+                    tick: 480,
+                    bpm: 140.25,
+                },
+                DawTempoChange {
+                    tick: 1440,
+                    bpm: 90.0,
+                },
+            ],
+            tracks: vec![piano, drums, synth],
+            master_gain: 0.8,
+        }
+    }
+
+    fn absolute_events(track: &MidiTrack) -> Vec<(u64, MidiEventKind)> {
+        let mut result = Vec::new();
+        let mut tick = 0_u64;
+        for event in &track.events {
+            tick += u64::from(event.delta_ticks);
+            result.push((tick, event.kind.clone()));
+        }
+        result
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn daw_validation_rejects_invalid_projects() {
+        let base = daw_simple_project(69, 100);
+        assert!(base.validate().is_ok());
+
+        let mut bad = base.clone();
+        bad.name = "   ".to_owned();
+        assert!(matches!(bad.validate(), Err(DawError::InvalidName { .. })));
+        bad = base.clone();
+        bad.name = "x".repeat(MAX_DAW_NAME_BYTES + 1);
+        assert!(matches!(bad.validate(), Err(DawError::InvalidName { .. })));
+        bad = base.clone();
+        bad.name = "bad\nname".to_owned();
+        assert!(matches!(bad.validate(), Err(DawError::InvalidName { .. })));
+
+        for division in [0_u16, 0x8000] {
+            let mut project = base.clone();
+            project.division = division;
+            assert!(matches!(
+                project.validate(),
+                Err(DawError::InvalidDivision(_))
+            ));
+        }
+        for bpm in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            let mut project = base.clone();
+            project.initial_bpm = bpm;
+            assert!(matches!(project.validate(), Err(DawError::InvalidBpm(_))));
+        }
+        for gain in [-0.1, 4.1, f64::NAN, f64::INFINITY] {
+            let mut project = base.clone();
+            project.master_gain = gain;
+            assert!(matches!(project.validate(), Err(DawError::InvalidGain(_))));
+            project = base.clone();
+            project.tracks[0].gain = gain;
+            assert!(matches!(project.validate(), Err(DawError::InvalidGain(_))));
+        }
+        for pan in [-1.01, 1.01, f64::NAN, f64::INFINITY] {
+            let mut project = base.clone();
+            project.tracks[0].pan = pan;
+            assert!(matches!(project.validate(), Err(DawError::InvalidPan(_))));
+        }
+        let mut project = base.clone();
+        project.tracks[0].channel = 16;
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::InvalidChannel(16))
+        ));
+        project = base.clone();
+        project.tracks.clear();
+        assert!(matches!(project.validate(), Err(DawError::EmptyProject)));
+
+        project = base.clone();
+        for index in 1..=MAX_DAW_TRACKS {
+            project.tracks.push(daw_track(
+                &format!("Track {index}"),
+                (index % 16) as u8,
+                Vec::new(),
+            ));
+        }
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::LimitExceeded { .. })
+        ));
+
+        project = base.clone();
+        project.tracks.push(daw_track("Lead", 1, Vec::new()));
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::DuplicateTrackName(_))
+        ));
+
+        project = base.clone();
+        let mut duplicate_clip = project.tracks[0].clips[0].clone();
+        duplicate_clip.name = Some("Duplicate".to_owned());
+        project.tracks[0].clips.push(duplicate_clip);
+        project.tracks[0].clips[0].name = Some("Duplicate".to_owned());
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::DuplicateClipName { .. })
+        ));
+
+        project = base.clone();
+        project.tracks[0].clips[0].repeat = 0;
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::InvalidClip { .. })
+        ));
+        project = base.clone();
+        project.tracks[0].clips[0].repeat = MAX_DAW_CLIP_REPEAT + 1;
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::InvalidClip { .. })
+        ));
+        project = base.clone();
+        project.tracks[0].clips[0].length_ticks = 0;
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::InvalidClip { .. })
+        ));
+        project = base.clone();
+        project.tracks[0].clips[0].offset_ticks = 480;
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::InvalidClip { .. })
+        ));
+        project = base.clone();
+        project.tracks[0].clips[0].start_tick = MAX_DAW_TICK;
+        project.tracks[0].clips[0].length_ticks = 480;
+        project.tracks[0].clips[0].repeat = 2;
+        project.tracks[0].clips[0].offset_ticks = 0;
+        assert!(matches!(project.validate(), Err(DawError::TickOverflow)));
+
+        project = base.clone();
+        project.tempo_changes = vec![DawTempoChange {
+            tick: 0,
+            bpm: 120.0,
+        }];
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::InvalidTempoChange { .. })
+        ));
+        project = base.clone();
+        project.tempo_changes = vec![
+            DawTempoChange {
+                tick: 200,
+                bpm: 120.0,
+            },
+            DawTempoChange {
+                tick: 200,
+                bpm: 130.0,
+            },
+        ];
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::InvalidTempoChange { .. })
+        ));
+        project = base.clone();
+        project.tempo_changes = vec![DawTempoChange {
+            tick: 100,
+            bpm: f64::NAN,
+        }];
+        assert!(matches!(project.validate(), Err(DawError::InvalidBpm(_))));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn daw_validation_rejects_invalid_clip_events_and_limits() {
+        let base = daw_simple_project(69, 100);
+        let bad_events = [
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                    channel: 0,
+                    key: 60,
+                    velocity: 0,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                    channel: 0,
+                    key: 60,
+                    velocity: 128,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOff {
+                    channel: 16,
+                    key: 60,
+                    velocity: 0,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOff {
+                    channel: 0,
+                    key: 128,
+                    velocity: 0,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::ControlChange {
+                    channel: 0,
+                    controller: 7,
+                    value: 128,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::PitchBend {
+                    channel: 0,
+                    value: PITCH_BEND_MAX + 1,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::Tempo {
+                    microseconds_per_quarter: 500_000,
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::Unknown {
+                    meta_type: 0x51,
+                    data: Vec::new(),
+                }),
+            },
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::TimeSignature {
+                    numerator: 0,
+                    denominator_pow2: 2,
+                    clocks_per_click: 24,
+                    thirty_seconds_per_quarter: 8,
+                }),
+            },
+        ];
+        for event in bad_events {
+            let mut project = base.clone();
+            project.tracks[0].clips[0].events = vec![event];
+            match project.validate() {
+                Err(DawError::InvalidEvent { .. }) => {}
+                other => panic!("expected InvalidEvent, got {other:?}"),
+            }
+        }
+
+        let mut project = base.clone();
+        project.tracks[0].clips[0].start_tick = 400;
+        project.tracks[0].clips[0].length_ticks = 480;
+        project.tracks[0].clips[0].events = vec![MidiEvent {
+            delta_ticks: 481,
+            kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                channel: 0,
+                key: 60,
+                velocity: 100,
+            }),
+        }];
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::InvalidClip { .. })
+        ));
+
+        // Repeat expansion exceeding the per-track SMF event limit.
+        let mut project = base.clone();
+        let mut events = Vec::new();
+        for _ in 0..4100 {
+            events.push(MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                    channel: 0,
+                    key: 60,
+                    velocity: 100,
+                }),
+            });
+        }
+        project.tracks[0].clips[0] = DawClip {
+            name: None,
+            start_tick: 0,
+            repeat: MAX_DAW_CLIP_REPEAT,
+            length_ticks: 480,
+            offset_ticks: 0,
+            events,
+        };
+        project.tracks[0].clips[0].events.truncate(4100);
+        assert!(matches!(
+            project.validate(),
+            Err(DawError::LimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn daw_ogon_round_trip_is_canonical_and_complete() -> Result<(), Box<dyn std::error::Error>> {
+        let project = daw_full_project();
+        project.validate()?;
+        let text = project.to_ogon_string()?;
+        let text_again = project.to_ogon_string()?;
+        assert_eq!(text, text_again);
+        assert!(text.contains("#!ogon version 1.0"));
+        assert!(text.contains("#!format \"3tone.audio.daw_project\""));
+        assert!(text.contains("#!schema \"1\""));
+        assert!(text.contains("@DawProject project"));
+        let parsed = DawProject::from_ogon_string(&text)?;
+        assert_eq!(parsed, project);
+        let parsed_text = parsed.to_ogon_string()?;
+        assert_eq!(parsed_text, text);
+        let document = project.to_ogon_document()?;
+        let from_document = DawProject::from_ogon_document(&document)?;
+        assert_eq!(from_document, project);
+        Ok(())
+    }
+
+    #[test]
+    fn daw_ogon_round_trip_minimal_and_empty_clip() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = daw_simple_project(60, 1);
+        project.tracks[0].clips[0] = DawClip {
+            name: Some("Empty".to_owned()),
+            start_tick: 0,
+            repeat: 1,
+            length_ticks: 480,
+            offset_ticks: 0,
+            events: Vec::new(),
+        };
+        let text = project.to_ogon_string()?;
+        let parsed = DawProject::from_ogon_string(&text)?;
+        assert_eq!(parsed, project);
+        if let Some(clip) = parsed.tracks[0].clips.first() {
+            assert!(clip.events.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn daw_ogon_rejects_json_oversize_and_malformed() {
+        let project = daw_simple_project(60, 100);
+        assert!(matches!(
+            DawProject::from_ogon_string("{\"name\":\"x\"}"),
+            Err(DawError::JsonNotAllowed)
+        ));
+        assert!(matches!(
+            DawProject::from_ogon_string("[1, 2, 3]"),
+            Err(DawError::JsonNotAllowed)
+        ));
+        assert!(matches!(
+            DawProject::from_ogon_string("   "),
+            Err(DawError::Serialization(_))
+        ));
+        let huge = " ".repeat(MAX_DAW_OGON_BYTES + 1);
+        assert!(matches!(
+            DawProject::from_ogon_string(&huge),
+            Err(DawError::OgonTooLarge { .. })
+        ));
+        assert!(matches!(
+            DawProject::from_ogon_string("@DawProject project ("),
+            Err(DawError::Ogon(_))
+        ));
+
+        let text = match project.to_ogon_string() {
+            Ok(value) => value,
+            Err(error) => panic!("serialize: {error}"),
+        };
+        let bad_format = text.replace("3tone.audio.daw_project", "3tone.audio.other_project");
+        assert!(matches!(
+            DawProject::from_ogon_string(&bad_format),
+            Err(DawError::Serialization(_))
+        ));
+        let bad_schema = text.replace("#!schema \"1\"", "#!schema \"2\"");
+        assert!(matches!(
+            DawProject::from_ogon_string(&bad_schema),
+            Err(DawError::UnsupportedSchema(_))
+        ));
+        let missing_schema = text.replace("#!schema \"1\"\n", "");
+        assert!(matches!(
+            DawProject::from_ogon_string(&missing_schema),
+            Err(DawError::Serialization(_))
+        ));
+        let with_author = text.replace("#!schema \"1\"", "#!schema \"1\"\n#!author \"someone\"");
+        assert!(matches!(
+            DawProject::from_ogon_string(&with_author),
+            Err(DawError::Serialization(_))
+        ));
+        let with_unknown_meta = text.replace("#!schema \"1\"", "#!schema \"1\"\n#!extra \"x\"");
+        assert!(matches!(
+            DawProject::from_ogon_string(&with_unknown_meta),
+            Err(DawError::Serialization(_))
+        ));
+
+        let duplicate = "#!ogon version 1.0\n#!format \"3tone.audio.daw_project\"\n#!schema \"1\"\n@DawProject project (name=\"a\", name=\"b\")\n";
+        assert!(DawProject::from_ogon_string(duplicate).is_err());
+        let json_inside = text.replacen(
+            "@DawProject project",
+            "@DawProject project (name={\"x\":1}",
+            1,
+        );
+        assert!(DawProject::from_ogon_string(&json_inside).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn daw_ogon_document_validation_rejects_bad_shapes() {
+        let project = daw_simple_project(60, 100);
+        let document = match project.to_ogon_document() {
+            Ok(value) => value,
+            Err(error) => panic!("document: {error}"),
+        };
+
+        let mut unknown = document.clone();
+        if let Some(node) = unknown.graph.nodes.first_mut() {
+            node.attributes
+                .insert("extra".to_owned(), OgonValue::Int(1));
+        }
+        assert!(matches!(
+            DawProject::from_ogon_document(&unknown),
+            Err(DawError::Serialization(_))
+        ));
+
+        let mut missing = document.clone();
+        if let Some(node) = missing.graph.nodes.first_mut() {
+            node.attributes.remove("division");
+        }
+        assert!(matches!(
+            DawProject::from_ogon_document(&missing),
+            Err(DawError::Serialization(_))
+        ));
+
+        let mut wrong_type = document.clone();
+        if let Some(node) = wrong_type.graph.nodes.first_mut() {
+            node.attributes
+                .insert("division".to_owned(), OgonValue::String("480".to_owned()));
+        }
+        assert!(matches!(
+            DawProject::from_ogon_document(&wrong_type),
+            Err(DawError::Serialization(_))
+        ));
+
+        let mut nan_bpm = document.clone();
+        if let Some(node) = nan_bpm.graph.nodes.first_mut() {
+            node.attributes
+                .insert("initial_bpm".to_owned(), OgonValue::Float(f64::NAN));
+        }
+        assert!(matches!(
+            DawProject::from_ogon_document(&nan_bpm),
+            Err(DawError::Serialization(_))
+        ));
+
+        let mut overflow_division = document.clone();
+        if let Some(node) = overflow_division.graph.nodes.first_mut() {
+            node.attributes
+                .insert("division".to_owned(), OgonValue::Int(70_000));
+        }
+        assert!(matches!(
+            DawProject::from_ogon_document(&overflow_division),
+            Err(DawError::Serialization(_))
+        ));
+
+        let mut extra_node = document.clone();
+        let added = extra_node.graph.add_node(OgonNode::new("Other", "other"));
+        assert!(added.is_ok());
+        assert!(matches!(
+            DawProject::from_ogon_document(&extra_node),
+            Err(DawError::Serialization(_))
+        ));
+
+        let mut empty_tracks = document.clone();
+        if let Some(node) = empty_tracks.graph.nodes.first_mut() {
+            node.attributes
+                .insert("tracks".to_owned(), OgonValue::Array(Vec::new()));
+        }
+        assert!(matches!(
+            DawProject::from_ogon_document(&empty_tracks),
+            Err(DawError::EmptyProject)
+        ));
+
+        let mut too_many_tracks = document.clone();
+        if let Some(node) = too_many_tracks.graph.nodes.first_mut() {
+            let tracks = (0..=MAX_DAW_TRACKS)
+                .map(|index| {
+                    let mut track = BTreeMap::new();
+                    track.insert("name".to_owned(), OgonValue::String(format!("T{index}")));
+                    track.insert("channel".to_owned(), OgonValue::Int(0));
+                    track.insert("gain".to_owned(), OgonValue::Float(1.0));
+                    track.insert("pan".to_owned(), OgonValue::Float(0.0));
+                    track.insert("muted".to_owned(), OgonValue::Bool(false));
+                    track.insert("solo".to_owned(), OgonValue::Bool(false));
+                    track.insert("clips".to_owned(), OgonValue::Array(Vec::new()));
+                    OgonValue::Object(track)
+                })
+                .collect();
+            node.attributes
+                .insert("tracks".to_owned(), OgonValue::Array(tracks));
+        }
+        assert!(matches!(
+            DawProject::from_ogon_document(&too_many_tracks),
+            Err(DawError::LimitExceeded { .. })
+        ));
+
+        let mut tempo_in_clip = document;
+        if let Some(node) = tempo_in_clip.graph.nodes.first_mut() {
+            if let Some(OgonValue::Array(tracks)) = node.attributes.get_mut("tracks") {
+                if let Some(OgonValue::Object(track)) = tracks.first_mut() {
+                    if let Some(OgonValue::Array(clips)) = track.get_mut("clips") {
+                        if let Some(OgonValue::Object(clip)) = clips.first_mut() {
+                            if let Some(OgonValue::Array(events)) = clip.get_mut("events") {
+                                let mut event = BTreeMap::new();
+                                event.insert("delta".to_owned(), OgonValue::Int(0));
+                                event.insert(
+                                    "kind".to_owned(),
+                                    OgonValue::String("tempo".to_owned()),
+                                );
+                                event.insert(
+                                    "microseconds_per_quarter".to_owned(),
+                                    OgonValue::Int(500_000),
+                                );
+                                events.push(OgonValue::Object(event));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(matches!(
+            DawProject::from_ogon_document(&tempo_in_clip),
+            Err(DawError::InvalidEvent { .. })
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn daw_to_midi_file_flattens_repeat_offset_and_order() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut project = DawProject {
+            name: "Arrangement".to_owned(),
+            division: 480,
+            initial_bpm: 120.0,
+            tempo_changes: vec![DawTempoChange {
+                tick: 480,
+                bpm: 60.0,
+            }],
+            tracks: vec![daw_track(
+                "Lead",
+                2,
+                vec![
+                    DawClip {
+                        name: Some("Repeated".to_owned()),
+                        start_tick: 120,
+                        repeat: 2,
+                        length_ticks: 240,
+                        offset_ticks: 60,
+                        events: vec![
+                            MidiEvent {
+                                delta_ticks: 0,
+                                kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                                    channel: 2,
+                                    key: 50,
+                                    velocity: 40,
+                                }),
+                            },
+                            MidiEvent {
+                                delta_ticks: 60,
+                                kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                                    channel: 2,
+                                    key: 62,
+                                    velocity: 90,
+                                }),
+                            },
+                            MidiEvent {
+                                delta_ticks: 120,
+                                kind: MidiEventKind::Channel(MidiMessage::NoteOff {
+                                    channel: 2,
+                                    key: 62,
+                                    velocity: 0,
+                                }),
+                            },
+                        ],
+                    },
+                    DawClip {
+                        name: None,
+                        start_tick: 0,
+                        repeat: 1,
+                        length_ticks: 120,
+                        offset_ticks: 0,
+                        events: vec![
+                            MidiEvent {
+                                delta_ticks: 0,
+                                kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                                    channel: 2,
+                                    key: 64,
+                                    velocity: 80,
+                                }),
+                            },
+                            MidiEvent {
+                                delta_ticks: 120,
+                                kind: MidiEventKind::Channel(MidiMessage::NoteOff {
+                                    channel: 2,
+                                    key: 64,
+                                    velocity: 0,
+                                }),
+                            },
+                        ],
+                    },
+                ],
+            )],
+            master_gain: 1.0,
+        };
+        project.tracks[0].gain = 0.5;
+        project.tracks[0].pan = -1.0;
+        project.validate()?;
+        let file = project.to_midi_file()?;
+        assert_eq!(file.format, MidiFormat::Format1);
+        assert_eq!(file.division, 480);
+        assert_eq!(file.tracks.len(), 2);
+        assert_eq!(file.tracks[0].name.as_deref(), Some("Tempo Map"));
+        let tempo_abs = absolute_events(&file.tracks[0]);
+        assert_eq!(tempo_abs.len(), 4);
+        assert_eq!(tempo_abs.last().map(|(tick, _)| *tick), Some(600));
+        assert!(matches!(
+            tempo_abs[1].1,
+            MidiEventKind::Meta(MidiMeta::Tempo {
+                microseconds_per_quarter: 500_000
+            })
+        ));
+        assert!(matches!(
+            tempo_abs[2].1,
+            MidiEventKind::Meta(MidiMeta::Tempo {
+                microseconds_per_quarter: 1_000_000
+            })
+        ));
+
+        assert_eq!(file.tracks[1].name.as_deref(), Some("Lead"));
+        let events = absolute_events(&file.tracks[1]);
+        assert_eq!(events.last().map(|(tick, _)| *tick), Some(600));
+        let cc7 = events.iter().find_map(|(_, kind)| match kind {
+            MidiEventKind::Channel(MidiMessage::ControlChange {
+                channel: 2,
+                controller: 7,
+                value,
+            }) => Some(*value),
+            _ => None,
+        });
+        let cc10 = events.iter().find_map(|(_, kind)| match kind {
+            MidiEventKind::Channel(MidiMessage::ControlChange {
+                channel: 2,
+                controller: 10,
+                value,
+            }) => Some(*value),
+            _ => None,
+        });
+        assert_eq!(cc7, Some(64));
+        assert_eq!(cc10, Some(0));
+
+        // Event order at tick 120: clip 0 (Repeated) pass 0 NoteOn before
+        // clip 1 NoteOff, because clips are flattened in track clip order.
+        let at_120: Vec<MidiMessage> = events
+            .iter()
+            .filter(|(tick, _)| *tick == 120)
+            .filter_map(|(_, kind)| match kind {
+                MidiEventKind::Channel(message) => Some(*message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            at_120,
+            vec![
+                MidiMessage::NoteOn {
+                    channel: 2,
+                    key: 62,
+                    velocity: 90
+                },
+                MidiMessage::NoteOff {
+                    channel: 2,
+                    key: 64,
+                    velocity: 0
+                }
+            ]
+        );
+        // Offset skipped the absolute-0 key-50 event; pass 1 repeats at +240.
+        let notes: Vec<(u64, u8, u8)> = events
+            .iter()
+            .filter_map(|(tick, kind)| match kind {
+                MidiEventKind::Channel(MidiMessage::NoteOn { key, velocity, .. }) => {
+                    Some((*tick, *key, *velocity))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes, vec![(0, 64, 80), (120, 62, 90), (360, 62, 90)]);
+
+        let bytes_first = file.to_smf_bytes()?;
+        let bytes_second = project.to_midi_file()?.to_smf_bytes()?;
+        assert_eq!(bytes_first, bytes_second);
+        let parsed = MidiFile::parse(&bytes_first)?;
+        assert_eq!(parsed, file);
+        assert_eq!(parsed.to_smf_bytes()?, bytes_first);
+        Ok(())
+    }
+
+    #[test]
+    fn daw_to_midi_file_applies_mute_solo_and_gain_clamp() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut project = daw_simple_project(69, 100);
+        let mut second = daw_track("Second", 1, vec![daw_clip(0, 1, 480, 0, 72, 90, 480)]);
+        second.gain = 3.0;
+        second.pan = 1.0;
+        let third = daw_track("Third", 2, vec![daw_clip(0, 1, 480, 0, 76, 80, 480)]);
+        project.tracks.push(second);
+        project.tracks.push(third);
+        let file = project.to_midi_file()?;
+        assert_eq!(file.tracks.len(), 4);
+        let second_events = absolute_events(&file.tracks[2]);
+        assert!(second_events.iter().any(|(_, kind)| matches!(
+            kind,
+            MidiEventKind::Channel(MidiMessage::ControlChange {
+                controller: 7,
+                value: 127,
+                ..
+            })
+        )));
+        assert!(second_events.iter().any(|(_, kind)| matches!(
+            kind,
+            MidiEventKind::Channel(MidiMessage::ControlChange {
+                controller: 10,
+                value: 127,
+                ..
+            })
+        )));
+
+        project.tracks[1].muted = true;
+        let muted = project.to_midi_file()?;
+        assert_eq!(muted.tracks.len(), 3);
+        assert_eq!(muted.tracks[1].name.as_deref(), Some("Lead"));
+        assert_eq!(muted.tracks[2].name.as_deref(), Some("Third"));
+
+        project.tracks[1].muted = false;
+        project.tracks[2].solo = true;
+        let solo = project.to_midi_file()?;
+        assert_eq!(solo.tracks.len(), 2);
+        assert_eq!(solo.tracks[1].name.as_deref(), Some("Third"));
+
+        project.tracks[2].muted = true;
+        project.tracks[0].muted = true;
+        project.tracks[1].muted = true;
+        let all_muted = project.to_midi_file()?;
+        assert_eq!(all_muted.tracks.len(), 1);
+        assert_eq!(all_muted.tracks[0].name.as_deref(), Some("Tempo Map"));
+        assert!(all_muted.to_smf_bytes()?.len() > 14);
+        Ok(())
+    }
+
+    #[test]
+    fn daw_smf_writer_rejects_invalid_models() {
+        let file = match daw_simple_project(69, 100).to_midi_file() {
+            Ok(value) => value,
+            Err(error) => panic!("midi: {error}"),
+        };
+        assert!(file.to_smf_bytes().is_ok());
+
+        let mut bad = file.clone();
+        bad.format = MidiFormat::Format0;
+        assert_eq!(bad.to_smf_bytes(), Err(MidiError::InvalidHeader));
+
+        bad = file.clone();
+        bad.division = 0;
+        assert_eq!(bad.to_smf_bytes(), Err(MidiError::InvalidData));
+        bad = file.clone();
+        bad.division = 0x8000;
+        assert_eq!(bad.to_smf_bytes(), Err(MidiError::UnsupportedDivision));
+
+        bad = file.clone();
+        if let Some(track) = bad.tracks.first_mut() {
+            track.events.pop();
+        }
+        assert_eq!(bad.to_smf_bytes(), Err(MidiError::InvalidChunk));
+
+        bad = file.clone();
+        if let Some(track) = bad.tracks.get_mut(1) {
+            track.events.insert(
+                0,
+                MidiEvent {
+                    delta_ticks: 0,
+                    kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                        channel: 0,
+                        key: 60,
+                        velocity: 0,
+                    }),
+                },
+            );
+        }
+        assert_eq!(bad.to_smf_bytes(), Err(MidiError::InvalidData));
+
+        bad = file.clone();
+        if let Some(track) = bad.tracks.get_mut(1) {
+            track.events.insert(
+                0,
+                MidiEvent {
+                    delta_ticks: 0,
+                    kind: MidiEventKind::Meta(MidiMeta::Unknown {
+                        meta_type: 0x51,
+                        data: vec![0, 0, 1],
+                    }),
+                },
+            );
+        }
+        assert_eq!(bad.to_smf_bytes(), Err(MidiError::InvalidMeta));
+
+        bad = file.clone();
+        if let Some(track) = bad.tracks.get_mut(1) {
+            track.events[0].delta_ticks = MAX_DAW_TICK as u32 + 1;
+        }
+        assert_eq!(bad.to_smf_bytes(), Err(MidiError::LimitExceeded));
+    }
+
+    #[test]
+    fn daw_render_produces_finite_tone_and_is_deterministic(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let project = daw_simple_project(69, 100);
+        let options = mono_render_options();
+        let render = project.render_to_pcm(&options)?;
+        assert_eq!(render.sample_rate, 44_100);
+        assert_eq!(render.channels, 1);
+        assert_eq!(render.note_count, 1);
+        assert!(render.duration_seconds > 0.5);
+        assert!(render.max_peak > 0.01 && render.max_peak <= 1.0);
+        assert!(render.samples.iter().all(|sample| sample.is_finite()));
+        let energy = rms(&render.samples);
+        assert!(energy > 0.01);
+        let frequency = estimate_frequency(&render.samples, 44_100, 0.05, 0.4);
+        assert!((frequency - 440.0).abs() < 15.0, "frequency={frequency}");
+
+        let again = project.render_to_pcm(&options)?;
+        assert_eq!(render.samples.len(), again.samples.len());
+        for (left, right) in render.samples.iter().zip(again.samples.iter()) {
+            assert_eq!(left.to_bits(), right.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn daw_render_gain_mute_and_solo_semantics() -> Result<(), Box<dyn std::error::Error>> {
+        let options = mono_render_options();
+        let mut quiet = daw_simple_project(69, 100);
+        quiet.tracks[0].gain = 0.25;
+        let loud = daw_simple_project(69, 100);
+        let quiet_render = quiet.render_to_pcm(&options)?;
+        let loud_render = loud.render_to_pcm(&options)?;
+        assert!(rms(&quiet_render.samples) > 0.0);
+        assert!(rms(&quiet_render.samples) < rms(&loud_render.samples));
+
+        let mut zero = quiet.clone();
+        zero.tracks[0].gain = 0.0;
+        let zero_render = zero.render_to_pcm(&options)?;
+        assert_eq!(zero_render.max_peak, 0.0);
+        assert!(zero_render.samples.iter().all(|sample| *sample == 0.0));
+
+        let mut overdriven = loud.clone();
+        overdriven.tracks[0].gain = 4.0;
+        let overdriven_render = overdriven.render_to_pcm(&options)?;
+        assert!(overdriven_render
+            .samples
+            .iter()
+            .all(|sample| sample.is_finite()));
+        assert!(overdriven_render.max_peak <= 1.0);
+
+        let mut two = daw_simple_project(69, 100);
+        let mut second = daw_track("Second", 1, vec![daw_clip(0, 1, 480, 0, 76, 90, 480)]);
+        second.solo = false;
+        two.tracks.push(second);
+        let mut muted_first = two.clone();
+        muted_first.tracks[0].muted = true;
+        let mut solo_second = two.clone();
+        solo_second.tracks[1].solo = true;
+        let muted_render = muted_first.render_to_pcm(&options)?;
+        let solo_render = solo_second.render_to_pcm(&options)?;
+        assert_eq!(muted_render.samples, solo_render.samples);
+        assert_eq!(muted_render.note_count, 1);
+
+        let mut all_muted = two;
+        all_muted.tracks[0].muted = true;
+        all_muted.tracks[1].muted = true;
+        let silent = all_muted.render_to_pcm(&options)?;
+        assert_eq!(silent.note_count, 0);
+        assert!((silent.duration_seconds - 0.5).abs() < 0.002);
+        assert!(silent.samples.iter().all(|sample| *sample == 0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn daw_render_track_pan_uses_constant_power_stereo() -> Result<(), Box<dyn std::error::Error>> {
+        let mut options = mono_render_options();
+        options.channels = 2;
+        let mut left_project = daw_simple_project(69, 100);
+        left_project.tracks[0].pan = -1.0;
+        let mut right_project = left_project.clone();
+        right_project.tracks[0].pan = 1.0;
+        let left_render = left_project.render_to_pcm(&options)?;
+        let right_render = right_project.render_to_pcm(&options)?;
+        let left_rms = rms(&left_render.samples);
+        let right_rms = rms(&right_render.samples);
+        let left_left: Vec<f32> = left_render.samples.iter().step_by(2).copied().collect();
+        let left_right: Vec<f32> = left_render
+            .samples
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .copied()
+            .collect();
+        let right_left: Vec<f32> = right_render.samples.iter().step_by(2).copied().collect();
+        let right_right: Vec<f32> = right_render
+            .samples
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .copied()
+            .collect();
+        assert!(rms(&left_left) > rms(&left_right));
+        assert_eq!(rms(&left_right), 0.0);
+        assert!(rms(&right_right) > rms(&right_left));
+        assert_eq!(rms(&right_left), 0.0);
+        assert!(left_rms > 0.01 && right_rms > 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn daw_render_loop_options_and_limits_return_typed_errors(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let project = daw_simple_project(69, 100);
+        let mut looped = mono_render_options();
+        looped.loop_count = 2;
+        let render = project.render_to_pcm(&looped)?;
+        assert_eq!(render.note_count, 2);
+        let single = project.render_to_pcm(&mono_render_options())?;
+        assert!(render.duration_seconds > single.duration_seconds * 1.8);
+
+        let mut too_few_samples = mono_render_options();
+        too_few_samples.max_samples = 100;
+        assert!(matches!(
+            project.render_to_pcm(&too_few_samples),
+            Err(DawError::Audio(MidiAudioError::LimitExceeded))
+        ));
+        let mut too_short = mono_render_options();
+        too_short.max_duration_seconds = 0.1;
+        assert!(matches!(
+            project.render_to_pcm(&too_short),
+            Err(DawError::Audio(MidiAudioError::LimitExceeded))
+        ));
+        let mut bad_rate = mono_render_options();
+        bad_rate.sample_rate = 1;
+        assert!(matches!(
+            project.render_to_pcm(&bad_rate),
+            Err(DawError::Audio(MidiAudioError::InvalidSampleRate))
+        ));
+        let mut loud_project = project.clone();
+        loud_project.master_gain = 4.0;
+        let mut loud_options = mono_render_options();
+        loud_options.master_gain = 2.0;
+        assert!(matches!(
+            loud_project.render_to_pcm(&loud_options),
+            Err(DawError::MasterGainOverflow(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn daw_write_wav_round_trips_and_cleans_up() -> Result<(), Box<dyn std::error::Error>> {
+        let project = daw_simple_project(69, 100);
+        let options = mono_render_options();
+        let render = project.render_to_pcm(&options)?;
+        let path =
+            std::env::temp_dir().join(format!("threetone_midi_t320h_{}.wav", std::process::id()));
+        project.write_wav(&path, &options)?;
+        let loaded = AudioAsset::load_wav(&path);
+        let _ = std::fs::remove_file(&path);
+        let loaded = loaded?;
+        assert_eq!(loaded.buffer().spec().sample_rate, render.sample_rate);
+        assert_eq!(loaded.buffer().spec().channels, render.channels);
+        assert_eq!(loaded.buffer().samples(), render.samples.as_slice());
+        Ok(())
+    }
+
+    #[test]
+    fn daw_import_format0_round_trips_notes_tempo_and_timing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut body = Vec::new();
+        push_meta(&mut body, 0, 0x03, b"Piano");
+        push_meta(&mut body, 0, 0x51, &tempo_bytes(400_000));
+        push_event(&mut body, 0, &[0xC0, 5]);
+        push_event(&mut body, 0, &[0x90, 60, 100]);
+        push_event(&mut body, 480, &[0x80, 60, 0]);
+        push_event(&mut body, 0, &[0x90, 64, 90]);
+        push_event(&mut body, 240, &[0x80, 64, 0]);
+        push_meta(&mut body, 0, 0x2F, &[]);
+        let file = MidiFile::parse(&single_track_file(480, &body))?;
+        let project = import_midi_file(&file, Some("Imported Song"))?;
+        assert_eq!(project.name, "Imported Song");
+        assert_eq!(project.division, 480);
+        assert!((project.initial_bpm - 150.0).abs() < 0.0001);
+        assert!(project.tempo_changes.is_empty());
+        assert_eq!(project.tracks.len(), 1);
+        assert_eq!(project.tracks[0].name, "Piano");
+        assert_eq!(project.tracks[0].channel, 0);
+        assert_eq!(project.tracks[0].clips.len(), 1);
+        assert_eq!(project.tracks[0].clips[0].length_ticks, 720);
+
+        let exported = project.to_midi_file()?;
+        let original_notes: Vec<(u8, u8, u8, u64, u64)> = file
+            .to_note_events()?
+            .into_iter()
+            .map(|note| {
+                (
+                    note.channel,
+                    note.key,
+                    note.velocity,
+                    note.start_tick,
+                    note.duration_ticks,
+                )
+            })
+            .collect();
+        let exported_notes: Vec<(u8, u8, u8, u64, u64)> = exported
+            .to_note_events()?
+            .into_iter()
+            .map(|note| {
+                (
+                    note.channel,
+                    note.key,
+                    note.velocity,
+                    note.start_tick,
+                    note.duration_ticks,
+                )
+            })
+            .collect();
+        assert_eq!(exported_notes, original_notes);
+        assert!((exported.ticks_to_seconds(720)? - 0.6).abs() < 0.0001);
+        Ok(())
+    }
+
+    #[test]
+    fn daw_import_format1_splits_tracks_and_collects_tempo_changes(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut conductor = Vec::new();
+        push_meta(&mut conductor, 0, 0x03, b"Conductor");
+        push_meta(&mut conductor, 0, 0x51, &tempo_bytes(500_000));
+        push_meta(&mut conductor, 480, 0x51, &tempo_bytes(250_000));
+        push_meta(&mut conductor, 480, 0x2F, &[]);
+        let mut keys = Vec::new();
+        push_meta(&mut keys, 0, 0x03, b"Keys");
+        push_event(&mut keys, 0, &[0x90, 60, 100]);
+        push_event(&mut keys, 480, &[0x80, 60, 0]);
+        push_meta(&mut keys, 0, 0x2F, &[]);
+        let mut bass = Vec::new();
+        push_meta(&mut bass, 0, 0x03, b"Bass");
+        push_event(&mut bass, 240, &[0x91, 36, 110]);
+        push_event(&mut bass, 240, &[0x81, 36, 0]);
+        push_meta(&mut bass, 0, 0x2F, &[]);
+        let bytes = smf(
+            1,
+            480,
+            &[
+                track_chunk(&conductor),
+                track_chunk(&keys),
+                track_chunk(&bass),
+            ],
+        );
+        let file = MidiFile::parse(&bytes)?;
+        let project = import_midi_file(&file, None)?;
+        assert_eq!(project.name, "Imported MIDI");
+        assert!((project.initial_bpm - 120.0).abs() < 0.0001);
+        assert_eq!(project.tempo_changes.len(), 1);
+        assert_eq!(project.tempo_changes[0].tick, 480);
+        assert!((project.tempo_changes[0].bpm - 240.0).abs() < 0.0001);
+        assert_eq!(project.tracks.len(), 2);
+        assert_eq!(project.tracks[0].name, "Keys");
+        assert_eq!(project.tracks[0].channel, 0);
+        assert_eq!(project.tracks[1].name, "Bass");
+        assert_eq!(project.tracks[1].channel, 1);
+
+        let exported = project.to_midi_file()?;
+        assert_eq!(exported.format, MidiFormat::Format1);
+        assert_eq!(exported.tracks.len(), 3);
+        let mut original_notes: Vec<(u8, u8, u8, u64, u64)> = file
+            .to_note_events()?
+            .into_iter()
+            .map(|note| {
+                (
+                    note.channel,
+                    note.key,
+                    note.velocity,
+                    note.start_tick,
+                    note.duration_ticks,
+                )
+            })
+            .collect();
+        let mut exported_notes: Vec<(u8, u8, u8, u64, u64)> = exported
+            .to_note_events()?
+            .into_iter()
+            .map(|note| {
+                (
+                    note.channel,
+                    note.key,
+                    note.velocity,
+                    note.start_tick,
+                    note.duration_ticks,
+                )
+            })
+            .collect();
+        original_notes.sort_unstable();
+        exported_notes.sort_unstable();
+        assert_eq!(exported_notes, original_notes);
+        Ok(())
+    }
+
+    #[test]
+    fn daw_import_sanitizes_duplicate_names_and_handles_empty_file(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let long_name = "Очень длинное имя трека ".repeat(20);
+        let mut track_a = Vec::new();
+        push_meta(&mut track_a, 0, 0x03, long_name.as_bytes());
+        push_event(&mut track_a, 0, &[0x90, 60, 100]);
+        push_event(&mut track_a, 480, &[0x80, 60, 0]);
+        push_meta(&mut track_a, 0, 0x2F, &[]);
+        let mut track_b = Vec::new();
+        push_meta(&mut track_b, 0, 0x03, long_name.as_bytes());
+        push_event(&mut track_b, 0, &[0x91, 64, 90]);
+        push_event(&mut track_b, 480, &[0x81, 64, 0]);
+        push_meta(&mut track_b, 0, 0x2F, &[]);
+        let bytes = smf(1, 480, &[track_chunk(&track_a), track_chunk(&track_b)]);
+        let file = MidiFile::parse(&bytes)?;
+        let project = import_midi_file(&file, Some("Names"))?;
+        assert_eq!(project.tracks.len(), 2);
+        assert!(project.tracks[0].name.len() <= MAX_DAW_NAME_BYTES);
+        assert!(project.tracks[1].name.len() <= MAX_DAW_NAME_BYTES);
+        assert_ne!(project.tracks[0].name, project.tracks[1].name);
+
+        let mut empty = Vec::new();
+        push_meta(&mut empty, 0, 0x2F, &[]);
+        let bytes = single_track_file(480, &empty);
+        let file = MidiFile::parse(&bytes)?;
+        let project = import_midi_file(&file, None)?;
+        assert_eq!(project.tracks.len(), 1);
+        assert!(project.tracks[0].clips.is_empty());
+        let exported = project.to_midi_file()?;
+        assert_eq!(exported.format, MidiFormat::Format1);
+        assert!(exported.to_smf_bytes()?.len() > 14);
+        Ok(())
+    }
+
+    #[test]
+    fn daw_import_rejects_invalid_inputs() {
+        let mut invalid_division = daw_simple_project(60, 100);
+        invalid_division.division = 0;
+        let file = MidiFile {
+            format: MidiFormat::Format0,
+            division: 480,
+            tracks: vec![MidiTrack {
+                name: None,
+                events: vec![MidiEvent {
+                    delta_ticks: 0,
+                    kind: MidiEventKind::Meta(MidiMeta::EndOfTrack),
+                }],
+            }],
+        };
+        assert!(import_midi_file(&file, Some("")).is_err());
+        let mut bad_div_file = file.clone();
+        bad_div_file.division = 0;
+        assert!(matches!(
+            import_midi_file(&bad_div_file, None),
+            Err(DawError::Midi(MidiError::InvalidData))
+        ));
+        let mut bad_format = file.clone();
+        bad_format.format = MidiFormat::Format0;
+        bad_format.tracks.push(MidiTrack {
+            name: None,
+            events: vec![MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Meta(MidiMeta::EndOfTrack),
+            }],
+        });
+        assert!(matches!(
+            import_midi_file(&bad_format, None),
+            Err(DawError::Midi(MidiError::InvalidHeader))
+        ));
+        let mut bad_event = file.clone();
+        bad_event.tracks[0].events.insert(
+            0,
+            MidiEvent {
+                delta_ticks: 0,
+                kind: MidiEventKind::Channel(MidiMessage::NoteOn {
+                    channel: 0,
+                    key: 60,
+                    velocity: 0,
+                }),
+            },
+        );
+        assert!(matches!(
+            import_midi_file(&bad_event, None),
+            Err(DawError::InvalidEvent { .. })
+        ));
+        let _ = invalid_division;
+    }
+
+    #[test]
+    fn daw_error_display_is_russian() {
+        let errors = [
+            DawError::EmptyProject,
+            DawError::InvalidDivision(0),
+            DawError::InvalidBpm(f64::NAN),
+            DawError::InvalidGain(9.0),
+            DawError::InvalidPan(2.0),
+            DawError::InvalidChannel(16),
+            DawError::DuplicateTrackName("Lead".to_owned()),
+            DawError::LimitExceeded {
+                kind: "треки",
+                limit: 1,
+                found: 2,
+            },
+            DawError::TickOverflow,
+            DawError::MasterGainOverflow(8.0),
+            DawError::UnsupportedSchema("2".to_owned()),
+            DawError::JsonNotAllowed,
+            DawError::OgonTooLarge { size: 2, limit: 1 },
+            DawError::Serialization("тест".to_owned()),
+        ];
+        for error in errors {
+            let text = error.to_string();
+            assert!(text.starts_with("ошибка DAW:"), "text={text}");
+            assert!(text
+                .chars()
+                .any(|ch| ('\u{0400}'..='\u{04FF}').contains(&ch)));
+        }
     }
 }

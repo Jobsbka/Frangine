@@ -1,6 +1,6 @@
 //! Allocation-free core audio processors corresponding to the legacy audio nodes.
 
-use crate::audio::{AudioBuffer, AudioError, AudioSpec};
+use crate::audio::{AudioBuffer, AudioError, AudioSpec, MAX_BUFFER_FRAMES};
 use crate::audio_asset::{AudioAsset, AudioAssetError};
 use crate::dsp::{BiquadFilter, BiquadType, DspError};
 use std::fmt;
@@ -853,6 +853,974 @@ impl AudioProcessor for MixerProcessor {
     }
 }
 
+#[derive(Clone, Debug)]
+/// Delay processor with feedback and mix control.
+pub struct DelayProcessor {
+    delay_seconds: f32,
+    feedback: f32,
+    mix: f32,
+    spec: Option<AudioSpec>,
+    delay_lines: Vec<f32>,
+    write_positions: Vec<usize>,
+    delay_capacity_frames: usize,
+}
+
+const MAX_DELAY_SECONDS: f32 = 10.0;
+const MAX_DELAY_TOTAL_SAMPLES: usize = 48_000 * 64 * 10; // 10s * 48kHz * 64ch upper bound guard
+
+impl DelayProcessor {
+    /// Create a new delay processor.
+    pub fn new(delay_seconds: f32, feedback: f32, mix: f32) -> Result<Self, AudioNodeError> {
+        Self::validate_delay_seconds(delay_seconds)?;
+        Self::validate_feedback(feedback)?;
+        Self::validate_mix(mix)?;
+        Ok(Self {
+            delay_seconds,
+            feedback,
+            mix,
+            spec: None,
+            delay_lines: Vec::new(),
+            write_positions: Vec::new(),
+            delay_capacity_frames: 0,
+        })
+    }
+
+    fn validate_delay_seconds(seconds: f32) -> Result<(), AudioNodeError> {
+        if !(0.0..=MAX_DELAY_SECONDS).contains(&seconds) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    fn validate_feedback(feedback: f32) -> Result<(), AudioNodeError> {
+        if !(0.0..1.0).contains(&feedback) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    fn validate_mix(mix: f32) -> Result<(), AudioNodeError> {
+        if !(0.0..=1.0).contains(&mix) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    /// Set the delay time in seconds.
+    pub fn set_delay_seconds(&mut self, seconds: f32) -> Result<(), AudioNodeError> {
+        Self::validate_delay_seconds(seconds)?;
+        if let Some(spec) = self.spec {
+            let max_frames = Self::capacity_frames_for_spec(spec)?;
+            let requested = Self::delay_frames_for(seconds, spec.sample_rate);
+            if requested > max_frames.saturating_sub(1) {
+                return Err(AudioNodeError::InvalidParameter);
+            }
+        }
+        self.delay_seconds = seconds;
+        Ok(())
+    }
+
+    /// Set the feedback coefficient (0..<1).
+    pub fn set_feedback(&mut self, feedback: f32) -> Result<(), AudioNodeError> {
+        Self::validate_feedback(feedback)?;
+        self.feedback = feedback;
+        Ok(())
+    }
+
+    /// Set the mix/wet level (0..=1).
+    pub fn set_mix(&mut self, mix: f32) -> Result<(), AudioNodeError> {
+        Self::validate_mix(mix)?;
+        self.mix = mix;
+        Ok(())
+    }
+
+    /// Delay time in seconds.
+    #[must_use]
+    pub fn delay_seconds(&self) -> f32 {
+        self.delay_seconds
+    }
+
+    /// Feedback coefficient.
+    #[must_use]
+    pub fn feedback(&self) -> f32 {
+        self.feedback
+    }
+
+    /// Wet mix level.
+    #[must_use]
+    pub fn mix(&self) -> f32 {
+        self.mix
+    }
+
+    fn capacity_frames_for_spec(spec: AudioSpec) -> Result<usize, AudioNodeError> {
+        let frames = (f64::from(MAX_DELAY_SECONDS) * f64::from(spec.sample_rate)).ceil() as usize;
+        let frames = frames
+            .checked_add(1)
+            .ok_or(AudioNodeError::InvalidParameter)?;
+        let total = frames
+            .checked_mul(usize::from(spec.channels))
+            .ok_or(AudioNodeError::InvalidParameter)?;
+        if total > MAX_DELAY_TOTAL_SAMPLES {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(frames)
+    }
+
+    fn delay_frames_for(delay_seconds: f32, sample_rate: u32) -> usize {
+        let frames = (f64::from(delay_seconds) * f64::from(sample_rate)).round();
+        if !frames.is_finite() || frames <= 0.0 {
+            0
+        } else if frames > (usize::MAX as f64) {
+            usize::MAX
+        } else {
+            frames as usize
+        }
+    }
+}
+
+impl AudioProcessor for DelayProcessor {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        let spec = spec.validate()?;
+        let capacity_frames = Self::capacity_frames_for_spec(spec)?;
+        let requested = Self::delay_frames_for(self.delay_seconds, spec.sample_rate);
+        if requested > capacity_frames.saturating_sub(1) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        let channels = usize::from(spec.channels);
+        let total = capacity_frames
+            .checked_mul(channels)
+            .ok_or(AudioNodeError::InvalidParameter)?;
+        self.delay_lines = vec![0.0_f32; total];
+        self.write_positions = vec![0_usize; channels];
+        self.delay_capacity_frames = capacity_frames;
+        self.spec = Some(spec);
+        Ok(())
+    }
+
+    fn process(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let spec = self.spec.ok_or(AudioNodeError::NotPrepared)?;
+        if buffer.spec() != spec {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        let channels = usize::from(spec.channels);
+        if self.delay_lines.len() != channels * self.delay_capacity_frames
+            || self.write_positions.len() != channels
+            || self.delay_capacity_frames == 0
+        {
+            return Err(AudioNodeError::NotPrepared);
+        }
+        let delay_frames = Self::delay_frames_for(self.delay_seconds, spec.sample_rate)
+            .min(self.delay_capacity_frames.saturating_sub(1));
+        let mix = self.mix;
+        let feedback = self.feedback;
+        let dry_gain = 1.0 - mix;
+        let frames = buffer.frames();
+
+        for frame in 0..frames {
+            let base = frame * channels;
+            for ch in 0..channels {
+                let ch_offset = ch * self.delay_capacity_frames;
+                let wp = self.write_positions[ch];
+                let input = buffer.samples()[base + ch];
+                let delayed = if delay_frames == 0 {
+                    input
+                } else {
+                    let rp = (wp + self.delay_capacity_frames - delay_frames)
+                        % self.delay_capacity_frames;
+                    self.delay_lines[ch_offset + rp]
+                };
+                let write_value = if delay_frames == 0 {
+                    sanitize_sample(input)
+                } else {
+                    sanitize_sample(input + delayed * feedback)
+                };
+                self.delay_lines[ch_offset + wp] = write_value;
+                self.write_positions[ch] = (wp + 1) % self.delay_capacity_frames;
+                let out = if delay_frames == 0 {
+                    input
+                } else {
+                    input * dry_gain + delayed * mix
+                };
+                buffer.samples_mut()[base + ch] = sanitize_sample(out);
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        for sample in &mut self.delay_lines {
+            *sample = 0.0;
+        }
+        for pos in &mut self.write_positions {
+            *pos = 0;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CombLine {
+    buffer: Vec<f32>,
+    pos: usize,
+    damp_state: f32,
+}
+
+impl CombLine {
+    fn new(len: usize) -> Self {
+        Self {
+            buffer: vec![0.0; len.max(1)],
+            pos: 0,
+            damp_state: 0.0,
+        }
+    }
+
+    fn process(&mut self, input: f32, feedback: f32, damping: f32) -> f32 {
+        let len = self.buffer.len();
+        if len == 0 {
+            return sanitize_sample(input);
+        }
+        let pos = self.pos % len;
+        let output = self.buffer[pos];
+        self.damp_state = sanitize_sample(output * (1.0 - damping) + self.damp_state * damping);
+        self.buffer[pos] = sanitize_sample(input + self.damp_state * feedback);
+        self.pos = (pos + 1) % len;
+        sanitize_sample(output)
+    }
+
+    fn reset(&mut self) {
+        for s in &mut self.buffer {
+            *s = 0.0;
+        }
+        self.pos = 0;
+        self.damp_state = 0.0;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AllpassLine {
+    buffer: Vec<f32>,
+    pos: usize,
+}
+
+impl AllpassLine {
+    fn new(len: usize) -> Self {
+        Self {
+            buffer: vec![0.0; len.max(1)],
+            pos: 0,
+        }
+    }
+
+    fn process(&mut self, input: f32, feedback: f32) -> f32 {
+        let len = self.buffer.len();
+        if len == 0 {
+            return sanitize_sample(input);
+        }
+        let pos = self.pos % len;
+        let buffered = self.buffer[pos];
+        let output = sanitize_sample(-input + buffered);
+        self.buffer[pos] = sanitize_sample(input + buffered * feedback);
+        self.pos = (pos + 1) % len;
+        output
+    }
+
+    fn reset(&mut self) {
+        for s in &mut self.buffer {
+            *s = 0.0;
+        }
+        self.pos = 0;
+    }
+}
+
+const REVERB_COMB_TUNINGS: [usize; 4] = [1557, 1617, 1491, 1422];
+const REVERB_ALLPASS_TUNINGS: [usize; 2] = [225, 556];
+const REVERB_REFERENCE_SAMPLE_RATE: f32 = 44_100.0;
+const MAX_REVERB_DECAY: f32 = 20.0;
+
+#[derive(Clone, Debug)]
+/// Simple deterministic Schroeder reverb processor.
+pub struct ReverbProcessor {
+    room_size: f32,
+    decay: f32,
+    damping: f32,
+    mix: f32,
+    spec: Option<AudioSpec>,
+    combs: Vec<CombLine>,
+    allpasses: Vec<AllpassLine>,
+}
+
+impl ReverbProcessor {
+    /// Create a new reverb processor.
+    pub fn new(room_size: f32, decay: f32, damping: f32, mix: f32) -> Result<Self, AudioNodeError> {
+        Self::validate_room_size(room_size)?;
+        Self::validate_decay(decay)?;
+        Self::validate_damping(damping)?;
+        Self::validate_mix(mix)?;
+        Ok(Self {
+            room_size,
+            decay,
+            damping,
+            mix,
+            spec: None,
+            combs: Vec::new(),
+            allpasses: Vec::new(),
+        })
+    }
+
+    fn validate_room_size(room_size: f32) -> Result<(), AudioNodeError> {
+        if !(0.0..=1.0).contains(&room_size) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    fn validate_decay(decay: f32) -> Result<(), AudioNodeError> {
+        if !decay.is_finite() || decay <= 0.0 || decay > MAX_REVERB_DECAY {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    fn validate_damping(damping: f32) -> Result<(), AudioNodeError> {
+        if !(0.0..=1.0).contains(&damping) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    fn validate_mix(mix: f32) -> Result<(), AudioNodeError> {
+        if !(0.0..=1.0).contains(&mix) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    /// Set room size (0..=1).
+    pub fn set_room_size(&mut self, room_size: f32) -> Result<(), AudioNodeError> {
+        Self::validate_room_size(room_size)?;
+        self.room_size = room_size;
+        Ok(())
+    }
+
+    /// Set decay time/amount (0 < decay <= 20).
+    pub fn set_decay(&mut self, decay: f32) -> Result<(), AudioNodeError> {
+        Self::validate_decay(decay)?;
+        self.decay = decay;
+        Ok(())
+    }
+
+    /// Set damping (0..=1).
+    pub fn set_damping(&mut self, damping: f32) -> Result<(), AudioNodeError> {
+        Self::validate_damping(damping)?;
+        self.damping = damping;
+        Ok(())
+    }
+
+    /// Set mix/wet level (0..=1).
+    pub fn set_mix(&mut self, mix: f32) -> Result<(), AudioNodeError> {
+        Self::validate_mix(mix)?;
+        self.mix = mix;
+        Ok(())
+    }
+
+    /// Room size.
+    #[must_use]
+    pub fn room_size(&self) -> f32 {
+        self.room_size
+    }
+    /// Decay.
+    #[must_use]
+    pub fn decay(&self) -> f32 {
+        self.decay
+    }
+    /// Damping.
+    #[must_use]
+    pub fn damping(&self) -> f32 {
+        self.damping
+    }
+    /// Wet mix.
+    #[must_use]
+    pub fn mix(&self) -> f32 {
+        self.mix
+    }
+
+    fn scaled_delay(base: usize, sample_rate: u32, room_size: f32) -> usize {
+        let scale = (sample_rate as f32 / REVERB_REFERENCE_SAMPLE_RATE).max(0.1);
+        let room_scale = 0.25 + room_size * 0.75;
+        let v = (base as f32 * scale * room_scale).round();
+        if !v.is_finite() || v < 1.0 {
+            1
+        } else if v > (MAX_BUFFER_FRAMES as f32) {
+            MAX_BUFFER_FRAMES
+        } else {
+            v as usize
+        }
+    }
+
+    fn comb_feedback(&self) -> f32 {
+        // Map decay to feedback in a safe range (< 1.0).
+        let room = 0.75 + self.room_size * 0.23;
+        let base = room * (self.decay / (0.5 + self.decay));
+        base.clamp(0.0, 0.98)
+    }
+}
+
+impl AudioProcessor for ReverbProcessor {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        let spec = spec.validate()?;
+        let channels = usize::from(spec.channels);
+        let mut combs = Vec::with_capacity(channels * REVERB_COMB_TUNINGS.len());
+        let mut allpasses = Vec::with_capacity(channels * REVERB_ALLPASS_TUNINGS.len());
+        for _ch in 0..channels {
+            for &t in &REVERB_COMB_TUNINGS {
+                let len = Self::scaled_delay(t, spec.sample_rate, self.room_size);
+                combs.push(CombLine::new(len));
+            }
+            for &t in &REVERB_ALLPASS_TUNINGS {
+                let len = Self::scaled_delay(t, spec.sample_rate, 1.0);
+                allpasses.push(AllpassLine::new(len));
+            }
+        }
+        self.combs = combs;
+        self.allpasses = allpasses;
+        self.spec = Some(spec);
+        Ok(())
+    }
+
+    fn process(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let spec = self.spec.ok_or(AudioNodeError::NotPrepared)?;
+        if buffer.spec() != spec {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        let channels = usize::from(spec.channels);
+        let comb_count = REVERB_COMB_TUNINGS.len();
+        let allpass_count = REVERB_ALLPASS_TUNINGS.len();
+        if self.combs.len() != channels * comb_count
+            || self.allpasses.len() != channels * allpass_count
+        {
+            return Err(AudioNodeError::NotPrepared);
+        }
+        let feedback = self.comb_feedback();
+        let damping = self.damping.clamp(0.0, 1.0);
+        let mix = self.mix.clamp(0.0, 1.0);
+        let dry_gain = 1.0 - mix;
+        let frames = buffer.frames();
+        let comb_scale = 1.0 / (comb_count as f32);
+
+        for frame in 0..frames {
+            let base = frame * channels;
+            for ch in 0..channels {
+                let input = sanitize_sample(buffer.samples()[base + ch]);
+                let comb_base = ch * comb_count;
+                let mut sum = 0.0_f32;
+                for i in 0..comb_count {
+                    sum += self.combs[comb_base + i].process(input, feedback, damping);
+                }
+                let mut wet = sanitize_sample(sum * comb_scale);
+                let ap_base = ch * allpass_count;
+                for i in 0..allpass_count {
+                    wet = self.allpasses[ap_base + i].process(wet, 0.5);
+                }
+                let out = input * dry_gain + wet * mix;
+                buffer.samples_mut()[base + ch] = sanitize_sample(out);
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        for c in &mut self.combs {
+            c.reset();
+        }
+        for a in &mut self.allpasses {
+            a.reset();
+        }
+    }
+}
+
+const MAX_COMPRESSOR_RATIO: f32 = 20.0;
+const MAX_COMPRESSOR_ATTACK_MS: f32 = 5000.0;
+const MAX_COMPRESSOR_RELEASE_MS: f32 = 10_000.0;
+const MAX_COMPRESSOR_KNEE_DB: f32 = 48.0;
+const MAX_COMPRESSOR_MAKEUP_DB: f32 = 60.0;
+const MIN_COMPRESSOR_THRESHOLD_DB: f32 = -120.0;
+
+#[derive(Clone, Debug)]
+/// Dynamic-range compressor with optional stereo link.
+pub struct CompressorProcessor {
+    threshold_db: f32,
+    ratio: f32,
+    attack_ms: f32,
+    release_ms: f32,
+    knee_db: f32,
+    makeup_gain_db: f32,
+    stereo_link: bool,
+    spec: Option<AudioSpec>,
+    envelopes: Vec<f32>,
+    last_gain_reduction_db: f32,
+}
+
+impl CompressorProcessor {
+    /// Create a new compressor processor.
+    pub fn new(
+        threshold_db: f32,
+        ratio: f32,
+        attack_ms: f32,
+        release_ms: f32,
+        knee_db: f32,
+        makeup_gain_db: f32,
+        stereo_link: bool,
+    ) -> Result<Self, AudioNodeError> {
+        Self::validate_threshold(threshold_db)?;
+        Self::validate_ratio(ratio)?;
+        Self::validate_attack(attack_ms)?;
+        Self::validate_release(release_ms)?;
+        Self::validate_knee(knee_db)?;
+        Self::validate_makeup(makeup_gain_db)?;
+        Ok(Self {
+            threshold_db,
+            ratio,
+            attack_ms,
+            release_ms,
+            knee_db,
+            makeup_gain_db,
+            stereo_link,
+            spec: None,
+            envelopes: Vec::new(),
+            last_gain_reduction_db: 0.0,
+        })
+    }
+
+    fn validate_threshold(v: f32) -> Result<(), AudioNodeError> {
+        if !v.is_finite() || !(MIN_COMPRESSOR_THRESHOLD_DB..=0.0).contains(&v) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+    fn validate_ratio(v: f32) -> Result<(), AudioNodeError> {
+        if !v.is_finite() || !(1.0..=MAX_COMPRESSOR_RATIO).contains(&v) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+    fn validate_attack(v: f32) -> Result<(), AudioNodeError> {
+        if !v.is_finite() || !(0.0..=MAX_COMPRESSOR_ATTACK_MS).contains(&v) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+    fn validate_release(v: f32) -> Result<(), AudioNodeError> {
+        if !v.is_finite() || !(0.0..=MAX_COMPRESSOR_RELEASE_MS).contains(&v) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+    fn validate_knee(v: f32) -> Result<(), AudioNodeError> {
+        if !v.is_finite() || !(0.0..=MAX_COMPRESSOR_KNEE_DB).contains(&v) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+    fn validate_makeup(v: f32) -> Result<(), AudioNodeError> {
+        if !v.is_finite() || v.abs() > MAX_COMPRESSOR_MAKEUP_DB {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    /// Set threshold in dB.
+    pub fn set_threshold_db(&mut self, v: f32) -> Result<(), AudioNodeError> {
+        Self::validate_threshold(v)?;
+        self.threshold_db = v;
+        Ok(())
+    }
+    /// Set ratio.
+    pub fn set_ratio(&mut self, v: f32) -> Result<(), AudioNodeError> {
+        Self::validate_ratio(v)?;
+        self.ratio = v;
+        Ok(())
+    }
+    /// Set attack time in milliseconds.
+    pub fn set_attack_ms(&mut self, v: f32) -> Result<(), AudioNodeError> {
+        Self::validate_attack(v)?;
+        self.attack_ms = v;
+        Ok(())
+    }
+    /// Set release time in milliseconds.
+    pub fn set_release_ms(&mut self, v: f32) -> Result<(), AudioNodeError> {
+        Self::validate_release(v)?;
+        self.release_ms = v;
+        Ok(())
+    }
+    /// Set knee width in dB.
+    pub fn set_knee_db(&mut self, v: f32) -> Result<(), AudioNodeError> {
+        Self::validate_knee(v)?;
+        self.knee_db = v;
+        Ok(())
+    }
+    /// Set makeup gain in dB.
+    pub fn set_makeup_gain_db(&mut self, v: f32) -> Result<(), AudioNodeError> {
+        Self::validate_makeup(v)?;
+        self.makeup_gain_db = v;
+        Ok(())
+    }
+    /// Enable/disable stereo link.
+    pub fn set_stereo_link(&mut self, link: bool) {
+        self.stereo_link = link;
+    }
+
+    /// Threshold in dB.
+    #[must_use]
+    pub fn threshold_db(&self) -> f32 {
+        self.threshold_db
+    }
+    /// Ratio.
+    #[must_use]
+    pub fn ratio(&self) -> f32 {
+        self.ratio
+    }
+    /// Attack in ms.
+    #[must_use]
+    pub fn attack_ms(&self) -> f32 {
+        self.attack_ms
+    }
+    /// Release in ms.
+    #[must_use]
+    pub fn release_ms(&self) -> f32 {
+        self.release_ms
+    }
+    /// Knee in dB.
+    #[must_use]
+    pub fn knee_db(&self) -> f32 {
+        self.knee_db
+    }
+    /// Makeup gain in dB.
+    #[must_use]
+    pub fn makeup_gain_db(&self) -> f32 {
+        self.makeup_gain_db
+    }
+    /// Stereo link flag.
+    #[must_use]
+    pub fn stereo_link(&self) -> bool {
+        self.stereo_link
+    }
+    /// Last gain reduction in dB (positive means attenuation).
+    #[must_use]
+    pub fn gain_reduction_db(&self) -> f32 {
+        self.last_gain_reduction_db
+    }
+
+    fn coeff(ms: f32, sample_rate: f32) -> f32 {
+        if ms <= 0.0 {
+            0.0
+        } else {
+            let denom = ms * 0.001 * sample_rate;
+            if denom <= 0.0 {
+                0.0
+            } else {
+                (-1.0 / denom).exp()
+            }
+        }
+    }
+
+    fn level_to_db(level: f32) -> f32 {
+        if level <= 1.0e-12 {
+            -120.0
+        } else {
+            20.0 * level.log10()
+        }
+    }
+
+    fn compute_gain_db(&self, input_db: f32) -> f32 {
+        let threshold = self.threshold_db;
+        let ratio = self.ratio.max(1.0);
+        let knee = self.knee_db.max(0.0);
+        let half = knee * 0.5;
+        let lower = threshold - half;
+        let upper = threshold + half;
+        if knee > 0.0 && input_db > lower && input_db < upper {
+            // Soft knee quadratic region.
+            let x = input_db - lower;
+            threshold + (x * x) / (2.0 * knee) - input_db
+                + (1.0 / ratio - 1.0) * (x * x) / (2.0 * knee)
+        } else if input_db <= lower {
+            0.0
+        } else {
+            threshold + (input_db - threshold) / ratio - input_db
+        }
+    }
+}
+
+impl AudioProcessor for CompressorProcessor {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        let spec = spec.validate()?;
+        self.envelopes = vec![0.0_f32; usize::from(spec.channels)];
+        self.last_gain_reduction_db = 0.0;
+        self.spec = Some(spec);
+        Ok(())
+    }
+
+    fn process(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let spec = self.spec.ok_or(AudioNodeError::NotPrepared)?;
+        if buffer.spec() != spec {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        let channels = usize::from(spec.channels);
+        if self.envelopes.len() != channels {
+            return Err(AudioNodeError::NotPrepared);
+        }
+        let sample_rate = spec.sample_rate as f32;
+        let attack = Self::coeff(self.attack_ms, sample_rate);
+        let release = Self::coeff(self.release_ms, sample_rate);
+        let makeup = 10.0_f32.powf(self.makeup_gain_db / 20.0);
+        let frames = buffer.frames();
+
+        for frame in 0..frames {
+            let base = frame * channels;
+            // Update per-channel envelopes from abs level.
+            let mut linked_level: f32 = 0.0;
+            for ch in 0..channels {
+                let level = sanitize_sample(buffer.samples()[base + ch]).abs();
+                let env = self.envelopes[ch];
+                let coeff = if level > env { attack } else { release };
+                let instant_attack = self.attack_ms == 0.0 && level > env;
+                let instant_release = self.release_ms == 0.0 && level <= env;
+                let new_env = if instant_attack || instant_release {
+                    level
+                } else {
+                    coeff * env + (1.0 - coeff) * level
+                };
+                let new_env = sanitize_sample(new_env.max(0.0));
+                self.envelopes[ch] = new_env;
+                if new_env > linked_level {
+                    linked_level = new_env;
+                }
+            }
+
+            if self.stereo_link {
+                let input_db = Self::level_to_db(linked_level);
+                let gr_db = self.compute_gain_db(input_db).min(0.0);
+                self.last_gain_reduction_db = -gr_db;
+                let gain = sanitize_sample(10.0_f32.powf(gr_db / 20.0) * makeup);
+                for ch in 0..channels {
+                    let out = buffer.samples()[base + ch] * gain;
+                    buffer.samples_mut()[base + ch] = sanitize_sample(out);
+                }
+            } else {
+                let mut max_gr: f32 = 0.0;
+                for ch in 0..channels {
+                    let input_db = Self::level_to_db(self.envelopes[ch]);
+                    let gr_db = self.compute_gain_db(input_db).min(0.0);
+                    if -gr_db > max_gr {
+                        max_gr = -gr_db;
+                    }
+                    let gain = sanitize_sample(10.0_f32.powf(gr_db / 20.0) * makeup);
+                    let out = buffer.samples()[base + ch] * gain;
+                    buffer.samples_mut()[base + ch] = sanitize_sample(out);
+                }
+                self.last_gain_reduction_db = max_gr;
+            }
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        for e in &mut self.envelopes {
+            *e = 0.0;
+        }
+        self.last_gain_reduction_db = 0.0;
+    }
+}
+
+const MIN_LIMITER_CEILING_DB: f32 = -60.0;
+const MAX_LIMITER_RELEASE_MS: f32 = 10_000.0;
+
+#[derive(Clone, Debug)]
+/// Brickwall limiter with fast attack and smooth release.
+pub struct LimiterProcessor {
+    ceiling_db: f32,
+    release_ms: f32,
+    spec: Option<AudioSpec>,
+    gain: f32,
+    last_gain_reduction_db: f32,
+}
+
+impl LimiterProcessor {
+    /// Create a new limiter processor.
+    pub fn new(ceiling_db: f32, release_ms: f32) -> Result<Self, AudioNodeError> {
+        Self::validate_ceiling_db(ceiling_db)?;
+        Self::validate_release(release_ms)?;
+        Ok(Self {
+            ceiling_db,
+            release_ms,
+            spec: None,
+            gain: 1.0,
+            last_gain_reduction_db: 0.0,
+        })
+    }
+
+    fn validate_ceiling_db(v: f32) -> Result<(), AudioNodeError> {
+        if !v.is_finite() || !(MIN_LIMITER_CEILING_DB..=0.0).contains(&v) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    fn validate_release(v: f32) -> Result<(), AudioNodeError> {
+        if !v.is_finite() || !(0.0..=MAX_LIMITER_RELEASE_MS).contains(&v) {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        Ok(())
+    }
+
+    /// Set ceiling in dB (<= 0).
+    pub fn set_ceiling_db(&mut self, ceiling_db: f32) -> Result<(), AudioNodeError> {
+        Self::validate_ceiling_db(ceiling_db)?;
+        self.ceiling_db = ceiling_db;
+        Ok(())
+    }
+
+    /// Set ceiling as linear amplitude (0 < x <= 1).
+    pub fn set_ceiling_linear(&mut self, ceiling: f32) -> Result<(), AudioNodeError> {
+        if !ceiling.is_finite() || ceiling <= 0.0 || ceiling > 1.0 {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        let db = 20.0 * ceiling.log10();
+        Self::validate_ceiling_db(db)?;
+        self.ceiling_db = db;
+        Ok(())
+    }
+
+    /// Set release time in milliseconds.
+    pub fn set_release_ms(&mut self, release_ms: f32) -> Result<(), AudioNodeError> {
+        Self::validate_release(release_ms)?;
+        self.release_ms = release_ms;
+        Ok(())
+    }
+
+    /// Ceiling in dB.
+    #[must_use]
+    pub fn ceiling_db(&self) -> f32 {
+        self.ceiling_db
+    }
+
+    /// Ceiling as linear amplitude.
+    #[must_use]
+    pub fn ceiling_linear(&self) -> f32 {
+        10.0_f32.powf(self.ceiling_db / 20.0)
+    }
+
+    /// Release in milliseconds.
+    #[must_use]
+    pub fn release_ms(&self) -> f32 {
+        self.release_ms
+    }
+
+    /// Last gain reduction in dB (positive means attenuation).
+    #[must_use]
+    pub fn gain_reduction_db(&self) -> f32 {
+        self.last_gain_reduction_db
+    }
+
+    fn release_coeff(&self, sample_rate: f32) -> f32 {
+        if self.release_ms <= 0.0 {
+            0.0
+        } else {
+            let denom = self.release_ms * 0.001 * sample_rate;
+            if denom <= 0.0 {
+                0.0
+            } else {
+                (-1.0 / denom).exp()
+            }
+        }
+    }
+}
+
+impl AudioProcessor for LimiterProcessor {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        let spec = spec.validate()?;
+        self.gain = 1.0;
+        self.last_gain_reduction_db = 0.0;
+        self.spec = Some(spec);
+        Ok(())
+    }
+
+    fn process(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let spec = self.spec.ok_or(AudioNodeError::NotPrepared)?;
+        if buffer.spec() != spec {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        let channels = usize::from(spec.channels);
+        if channels == 0 {
+            return Err(AudioNodeError::InvalidParameter);
+        }
+        let ceiling = self.ceiling_linear();
+        let release = self.release_coeff(spec.sample_rate as f32);
+        let frames = buffer.frames();
+
+        for frame in 0..frames {
+            let base = frame * channels;
+            let mut peak: f32 = 0.0;
+            for ch in 0..channels {
+                let v = sanitize_sample(buffer.samples()[base + ch]).abs();
+                if v > peak {
+                    peak = v;
+                }
+            }
+
+            let needed_gain = if peak > ceiling && peak > 0.0 {
+                ceiling / peak
+            } else {
+                1.0
+            };
+
+            if needed_gain < self.gain {
+                // Fast attack (instant brickwall).
+                self.gain = needed_gain;
+            } else {
+                // Smooth release toward 1.0.
+                self.gain = if self.release_ms <= 0.0 {
+                    needed_gain
+                } else {
+                    release * self.gain + (1.0 - release) * needed_gain
+                };
+                if self.gain > 1.0 {
+                    self.gain = 1.0;
+                }
+            }
+
+            // Ensure ceiling is not exceeded due to rounding.
+            let mut applied_gain = self.gain;
+            if peak * applied_gain > ceiling && peak > 0.0 {
+                applied_gain = ceiling / peak;
+                self.gain = applied_gain;
+            }
+
+            for ch in 0..channels {
+                let out = buffer.samples()[base + ch] * applied_gain;
+                let limited = if out > ceiling {
+                    ceiling
+                } else if out < -ceiling {
+                    -ceiling
+                } else {
+                    out
+                };
+                buffer.samples_mut()[base + ch] = sanitize_sample(limited);
+            }
+
+            self.last_gain_reduction_db = if applied_gain < 1.0 {
+                -20.0 * applied_gain.max(1.0e-12).log10()
+            } else {
+                0.0
+            };
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.gain = 1.0;
+        self.last_gain_reduction_db = 0.0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1702,5 +2670,341 @@ mod tests {
         clip.process(&mut out).unwrap();
         assert!(out.samples().iter().all(|v| v.is_finite()));
         assert!(out.samples().iter().any(|v| *v != 0.0));
+    }
+
+    fn stereo_spec(sample_rate: u32, block_size: u16) -> AudioSpec {
+        AudioSpec {
+            sample_rate,
+            channels: 2,
+            block_size,
+        }
+    }
+
+    fn impulse_buffer(spec: AudioSpec, frames: usize) -> AudioBuffer {
+        let mut b = AudioBuffer::new(spec, frames).unwrap();
+        if frames > 0 {
+            for ch in 0..spec.channels {
+                b.set_channel_sample(ch, 0, 1.0).unwrap();
+            }
+        }
+        b
+    }
+
+    fn energy(samples: &[f32]) -> f32 {
+        samples.iter().map(|s| s * s).sum()
+    }
+
+    #[test]
+    fn delay_impulse_feedback_mix_and_errors() {
+        let spec = mono_spec(100, 16);
+        let mut delay = DelayProcessor::new(0.05, 0.5, 1.0).unwrap(); // 5 samples at 100 Hz
+        delay.prepare(spec).unwrap();
+        let mut out = impulse_buffer(spec, 16);
+        delay.process(&mut out).unwrap();
+        let s = out.samples();
+        // Impulse at 0, delayed by 5 frames => appears at index 5.
+        assert!(s[0].abs() < 1e-6);
+        assert!(s[4].abs() < 1e-6);
+        assert!((s[5] - 1.0).abs() < 1e-4);
+        // feedback: echo at 10
+        assert!((s[10] - 0.5).abs() < 1e-4);
+        // decays
+        assert!(s[15].abs() < s[10].abs());
+
+        // mix=0 bypass
+        let mut bypass = DelayProcessor::new(0.05, 0.5, 0.0).unwrap();
+        bypass.prepare(spec).unwrap();
+        let mut b = impulse_buffer(spec, 16);
+        let original = b.samples().to_vec();
+        bypass.process(&mut b).unwrap();
+        assert_eq!(b.samples(), original.as_slice());
+
+        // errors/limits/NaN
+        assert!(matches!(
+            DelayProcessor::new(f32::NAN, 0.5, 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            DelayProcessor::new(0.1, 1.0, 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            DelayProcessor::new(0.1, -0.1, 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            DelayProcessor::new(0.1, 0.5, 2.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            DelayProcessor::new(11.0, 0.5, 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            DelayProcessor::new(-0.1, 0.5, 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        let mut d = DelayProcessor::new(0.1, 0.5, 1.0).unwrap();
+        assert!(matches!(
+            d.process(&mut AudioBuffer::new(spec, 4).unwrap()),
+            Err(AudioNodeError::NotPrepared)
+        ));
+    }
+
+    #[test]
+    fn delay_chunked_matches_single_block_and_reset() {
+        let spec = mono_spec(100, 16);
+        let input: Vec<f32> = (0..16).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
+
+        let mut one = DelayProcessor::new(0.03, 0.25, 0.8).unwrap();
+        one.prepare(spec).unwrap();
+        let mut whole = AudioBuffer::new(spec, 16).unwrap();
+        whole.samples_mut().copy_from_slice(&input);
+        one.process(&mut whole).unwrap();
+
+        let mut chunked = DelayProcessor::new(0.03, 0.25, 0.8).unwrap();
+        chunked.prepare(spec).unwrap();
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < input.len() {
+            let n = if pos == 0 {
+                5
+            } else {
+                (input.len() - pos).min(4)
+            };
+            let mut b = AudioBuffer::new(spec, n).unwrap();
+            b.samples_mut().copy_from_slice(&input[pos..pos + n]);
+            chunked.process(&mut b).unwrap();
+            out.extend_from_slice(b.samples());
+            pos += n;
+        }
+        for (a, b) in whole.samples().iter().zip(out.iter()) {
+            assert!((a - b).abs() < 1e-6, "{a} != {b}");
+        }
+
+        // reset clears state
+        one.reset();
+        let mut again = AudioBuffer::new(spec, 16).unwrap();
+        again.samples_mut().copy_from_slice(&input);
+        one.process(&mut again).unwrap();
+        assert_eq!(again.samples(), whole.samples());
+    }
+
+    #[test]
+    fn reverb_impulse_tail_finite_bounded_and_reset() {
+        let spec = mono_spec(48_000, 2048);
+        let mut rev = ReverbProcessor::new(0.2, 1.0, 0.2, 1.0).unwrap();
+        rev.prepare(spec).unwrap();
+        let mut first = impulse_buffer(spec, 2048);
+        rev.process(&mut first).unwrap();
+        assert!(first.samples().iter().all(|v| v.is_finite()));
+        assert!(first.samples().iter().all(|v| v.abs() < 4.0));
+        let tail_energy = energy(&first.samples()[64..]);
+        assert!(tail_energy > 1e-8, "expected decaying tail");
+
+        // next block should continue tail
+        let mut silence = AudioBuffer::new(spec, 2048).unwrap();
+        rev.process(&mut silence).unwrap();
+        let tail2 = energy(silence.samples());
+        assert!(tail2 > 1e-10);
+
+        // reset -> silence for silent input
+        rev.reset();
+        let mut silent = AudioBuffer::new(spec, 2048).unwrap();
+        rev.process(&mut silent).unwrap();
+        assert!(silent.samples().iter().all(|v| v.abs() < 1e-7));
+    }
+
+    #[test]
+    fn reverb_room_decay_change_energy_and_errors() {
+        let spec = mono_spec(48_000, 4096);
+        let mut small = ReverbProcessor::new(0.1, 0.2, 0.5, 1.0).unwrap();
+        small.prepare(spec).unwrap();
+        let mut big = ReverbProcessor::new(1.0, 8.0, 0.1, 1.0).unwrap();
+        big.prepare(spec).unwrap();
+
+        let mut energy_small = 0.0f32;
+        let mut energy_big = 0.0f32;
+        // impulse then silence blocks
+        let mut a = impulse_buffer(spec, 4096);
+        let mut b = impulse_buffer(spec, 4096);
+        small.process(&mut a).unwrap();
+        big.process(&mut b).unwrap();
+        energy_small += energy(a.samples());
+        energy_big += energy(b.samples());
+        for _ in 0..4 {
+            let mut sa = AudioBuffer::new(spec, 4096).unwrap();
+            let mut sb = AudioBuffer::new(spec, 4096).unwrap();
+            small.process(&mut sa).unwrap();
+            big.process(&mut sb).unwrap();
+            energy_small += energy(sa.samples());
+            energy_big += energy(sb.samples());
+        }
+        assert!(
+            energy_big > energy_small,
+            "big={energy_big} small={energy_small}"
+        );
+
+        assert!(matches!(
+            ReverbProcessor::new(f32::NAN, 1.0, 0.2, 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            ReverbProcessor::new(0.5, 0.0, 0.2, 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            ReverbProcessor::new(0.5, 1.0, 2.0, 1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            ReverbProcessor::new(0.5, 1.0, 0.2, 1.1),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+    }
+
+    #[test]
+    fn compressor_quiet_loud_makeup_stereo_link_and_errors() {
+        let spec = stereo_spec(48_000, 256);
+        let mut comp = CompressorProcessor::new(-12.0, 4.0, 1.0, 50.0, 0.0, 0.0, true).unwrap();
+        comp.prepare(spec).unwrap();
+
+        // quiet signal should pass mostly unchanged
+        let mut quiet = AudioBuffer::new(spec, 256).unwrap();
+        for i in 0..256 {
+            let v = 0.01 * ((i as f32) * 0.1).sin();
+            quiet.set_channel_sample(0, i, v).unwrap();
+            quiet.set_channel_sample(1, i, v).unwrap();
+        }
+        let before = quiet.samples().to_vec();
+        comp.process(&mut quiet).unwrap();
+        for (a, b) in quiet.samples().iter().zip(before.iter()) {
+            assert!((a - b).abs() < 0.01, "quiet changed too much: {a} vs {b}");
+        }
+
+        // loud signal should be reduced (after envelope attack settles)
+        comp.reset();
+        let mut loud = AudioBuffer::new(spec, 256).unwrap();
+        for i in 0..256 {
+            loud.set_channel_sample(0, i, 0.9).unwrap();
+            loud.set_channel_sample(1, i, 0.9).unwrap();
+        }
+        comp.process(&mut loud).unwrap();
+        let tail_peak = loud
+            .samples()
+            .iter()
+            .skip(128)
+            .copied()
+            .fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(tail_peak < 0.7, "expected compression, peak={tail_peak}");
+        assert!(comp.gain_reduction_db() > 0.0);
+
+        // makeup gain raises level
+        let mut comp2 = CompressorProcessor::new(-20.0, 4.0, 0.0, 10.0, 0.0, 12.0, false).unwrap();
+        comp2.prepare(mono_spec(48_000, 64)).unwrap();
+        let mut b = AudioBuffer::new(mono_spec(48_000, 64), 64).unwrap();
+        b.samples_mut().fill(0.05);
+        comp2.process(&mut b).unwrap();
+        assert!(b.samples()[63].abs() > 0.05);
+
+        // errors
+        assert!(matches!(
+            CompressorProcessor::new(1.0, 4.0, 1.0, 1.0, 0.0, 0.0, false),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            CompressorProcessor::new(-10.0, 0.5, 1.0, 1.0, 0.0, 0.0, false),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            CompressorProcessor::new(-10.0, 4.0, f32::NAN, 1.0, 0.0, 0.0, false),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            CompressorProcessor::new(-10.0, 4.0, 1.0, -1.0, 0.0, 0.0, false),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+    }
+
+    #[test]
+    fn limiter_caps_peaks_quiet_bypass_release_and_getter() {
+        let spec = mono_spec(48_000, 64);
+        let mut lim = LimiterProcessor::new(-6.0, 50.0).unwrap();
+        lim.prepare(spec).unwrap();
+        let ceiling = lim.ceiling_linear();
+        assert!((lim.ceiling_db() - (-6.0)).abs() < 1e-5);
+
+        // loud peaks are capped
+        let mut loud = AudioBuffer::new(spec, 64).unwrap();
+        for i in 0..64 {
+            loud.samples_mut()[i] = if i % 2 == 0 { 1.0 } else { -1.0 };
+        }
+        lim.process(&mut loud).unwrap();
+        let peak = loud
+            .samples()
+            .iter()
+            .copied()
+            .fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert!(peak <= ceiling + 1e-4, "peak {peak} > ceiling {ceiling}");
+        assert!(lim.gain_reduction_db() > 0.0);
+
+        // release: after loud block, a quiet block should recover toward 1.0 gain
+        let mut quiet = AudioBuffer::new(spec, 64).unwrap();
+        quiet.samples_mut().fill(0.01);
+        for _ in 0..20 {
+            lim.process(&mut quiet).unwrap();
+        }
+        assert!(lim.gain_reduction_db() < 6.0);
+
+        // quiet bypass (fresh limiter)
+        let mut lim2 = LimiterProcessor::new(-1.0, 10.0).unwrap();
+        lim2.prepare(spec).unwrap();
+        let mut q = AudioBuffer::new(spec, 64).unwrap();
+        q.samples_mut().fill(0.1);
+        let before = q.samples().to_vec();
+        lim2.process(&mut q).unwrap();
+        for (a, b) in q.samples().iter().zip(before.iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
+        assert!(lim2.gain_reduction_db() < 1e-4);
+
+        // errors
+        assert!(matches!(
+            LimiterProcessor::new(1.0, 10.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            LimiterProcessor::new(-1.0, -1.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+        assert!(matches!(
+            LimiterProcessor::new(f32::NAN, 10.0),
+            Err(AudioNodeError::InvalidParameter)
+        ));
+    }
+
+    #[test]
+    fn effects_support_stereo_and_various_block_sizes() {
+        let spec = stereo_spec(48_000, 256);
+        let mut delay = DelayProcessor::new(0.01, 0.3, 0.5).unwrap();
+        let mut rev = ReverbProcessor::new(0.4, 0.5, 0.2, 0.3).unwrap();
+        let mut comp = CompressorProcessor::new(-18.0, 2.0, 5.0, 50.0, 6.0, 0.0, true).unwrap();
+        let mut lim = LimiterProcessor::new(-1.0, 20.0).unwrap();
+        delay.prepare(spec).unwrap();
+        rev.prepare(spec).unwrap();
+        comp.prepare(spec).unwrap();
+        lim.prepare(spec).unwrap();
+        for frames in [1usize, 7, 64, 256] {
+            let mut b = AudioBuffer::new(spec, frames).unwrap();
+            for f in 0..frames {
+                b.set_channel_sample(0, f, 0.5).unwrap();
+                b.set_channel_sample(1, f, -0.5).unwrap();
+            }
+            delay.process(&mut b).unwrap();
+            rev.process(&mut b).unwrap();
+            comp.process(&mut b).unwrap();
+            lim.process(&mut b).unwrap();
+            assert!(b.samples().iter().all(|v| v.is_finite()));
+        }
     }
 }

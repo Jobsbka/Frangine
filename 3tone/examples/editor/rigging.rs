@@ -17,6 +17,7 @@ use threetone::assets::Vertex3;
 use threetone::ga::Motor;
 use threetone::math::Quaternion;
 use threetone::native_asset::NativeAsset;
+use threetone::ragdoll::RagdollConfig;
 use threetone::skeleton::{JointLimits, Pose, RestJoint, SkeletonAsset, SkeletonError};
 use threetone::skinning::{
     SkinInstance, SkinWeights as EngineSkinWeights, SkinningError, SkinningMode,
@@ -654,6 +655,297 @@ impl RigPreview {
     }
 }
 
+/// Preview/simulation state for a ragdoll built from the current rigging skeleton.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RagdollPreviewState {
+    /// Active ragdoll simulation (None when not started).
+    pub ragdoll: Option<threetone::ragdoll::Ragdoll>,
+    /// Whether simulation is actively stepping.
+    pub playing: bool,
+    /// Selected ragdoll joint index (for impulse/inspection).
+    pub selected_joint: Option<usize>,
+    /// Last status message (localized by caller or plain diagnostic).
+    pub last_message: String,
+    /// Whether the last ragdoll operation succeeded.
+    pub last_ok: bool,
+    /// Total fixed steps performed since start/reset.
+    pub step_count: u64,
+    /// Accumulated simulated time in seconds.
+    pub sim_time_s: f32,
+    /// Last step report body count (bounded diagnostic).
+    pub last_body_count: usize,
+    /// Last known save/load path for UI/status.
+    pub last_path: Option<PathBuf>,
+}
+
+impl Default for RagdollPreviewState {
+    fn default() -> Self {
+        Self {
+            ragdoll: None,
+            playing: false,
+            selected_joint: None,
+            last_message: String::new(),
+            last_ok: true,
+            step_count: 0,
+            sim_time_s: 0.0,
+            last_body_count: 0,
+            last_path: None,
+        }
+    }
+}
+
+impl RagdollPreviewState {
+    /// Maximum fixed steps allowed per single UI step action to keep the editor responsive.
+    pub const MAX_STEPS_PER_TICK: u32 = 8;
+    /// Fixed dt used by the demo preview (seconds).
+    pub const FIXED_DT: f32 = 1.0 / 60.0;
+    /// Default impulse magnitude (N*s equivalent in engine units).
+    pub const DEFAULT_IMPULSE: f32 = 2.5;
+    /// Maximum absolute impulse magnitude accepted from UI.
+    pub const MAX_UI_IMPULSE: f32 = 100.0;
+    /// Default save path (relative to current working directory).
+    pub const DEFAULT_SAVE_PATH: &'static str = "saves/ragdoll_state.ogon";
+
+    /// Build a deterministic demo skeleton asset (2-4 joints chain) for ragdoll preview.
+    fn build_demo_skeleton_asset(joint_count: usize) -> Result<SkeletonAsset, RigError> {
+        let count = joint_count.clamp(2, 4);
+        let mut joints: Vec<RestJoint> = Vec::with_capacity(count);
+        for index in 0..count {
+            let name = format!("ragdoll_joint_{index}");
+            let parent = if index == 0 {
+                None
+            } else {
+                Some((index - 1) as u16)
+            };
+            let translation = if index == 0 {
+                [0.0, 1.5, 0.0]
+            } else {
+                [0.0, -0.45, 0.0]
+            };
+            let rest_local =
+                Motor::from_axis_angle([0.0, 0.0, 1.0], 0.0, translation).map_err(|_| {
+                    RigError::InvalidValue {
+                        context: "ragdoll_demo_joint",
+                    }
+                })?;
+            joints.push(RestJoint {
+                name,
+                parent,
+                rest_local,
+                deform: true,
+                socket: false,
+                limits: JointLimits::default(),
+            });
+        }
+        SkeletonAsset::from_rest_pose(joints).map_err(|_| RigError::InvalidHierarchy)
+    }
+
+    /// Start (or restart) ragdoll demo from the current editor skeleton.
+    /// Uses the editor skeleton when it has >=2 joints; otherwise uses a deterministic 2-4 joint demo chain.
+    pub fn start_demo_ragdoll(&mut self, skeleton: &Skeleton) -> Result<(), String> {
+        let skeleton_asset = if skeleton.len() >= 2 {
+            skeleton_from_rag_source(skeleton)?
+        } else {
+            Self::build_demo_skeleton_asset(3).map_err(|e| e.to_string())?
+        };
+        let pose = Pose::new(&skeleton_asset);
+        let config = RagdollConfig {
+            pin_root: true,
+            ..RagdollConfig::default()
+        };
+        let ragdoll =
+            threetone::ragdoll::Ragdoll::from_skeleton(&skeleton_asset, &pose, &config, None)
+                .map_err(|e| e.to_string())?;
+        let body_count = ragdoll.len();
+        let root = ragdoll.root_joint();
+        self.ragdoll = Some(ragdoll);
+        self.playing = false;
+        self.selected_joint = root.or(if body_count > 0 { Some(0) } else { None });
+        self.step_count = 0;
+        self.sim_time_s = 0.0;
+        self.last_body_count = body_count;
+        self.last_ok = true;
+        self.last_message = String::new();
+        Ok(())
+    }
+
+    /// Reset the active ragdoll to its initial rest pose.
+    pub fn reset_ragdoll(&mut self, skeleton: &Skeleton) -> Result<(), String> {
+        let Some(existing) = self.ragdoll.as_mut() else {
+            return Err("ragdoll is not started".to_owned());
+        };
+        let skeleton_asset = if skeleton.len() >= 2 {
+            skeleton_from_rag_source(skeleton)?
+        } else {
+            Self::build_demo_skeleton_asset(3).map_err(|e| e.to_string())?
+        };
+        let pose = Pose::new(&skeleton_asset);
+        let config = RagdollConfig {
+            pin_root: true,
+            ..RagdollConfig::default()
+        };
+        existing
+            .reset_to_pose(&skeleton_asset, &pose, &config)
+            .map_err(|e| e.to_string())?;
+        self.playing = false;
+        self.step_count = 0;
+        self.sim_time_s = 0.0;
+        self.last_body_count = existing.len();
+        self.last_ok = true;
+        self.last_message.clear();
+        Ok(())
+    }
+
+    /// Step the ragdoll by `dt` seconds (clamped/validated). Uses fixed-step simulation.
+    pub fn step_ragdoll(&mut self, dt: f32) -> Result<(), String> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err("ragdoll dt must be finite and > 0".to_owned());
+        }
+        let fixed_dt = Self::FIXED_DT;
+        let mut remaining = dt.min(1.0);
+        let mut steps: u32 = 0;
+        while remaining > 0.0 && steps < Self::MAX_STEPS_PER_TICK {
+            let step_dt = if remaining >= fixed_dt {
+                fixed_dt
+            } else {
+                remaining
+            };
+            let Some(ragdoll) = self.ragdoll.as_mut() else {
+                return Err("ragdoll is not started".to_owned());
+            };
+            ragdoll.step(step_dt).map_err(|e| e.to_string())?;
+            self.step_count = self.step_count.saturating_add(1);
+            self.sim_time_s += step_dt;
+            if !self.sim_time_s.is_finite() {
+                self.sim_time_s = 0.0;
+                return Err("ragdoll simulation time became non-finite".to_owned());
+            }
+            remaining -= step_dt;
+            steps = steps.saturating_add(1);
+        }
+        if let Some(ragdoll) = self.ragdoll.as_ref() {
+            self.last_body_count = ragdoll.len();
+        }
+        self.last_ok = true;
+        Ok(())
+    }
+
+    /// Step one fixed frame.
+    pub fn step_ragdoll_fixed(&mut self) -> Result<(), String> {
+        self.step_ragdoll(Self::FIXED_DT)
+    }
+
+    /// Apply an impulse to the selected joint body.
+    pub fn apply_impulse_to_selected(&mut self, impulse: [f32; 3]) -> Result<(), String> {
+        for value in impulse {
+            if !value.is_finite() {
+                return Err("impulse component is not finite".to_owned());
+            }
+        }
+        let magnitude_sq =
+            impulse[0] * impulse[0] + impulse[1] * impulse[1] + impulse[2] * impulse[2];
+        let max = Self::MAX_UI_IMPULSE;
+        if magnitude_sq > max * max {
+            return Err("impulse magnitude exceeds UI limit".to_owned());
+        }
+        let joint = self
+            .selected_joint
+            .ok_or_else(|| "no ragdoll joint selected".to_owned())?;
+        let Some(ragdoll) = self.ragdoll.as_mut() else {
+            return Err("ragdoll is not started".to_owned());
+        };
+        ragdoll
+            .apply_impulse_to_joint(joint, impulse)
+            .map_err(|e| e.to_string())?;
+        self.last_ok = true;
+        Ok(())
+    }
+
+    /// Save the current ragdoll state to an OGON file atomically.
+    pub fn save_ragdoll_state(&mut self, path: &Path) -> Result<(), String> {
+        let Some(ragdoll) = self.ragdoll.as_ref() else {
+            return Err("ragdoll is not started".to_owned());
+        };
+        let state = ragdoll.snapshot_state().map_err(|e| e.to_string())?;
+        let text = state.to_ogon_string().map_err(|e| e.to_string())?;
+        if text.trim().is_empty() {
+            return Err("serialized ragdoll state is empty".to_owned());
+        }
+        // Basic format sanity: must not be JSON.
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err("ragdoll state serialization produced JSON".to_owned());
+        }
+        crate::dcc::write_atomic(path, &text)?;
+        self.last_path = Some(path.to_path_buf());
+        self.last_ok = true;
+        Ok(())
+    }
+
+    /// Load ragdoll state from an OGON file. Transactional: validates before mutating active ragdoll.
+    pub fn load_ragdoll_state(&mut self, path: &Path) -> Result<(), String> {
+        let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err("ragdoll state file is empty".to_owned());
+        }
+        let text =
+            String::from_utf8(bytes).map_err(|_| "ragdoll state file is not UTF-8".to_owned())?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("ragdoll state file is empty".to_owned());
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err("JSON is not accepted for ragdoll state".to_owned());
+        }
+        let state =
+            threetone::ragdoll::RagdollState::from_ogon_str(&text).map_err(|e| e.to_string())?;
+        let Some(ragdoll) = self.ragdoll.as_mut() else {
+            return Err("ragdoll is not started".to_owned());
+        };
+        // Transactional restore (ragdoll.restore_state validates and builds replacement before commit).
+        ragdoll.restore_state(&state).map_err(|e| e.to_string())?;
+        self.playing = false;
+        self.last_body_count = ragdoll.len();
+        self.last_path = Some(path.to_path_buf());
+        self.last_ok = true;
+        Ok(())
+    }
+
+    /// Return selected joint index clamped to active ragdoll range.
+    #[must_use]
+    pub fn resolved_selected_joint(&self) -> Option<usize> {
+        let ragdoll = self.ragdoll.as_ref()?;
+        let selected = self.selected_joint?;
+        if ragdoll.body_handle(selected).is_ok() {
+            Some(selected)
+        } else {
+            ragdoll.root_joint().or(Some(0))
+        }
+    }
+
+    /// Collect preview points (joint index, position) for UI drawing.
+    #[must_use]
+    pub fn preview_points(&self) -> Vec<(usize, [f32; 3])> {
+        let Some(ragdoll) = self.ragdoll.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(ragdoll.len());
+        for part in ragdoll.parts() {
+            if let Ok(pos) = ragdoll.joint_position(part.joint_index) {
+                if pos.iter().all(|v| v.is_finite()) {
+                    out.push((part.joint_index, pos));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Convert editor rigging skeleton to an engine `SkeletonAsset` for ragdoll/preview helpers.
+fn skeleton_from_rag_source(skeleton: &Skeleton) -> Result<SkeletonAsset, String> {
+    skeleton_from_rigging(skeleton).map_err(|e| e.to_string())
+}
+
 /// Headless rigging state owned by [`crate::model::EditorModel`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct RiggingState {
@@ -677,6 +969,8 @@ pub struct RiggingState {
     pub paint_strength: f32,
     /// Preview source selected in the panel.
     pub preview_source: RigPreviewSource,
+    /// Ragdoll demo/preview simulation state.
+    pub ragdoll: RagdollPreviewState,
 }
 
 impl RiggingState {
@@ -703,6 +997,7 @@ impl RiggingState {
             brush_weight: 0.5,
             paint_strength: 0.5,
             preview_source: RigPreviewSource::Synthetic,
+            ragdoll: RagdollPreviewState::default(),
         }
     }
 
@@ -1539,5 +1834,146 @@ mod tests {
         let preview = RigPreview::build_synthetic(&state).unwrap();
         assert_eq!(preview.weighted_vertices(), 1);
         assert!(preview.max_displacement().is_finite());
+    }
+
+    #[test]
+    fn ragdoll_preview_start_step_reset_is_deterministic_and_finite() {
+        let mut state = RiggingState::new();
+        // default skeleton has 1 root joint; start should use demo chain fallback.
+        state.ragdoll.start_demo_ragdoll(&state.skeleton).unwrap();
+        assert!(state.ragdoll.ragdoll.is_some());
+        assert!(state.ragdoll.last_body_count >= 2);
+        let before = state.ragdoll.preview_points();
+        assert!(!before.is_empty());
+        state.ragdoll.step_ragdoll_fixed().unwrap();
+        state.ragdoll.step_ragdoll_fixed().unwrap();
+        state.ragdoll.step_ragdoll_fixed().unwrap();
+        let after = state.ragdoll.preview_points();
+        assert_eq!(before.len(), after.len());
+        assert!(after.iter().all(|(_, p)| p.iter().all(|v| v.is_finite())));
+        // gravity or simulation should move at least one body.
+        let moved = before.iter().zip(after.iter()).any(|((_, a), (_, b))| {
+            (a[0] - b[0]).abs() > 1e-6 || (a[1] - b[1]).abs() > 1e-6 || (a[2] - b[2]).abs() > 1e-6
+        });
+        assert!(moved, "ragdoll preview should move after stepping");
+
+        // deterministic restart
+        let mut a = RiggingState::new();
+        let mut b = RiggingState::new();
+        a.ragdoll.start_demo_ragdoll(&a.skeleton).unwrap();
+        b.ragdoll.start_demo_ragdoll(&b.skeleton).unwrap();
+        for _ in 0..5 {
+            a.ragdoll.step_ragdoll_fixed().unwrap();
+            b.ragdoll.step_ragdoll_fixed().unwrap();
+        }
+        let pa = a.ragdoll.preview_points();
+        let pb = b.ragdoll.preview_points();
+        assert_eq!(pa, pb);
+
+        // reset returns to initial pose
+        let mut s = RiggingState::new();
+        s.ragdoll.start_demo_ragdoll(&s.skeleton).unwrap();
+        let initial = s.ragdoll.preview_points();
+        s.ragdoll.step_ragdoll_fixed().unwrap();
+        s.ragdoll.reset_ragdoll(&s.skeleton).unwrap();
+        let reset = s.ragdoll.preview_points();
+        assert_eq!(initial.len(), reset.len());
+        for ((_, p0), (_, p1)) in initial.iter().zip(reset.iter()) {
+            for axis in 0..3 {
+                assert!((p0[axis] - p1[axis]).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn ragdoll_preview_save_load_roundtrip_and_rejects_broken_without_mutation() {
+        let mut state = RiggingState::new();
+        state.ragdoll.start_demo_ragdoll(&state.skeleton).unwrap();
+        state.ragdoll.step_ragdoll_fixed().unwrap();
+        state
+            .ragdoll
+            .apply_impulse_to_selected([1.0, 0.5, 0.0])
+            .unwrap();
+        state.ragdoll.step_ragdoll_fixed().unwrap();
+        let before = state.ragdoll.preview_points();
+
+        let dir = std::env::temp_dir().join(format!(
+            "threetone_ragdoll_ui_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ragdoll_state.ogon");
+        state.ragdoll.save_ragdoll_state(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("3tone.physics.ragdoll_state"));
+        assert!(!saved.trim_start().starts_with('{'));
+
+        // mutate state, then load should restore
+        state.ragdoll.step_ragdoll_fixed().unwrap();
+        state.ragdoll.step_ragdoll_fixed().unwrap();
+        state.ragdoll.load_ragdoll_state(&path).unwrap();
+        let after = state.ragdoll.preview_points();
+        assert_eq!(before.len(), after.len());
+        for (a, b) in before.iter().zip(after.iter()) {
+            assert_eq!(a.0, b.0);
+            for axis in 0..3 {
+                assert!((a.1[axis] - b.1[axis]).abs() < 1e-4);
+            }
+        }
+
+        // broken / JSON must be rejected without mutation
+        let broken = dir.join("broken.ogon");
+        std::fs::write(&broken, "not ogon at all").unwrap();
+        let before_broken = state.ragdoll.preview_points();
+        let err = state.ragdoll.load_ragdoll_state(&broken).unwrap_err();
+        assert!(!err.is_empty());
+        let after_broken = state.ragdoll.preview_points();
+        assert_eq!(before_broken, after_broken);
+
+        let json_path = dir.join("broken.json");
+        std::fs::write(&json_path, "{ \"a\": 1 }").unwrap();
+        let err = state.ragdoll.load_ragdoll_state(&json_path).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("json") || err.contains("not accepted") || !err.is_empty()
+        );
+        let after_json = state.ragdoll.preview_points();
+        assert_eq!(before_broken, after_json);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&broken);
+        let _ = std::fs::remove_file(&json_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn ragdoll_preview_errors_do_not_panic() {
+        let mut state = RagdollPreviewState::default();
+        assert!(state.step_ragdoll_fixed().is_err());
+        assert!(state.reset_ragdoll(&Skeleton::new()).is_err());
+        assert!(state.apply_impulse_to_selected([0.0, 1.0, 0.0]).is_err());
+        assert!(state
+            .save_ragdoll_state(std::path::Path::new("saves/nope.ogon"))
+            .is_err());
+        assert!(state
+            .load_ragdoll_state(std::path::Path::new("saves/definitely_missing_325d.ogon"))
+            .is_err());
+
+        // invalid dt / impulse
+        let mut s = RiggingState::new();
+        s.ragdoll.start_demo_ragdoll(&s.skeleton).unwrap();
+        assert!(s.ragdoll.step_ragdoll(f32::NAN).is_err());
+        assert!(s.ragdoll.step_ragdoll(-1.0).is_err());
+        assert!(s
+            .ragdoll
+            .apply_impulse_to_selected([f32::NAN, 0.0, 0.0])
+            .is_err());
+        assert!(s
+            .ragdoll
+            .apply_impulse_to_selected([1.0e9, 0.0, 0.0])
+            .is_err());
     }
 }

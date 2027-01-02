@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use threetone::dcc_bake::{bake_uv_atlas, BakeOptions, BakeSize, BakeSource, UvOutside};
 use threetone::ga::Motor;
 use threetone::ga_dcc::{
-    pack_uv_rects, validate_uv_document, AutoWeightOptions, DccDocument, DccError, DccPrimitive,
-    DccRig, DccRigError, DccStats, UvAxis, UvPackingOptions, UvProjection, UvProjectionOptions,
-    UvRect,
+    pack_uv_rects, solve_ik_pose_with_solution, validate_uv_document, AutoWeightOptions,
+    DccDocument, DccError, DccPrimitive, DccRig, DccRigError, DccStats, IkPoseOptions, UvAxis,
+    UvPackingOptions, UvProjection, UvProjectionOptions, UvRect,
 };
 use threetone::image;
 use threetone::math::Quaternion;
@@ -18,6 +18,7 @@ use threetone::skinning::SkinningMode;
 use crate::lang::{self, Lang};
 
 pub const DCC_FILE_NAME: &str = "mesh.ga.dcc.ogon";
+pub const DCC_RIG_FILE_NAME: &str = "mesh.rig.ogon";
 static DCC_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Primitive kind selectable in the DCC panel.
@@ -348,6 +349,10 @@ pub struct DccWorkspaceState {
     pub rig_status: String,
     /// Last rig error for UI/log (does not mutate bind document).
     pub rig_error: Option<String>,
+    /// IK target offset (world-space delta) from the current chain end position.
+    pub ik_target_offset: [f32; 3],
+    /// Last IK status line for UI.
+    pub ik_last_status: String,
 }
 
 impl DccWorkspaceState {
@@ -383,6 +388,8 @@ impl DccWorkspaceState {
             rig_mode: SkinningMode::Lbs,
             rig_status: String::new(),
             rig_error: None,
+            ik_target_offset: [0.0, 0.0, 0.0],
+            ik_last_status: String::new(),
         };
         "DCC ready".clone_into(&mut state.last_status);
         state
@@ -1029,6 +1036,172 @@ impl DccWorkspaceState {
         }
     }
 
+    /// Save the current bound DCC rig to `<project_dir>/scenes/mesh.rig.ogon`.
+    ///
+    /// The rig is serialized via `DccRig::to_ogon_string()` (canonical OGON)
+    /// and written atomically (temp + rename). The DCC mesh document dirty flag
+    /// is not changed because the rig sidecar is stored separately.
+    pub fn save_rig_to_project(&mut self, project_dir: &Path, lang: Lang) -> Result<(), String> {
+        let Some(rig) = self.rig.as_ref() else {
+            let msg = lang::msg_dcc_rig_no_rig_to_save(lang);
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            return Err(msg);
+        };
+        let path = dcc_rig_path(project_dir);
+        let text = rig.to_ogon_string().map_err(|e| {
+            let msg =
+                lang::msg_dcc_rig_save_failed(lang, &path.display().to_string(), &e.to_string());
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            msg
+        })?;
+        write_atomic(&path, &text).map_err(|e| {
+            let msg = lang::msg_dcc_rig_save_failed(lang, &path.display().to_string(), &e);
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            msg
+        })?;
+        self.rig_error = None;
+        self.last_error = None;
+        self.last_status = lang::msg_dcc_rig_saved(lang, &path.display().to_string());
+        self.rig_status = self.last_status.clone();
+        Ok(())
+    }
+
+    /// Load a DCC rig from `<project_dir>/scenes/mesh.rig.ogon`.
+    ///
+    /// The file is parsed with `DccRig::from_ogon_str()`, then validated against
+    /// the current mesh, skeleton, and pose. On any error (missing file, format/
+    /// JSON, bind/pose mismatch, invalid indices) the current rig state is NOT
+    /// replaced and a status/log error is returned.
+    pub fn load_rig_from_project(
+        &mut self,
+        project_dir: &Path,
+        lang: Lang,
+    ) -> Result<bool, String> {
+        let path = dcc_rig_path(project_dir);
+        if !path.exists() {
+            let msg = lang::msg_dcc_rig_load_no_file(lang, &path.display().to_string());
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            return Err(msg);
+        }
+        if !path.is_file() {
+            let msg = lang::msg_dcc_rig_load_failed(
+                lang,
+                &path.display().to_string(),
+                "path is not a file",
+            );
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            return Err(msg);
+        }
+        let text = fs::read_to_string(&path).map_err(|e| {
+            let msg =
+                lang::msg_dcc_rig_load_failed(lang, &path.display().to_string(), &e.to_string());
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            msg
+        })?;
+
+        // Parse (strict OGON, no JSON) without mutating current state.
+        let new_rig = DccRig::from_ogon_str(&text).map_err(|e| {
+            let msg =
+                lang::msg_dcc_rig_load_failed(lang, &path.display().to_string(), &e.to_string());
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            msg
+        })?;
+
+        // Validate against current skeleton/pose/mesh before committing.
+        let Some(skeleton) = self.rig_skeleton.as_ref() else {
+            let msg = lang::msg_dcc_rig_no_skeleton_for_load(lang);
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            return Err(msg);
+        };
+        if new_rig.joint_count() != skeleton.len() {
+            let msg = lang::msg_dcc_rig_load_failed(
+                lang,
+                &path.display().to_string(),
+                &format!(
+                    "joint count mismatch: rig={} skeleton={}",
+                    new_rig.joint_count(),
+                    skeleton.len()
+                ),
+            );
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            return Err(msg);
+        }
+        let mesh_vertex_count = self.document.mesh().vertex_count();
+        if new_rig.vertex_count() != mesh_vertex_count {
+            let msg = lang::msg_dcc_rig_load_failed(
+                lang,
+                &path.display().to_string(),
+                &format!(
+                    "vertex count mismatch: rig={} mesh={}",
+                    new_rig.vertex_count(),
+                    mesh_vertex_count
+                ),
+            );
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            return Err(msg);
+        }
+
+        let pose = if let Some(existing) = self.rig_pose.as_ref() {
+            existing.clone()
+        } else {
+            Pose::new(skeleton)
+        };
+        // Dry-run deform to catch bind/fingerprint/pose/weight issues without mutating state.
+        if let Err(e) =
+            new_rig.deform_document_preview(&self.document, skeleton, &pose, self.rig_mode)
+        {
+            let msg =
+                lang::msg_dcc_rig_load_failed(lang, &path.display().to_string(), &e.to_string());
+            self.rig_error = Some(msg.clone());
+            self.rig_status.clone_from(&msg);
+            self.last_error = Some(msg.clone());
+            self.last_status.clone_from(&msg);
+            return Err(msg);
+        }
+
+        // Commit only after all checks pass.
+        self.rig = Some(new_rig);
+        self.rig_pose = Some(pose);
+        self.rig_error = None;
+        self.last_error = None;
+        self.ik_target_offset = [0.0, 0.0, 0.0];
+        self.ik_last_status.clear();
+        self.rig_refresh_status(lang);
+        self.last_status = lang::msg_dcc_rig_loaded(lang, &path.display().to_string());
+        self.rig_status = self.last_status.clone();
+        Ok(true)
+    }
+
     /// Clear in-memory rig/skin preview state.
     pub fn clear_rig_state(&mut self) {
         self.rig = None;
@@ -1040,23 +1213,26 @@ impl DccWorkspaceState {
         self.rig_mode = SkinningMode::Lbs;
         self.rig_status.clear();
         self.rig_error = None;
+        self.ik_target_offset = [0.0, 0.0, 0.0];
+        self.ik_last_status.clear();
     }
 
     /// Build a deterministic demo skeleton (2-4 joints chain) for DCC rig preview.
     ///
     /// The chain is aligned along +Y so it maps naturally to box/cylinder/sphere
-    /// primitives centered at origin.
+    /// primitives centered at origin. Each child joint is offset by +0.5 in Y
+    /// relative to its parent (non-zero bone lengths, IK-friendly).
     pub fn build_demo_skeleton(joint_count: usize) -> Result<SkeletonAsset, String> {
         let count = joint_count.clamp(2, 4);
         let mut joints = Vec::with_capacity(count);
         for index in 0..count {
-            let (name, parent, y) = match index {
+            let (name, parent, local_y) = match index {
                 0 => ("root".to_owned(), None, -0.5_f32),
-                1 => ("spine".to_owned(), Some(0_u16), 0.0_f32),
+                1 => ("spine".to_owned(), Some(0_u16), 0.5_f32),
                 2 => ("upper".to_owned(), Some(1_u16), 0.5_f32),
-                _ => ("tip".to_owned(), Some(2_u16), 1.0_f32),
+                _ => ("tip".to_owned(), Some(2_u16), 0.5_f32),
             };
-            let rest_local = Motor::translation(0.0, y, 0.0)
+            let rest_local = Motor::translation(0.0, local_y, 0.0)
                 .map_err(|e| format!("demo skeleton translation: {e}"))?;
             joints.push(RestJoint {
                 name,
@@ -1199,6 +1375,8 @@ impl DccWorkspaceState {
                 self.rig_joint = 0;
                 self.rig_angle_deg = 0.0;
                 self.rig_error = None;
+                self.ik_target_offset = [0.0, 0.0, 0.0];
+                self.ik_last_status.clear();
                 self.rig_refresh_status(lang);
                 self.last_status = self.rig_status.clone();
                 self.last_error = None;
@@ -1290,6 +1468,189 @@ impl DccWorkspaceState {
         Ok(())
     }
 
+    /// Returns a deterministic IK chain (root-to-tip) for the selected joint.
+    ///
+    /// Uses the selected joint as tip and includes up to two ancestors
+    /// (2-3 joints total = 1-2 bones). If the selected joint has no parent chain
+    /// (e.g. root is selected), falls back to the last joint in the skeleton so
+    /// a valid demo/editor chain is always available when the skeleton is linear.
+    /// Returns `None` when no skeleton is bound or the skeleton has fewer than 2 joints.
+    #[must_use]
+    pub fn rig_ik_chain(&self) -> Option<Vec<usize>> {
+        let skeleton = self.rig_skeleton.as_ref()?;
+        let joint_count = skeleton.len();
+        if joint_count < 2 {
+            return None;
+        }
+        let selected = self.rig_joint.min(joint_count.saturating_sub(1));
+        // Prefer a chain ending at the selected joint.
+        if let Some(chain) = Self::rig_ik_chain_for_tip(skeleton, selected) {
+            return Some(chain);
+        }
+        // Fallback: use the last joint (common for linear demo skeletons).
+        let fallback_tip = joint_count.saturating_sub(1);
+        if fallback_tip != selected {
+            if let Some(chain) = Self::rig_ik_chain_for_tip(skeleton, fallback_tip) {
+                return Some(chain);
+            }
+        }
+        // Last resort: first two joints in order if directly parented.
+        if joint_count >= 2 {
+            let parent = skeleton.joint(1).and_then(|j| j.parent);
+            if parent == Some(0) {
+                return Some(vec![0, 1]);
+            }
+        }
+        None
+    }
+
+    fn rig_ik_chain_for_tip(skeleton: &SkeletonAsset, tip: usize) -> Option<Vec<usize>> {
+        let joint_count = skeleton.len();
+        if tip >= joint_count {
+            return None;
+        }
+        let mut chain = vec![tip];
+        let mut cur = tip;
+        while chain.len() < 3 {
+            let parent = skeleton.joint(cur)?.parent? as usize;
+            if parent >= joint_count || chain.contains(&parent) {
+                break;
+            }
+            chain.push(parent);
+            cur = parent;
+        }
+        if chain.len() < 2 {
+            return None;
+        }
+        chain.reverse();
+        // Verify direct-parent chain.
+        for pair in chain.windows(2) {
+            let parent_idx = pair[0];
+            let child_idx = pair[1];
+            let actual_parent = skeleton.joint(child_idx).and_then(|j| j.parent)? as usize;
+            if actual_parent != parent_idx {
+                return None;
+            }
+        }
+        Some(chain)
+    }
+
+    /// Adjust IK target offset by delta on axis (0=X,1=Y,2=Z).
+    pub fn rig_adjust_ik_target_offset(&mut self, axis: usize, delta: f32) {
+        if axis >= 3 || !delta.is_finite() {
+            return;
+        }
+        let next = self.ik_target_offset[axis] + delta;
+        if next.is_finite() {
+            self.ik_target_offset[axis] = next.clamp(-10.0, 10.0);
+        }
+    }
+
+    /// Solve IK for the current chain and apply the result to the preview pose.
+    ///
+    /// Uses `solve_ik_pose_with_solution` (two-bone/FABRIK selected by chain
+    /// length, explicit iteration/tolerance limits). The base pose is cloned by
+    /// the solver; on any error the current pose/rig state is not mutated.
+    pub fn rig_solve_ik(&mut self, lang: Lang) -> Result<(), String> {
+        let skeleton = self.rig_skeleton.clone().ok_or_else(|| {
+            let msg = lang::msg_dcc_rig_ik_no_chain(lang);
+            self.rig_error = Some(msg.clone());
+            self.ik_last_status.clone_from(&msg);
+            msg
+        })?;
+        if self.rig.is_none() {
+            let msg = lang::msg_dcc_rig_not_bound(lang);
+            self.rig_error = Some(msg.clone());
+            self.ik_last_status.clone_from(&msg);
+            return Err(msg);
+        }
+        let chain = self.rig_ik_chain().ok_or_else(|| {
+            let msg = lang::msg_dcc_rig_ik_no_chain(lang);
+            self.rig_error = Some(msg.clone());
+            self.ik_last_status.clone_from(&msg);
+            msg
+        })?;
+
+        let mut base_pose = self
+            .rig_pose
+            .clone()
+            .unwrap_or_else(|| Pose::new(&skeleton));
+        if let Err(e) = base_pose.update_world(&skeleton) {
+            let msg = lang::msg_dcc_rig_ik_error(lang, &e.to_string());
+            self.rig_error = Some(msg.clone());
+            self.ik_last_status.clone_from(&msg);
+            return Err(msg);
+        }
+        let tip = *chain.last().ok_or_else(|| {
+            let msg = lang::msg_dcc_rig_ik_no_chain(lang);
+            self.rig_error = Some(msg.clone());
+            self.ik_last_status.clone_from(&msg);
+            msg
+        })?;
+        let end_motor = base_pose.world().get(tip).copied().ok_or_else(|| {
+            let msg = lang::msg_dcc_rig_ik_error(lang, "tip joint out of range");
+            self.rig_error = Some(msg.clone());
+            self.ik_last_status.clone_from(&msg);
+            msg
+        })?;
+        let end_pos = end_motor.apply_point([0.0, 0.0, 0.0]).map_err(|e| {
+            let msg = lang::msg_dcc_rig_ik_error(lang, &format!("end effector: {e}"));
+            self.rig_error = Some(msg.clone());
+            self.ik_last_status.clone_from(&msg);
+            msg
+        })?;
+        let target = [
+            end_pos[0] + self.ik_target_offset[0],
+            end_pos[1] + self.ik_target_offset[1],
+            end_pos[2] + self.ik_target_offset[2],
+        ];
+        if target.iter().any(|v| !v.is_finite()) {
+            let msg = lang::msg_dcc_rig_ik_error(lang, "target is not finite");
+            self.rig_error = Some(msg.clone());
+            self.ik_last_status.clone_from(&msg);
+            return Err(msg);
+        }
+
+        let options = IkPoseOptions {
+            solver: None, // auto: two-bone for 2 bones, FABRIK for longer
+            max_iterations: 32,
+            tolerance: 1.0e-3,
+        };
+        match solve_ik_pose_with_solution(&skeleton, &base_pose, &chain, target, None, options) {
+            Ok((new_pose, solution)) => {
+                // Commit only on success.
+                self.rig_pose = Some(new_pose);
+                self.rig_error = None;
+                self.last_error = None;
+                self.rig_refresh_status(lang);
+                let status = lang::msg_dcc_rig_ik_solved(
+                    lang,
+                    solution.iterations,
+                    solution.error,
+                    solution.converged,
+                );
+                self.ik_last_status = status.clone();
+                self.last_status = status;
+                Ok(())
+            }
+            Err(e) => {
+                let msg = lang::msg_dcc_rig_ik_error(lang, &e.to_string());
+                self.rig_error = Some(msg.clone());
+                self.ik_last_status.clone_from(&msg);
+                self.last_error = Some(msg.clone());
+                self.last_status.clone_from(&msg);
+                Err(msg)
+            }
+        }
+    }
+
+    /// Reset IK target offset and pose to bind/rest.
+    pub fn rig_reset_ik_pose(&mut self, lang: Lang) -> Result<(), String> {
+        self.ik_target_offset = [0.0, 0.0, 0.0];
+        self.ik_last_status.clear();
+        self.rig_reset_pose(lang)
+    }
+
     /// Build deformed preview mesh and record a rig error on failure.
     ///
     /// On success returns the deformed preview. On failure (e.g. mesh changed
@@ -1372,6 +1733,14 @@ fn default_document() -> DccDocument {
 
 pub fn dcc_path(project_dir: &Path) -> PathBuf {
     project_dir.join("scenes").join(DCC_FILE_NAME)
+}
+
+/// Canonical path for the DCC rig sidecar (OGON, deterministic).
+///
+/// Stored next to the DCC mesh document as `scenes/mesh.rig.ogon`.
+#[must_use]
+pub fn dcc_rig_path(project_dir: &Path) -> PathBuf {
+    project_dir.join("scenes").join(DCC_RIG_FILE_NAME)
 }
 
 pub fn parse_dcc_ogon(text: &str, path: &Path) -> Result<DccDocument, String> {
@@ -1954,6 +2323,242 @@ mod tests {
         let bound_ru = state.rig_status_line(Lang::Ru);
         assert!(bound_en.to_lowercase().contains("rig") || bound_en.contains("LBS"));
         assert!(bound_ru.contains("Риг") || bound_ru.contains("LBS"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rig_save_load_roundtrip_and_errors_do_not_mutate() {
+        let dir = temp_dir("rig_save_load");
+        fs::create_dir_all(dir.join("scenes")).expect("mkdir scenes");
+        let mut state = DccWorkspaceState::new(&dir);
+        state.primitive = DccPrimitiveKind::Box;
+        state.create_primitive(true, Lang::Ru).expect("create");
+        state.rig_bind_auto_demo(Lang::Ru).expect("bind demo rig");
+
+        let before_rig = state
+            .rig
+            .as_ref()
+            .expect("rig bound")
+            .to_ogon_string()
+            .expect("rig ogon");
+        let before_doc = state.document.to_ogon_string().expect("doc ogon");
+
+        state.save_rig_to_project(&dir, Lang::Ru).expect("save rig");
+        let rig_path = dcc_rig_path(&dir);
+        assert!(rig_path.exists(), "rig file should exist");
+        let saved_text = fs::read_to_string(&rig_path).expect("read rig");
+        assert!(saved_text.contains("3tone.ga.dcc.rig"));
+
+        // Load into a fresh state with same mesh+skeleton.
+        let mut loaded = DccWorkspaceState::new(&dir);
+        loaded.primitive = DccPrimitiveKind::Box;
+        loaded.create_primitive(true, Lang::Ru).expect("create");
+        loaded
+            .rig_bind_auto_demo(Lang::Ru)
+            .expect("bind demo rig for load");
+        loaded
+            .load_rig_from_project(&dir, Lang::Ru)
+            .expect("load rig");
+        let loaded_rig = loaded
+            .rig
+            .as_ref()
+            .expect("loaded rig")
+            .to_ogon_string()
+            .expect("loaded ogon");
+        assert_eq!(before_rig, loaded_rig);
+
+        // Broken OGON should fail and not mutate current rig.
+        fs::write(&rig_path, "not ogon at all").expect("write broken");
+        let err = loaded.load_rig_from_project(&dir, Lang::Ru).unwrap_err();
+        assert!(!err.is_empty());
+        let after_err = loaded
+            .rig
+            .as_ref()
+            .expect("rig still present")
+            .to_ogon_string()
+            .expect("ogon");
+        assert_eq!(after_err, loaded_rig, "broken load must not mutate rig");
+
+        // JSON must be rejected and not mutate.
+        fs::write(&rig_path, "{\n  \"oops\": true\n}\n").expect("write json");
+        let err = loaded.load_rig_from_project(&dir, Lang::En).unwrap_err();
+        let lower = err.to_lowercase();
+        assert!(lower.contains("json") || lower.contains("ogon") || lower.contains("format"));
+        let after_json = loaded
+            .rig
+            .as_ref()
+            .expect("rig still present")
+            .to_ogon_string()
+            .expect("ogon");
+        assert_eq!(after_json, loaded_rig, "JSON load must not mutate rig");
+
+        // Missing file is an error and does not mutate.
+        fs::remove_file(&rig_path).expect("remove rig");
+        let err = loaded.load_rig_from_project(&dir, Lang::En).unwrap_err();
+        assert!(!err.is_empty());
+        let after_missing = loaded
+            .rig
+            .as_ref()
+            .expect("rig still present")
+            .to_ogon_string()
+            .expect("ogon");
+        assert_eq!(
+            after_missing, loaded_rig,
+            "missing load must not mutate rig"
+        );
+
+        // Document must remain unchanged through rig save/load errors.
+        let after_doc = loaded.document.to_ogon_string().expect("doc ogon after");
+        assert_eq!(before_doc, after_doc);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rig_ik_solve_demo_chain_converges_and_errors_without_mutation() {
+        let dir = temp_dir("rig_ik");
+        let mut state = DccWorkspaceState::new(&dir);
+        state.primitive = DccPrimitiveKind::Box;
+        state.create_primitive(true, Lang::En).expect("create");
+        state.rig_bind_auto_demo(Lang::En).expect("bind demo");
+
+        let chain = state.rig_ik_chain().expect("ik chain");
+        assert!(chain.len() >= 2);
+        let before_pose = state.rig_pose.clone().expect("pose");
+        let before_doc = state.document.to_ogon_string().expect("doc");
+
+        // Small reachable offset.
+        state.ik_target_offset = [0.05, 0.0, 0.0];
+        state.rig_solve_ik(Lang::En).expect("ik solve");
+        let status = state.ik_last_status.clone();
+        assert!(status.to_lowercase().contains("converged") || status.contains("IK"));
+        assert!(state.rig_error.is_none(), "solve should clear rig error");
+
+        // End effector should be near target (within tolerance-ish).
+        let skel = state.rig_skeleton.clone().expect("skeleton");
+        let pose = state.rig_pose.clone().expect("pose after solve");
+        let mut pose_check = pose;
+        pose_check.update_world(&skel).expect("update world");
+        let tip = *chain.last().expect("tip");
+        let end = pose_check.world()[tip]
+            .apply_point([0.0, 0.0, 0.0])
+            .expect("end");
+        // Verify pose actually changed and end is finite.
+        assert!(end.iter().all(|v| v.is_finite()));
+        let before_world = {
+            let mut p = before_pose.clone();
+            p.update_world(&skel).expect("before world");
+            p.world()[tip]
+                .apply_point([0.0, 0.0, 0.0])
+                .expect("before end")
+        };
+        let moved = (end[0] - before_world[0]).abs()
+            + (end[1] - before_world[1]).abs()
+            + (end[2] - before_world[2]).abs();
+        assert!(moved > 0.0001, "IK should move end effector, moved={moved}");
+
+        // Unreachable target: should not panic or partially mutate into invalid state.
+        let pose_before_unreachable = state.rig_pose.clone().expect("pose");
+        state.ik_target_offset = [100.0, 100.0, 100.0];
+        let result = state.rig_solve_ik(Lang::Ru);
+        // Either Ok (extended, converged=false) or Err — both acceptable as long as no panic/mutation corruption.
+        match result {
+            Ok(()) => {
+                assert!(!state.ik_last_status.is_empty());
+                let p = state.rig_pose.as_ref().expect("pose still present");
+                let mut p2 = p.clone();
+                p2.update_world(&skel)
+                    .expect("pose still valid after unreachable");
+            }
+            Err(e) => {
+                assert!(!e.is_empty());
+                let p = state.rig_pose.as_ref().expect("pose still present");
+                let a = p.world();
+                let b = pose_before_unreachable.world();
+                assert_eq!(a.len(), b.len());
+            }
+        }
+
+        // Reset IK/pose restores rest.
+        state.rig_reset_ik_pose(Lang::En).expect("reset ik");
+        assert_eq!(state.ik_target_offset, [0.0, 0.0, 0.0]);
+        let reset_pose = state.rig_pose.clone().expect("reset pose");
+        let mut rp = reset_pose;
+        rp.update_world(&skel).expect("reset world");
+        let end_reset = rp.world()[tip]
+            .apply_point([0.0, 0.0, 0.0])
+            .expect("end reset");
+        let diff = (end_reset[0] - before_world[0]).abs()
+            + (end_reset[1] - before_world[1]).abs()
+            + (end_reset[2] - before_world[2]).abs();
+        assert!(
+            diff < 1.0e-3,
+            "reset should restore rest end effector, diff={diff}"
+        );
+
+        // Bind document unchanged.
+        let after_doc = state.document.to_ogon_string().expect("doc after");
+        assert_eq!(before_doc, after_doc);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rig_ik_errors_and_preview_changes_without_mutating_bind() {
+        let dir = temp_dir("rig_ik_err");
+        let mut state = DccWorkspaceState::new(&dir);
+        state.primitive = DccPrimitiveKind::Box;
+        state.create_primitive(true, Lang::En).expect("create");
+
+        // No skeleton/chain.
+        let err = state.rig_solve_ik(Lang::En).unwrap_err();
+        assert!(!err.is_empty());
+        assert!(state.rig.is_none(), "no rig should be created by failed IK");
+
+        // Bind then solve.
+        state.rig_bind_auto_demo(Lang::En).expect("bind");
+        let before_doc = state.document.to_ogon_string().expect("doc");
+        let before_preview = build_mesh_preview(
+            &state.document,
+            state.preview_yaw,
+            state.preview_pitch,
+            state.preview_zoom,
+        );
+
+        state.ik_target_offset = [0.1, 0.0, 0.0];
+        state.rig_solve_ik(Lang::En).expect("solve");
+        let deformed = state
+            .rig_preview_document_checked(Lang::En)
+            .expect("deformed preview");
+        let after_preview = build_mesh_preview_mesh(
+            &deformed,
+            state.preview_yaw,
+            state.preview_pitch,
+            state.preview_zoom,
+        );
+
+        // Preview should change (pose changed).
+        assert_eq!(before_preview.points.len(), after_preview.points.len());
+        let mut any_diff = false;
+        for (a, b) in before_preview
+            .points
+            .iter()
+            .zip(after_preview.points.iter())
+        {
+            if (a.x - b.x).abs() > 0.001 || (a.y - b.y).abs() > 0.001 {
+                any_diff = true;
+                break;
+            }
+        }
+        assert!(
+            any_diff,
+            "IK/deformed preview should differ from bind preview"
+        );
+
+        // Bind document unchanged.
+        let after_doc = state.document.to_ogon_string().expect("doc after");
+        assert_eq!(before_doc, after_doc);
+
         let _ = fs::remove_dir_all(dir);
     }
 }

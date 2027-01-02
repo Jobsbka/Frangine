@@ -19,8 +19,92 @@ Premiere/After Effects/Nuke/Unreal Sequencer/Imagine/XR-пайплайны).
 внешние форматы/инструменты — только мост для импорта легаси-ассетов и
 совместимости, а не основа пайплайна.
 
+**Принцип zero-soft-vendor для CJM (подтверждён владельцем 02.01.2027):**
+zero-deps/zero-soft-vendor распространяется на всю CJM-команду. Из-за
+собственного математического аппарата (PGA/CGA/GA) нельзя опираться на
+Blender/Maya/Houdini, внешние аудиодвижки/DAW, анимационные пакеты,
+композиторы/NLE и т.п.: конвертеры на границе «внешний инструмент → 3Tone»
+всегда будут давать артефакты у пользователей. Поэтому **все системы CJM
+должны быть проприетарными и встроенными в пакет 3Tone/Редактора**:
+DCC (моделинг/скульпт/UV/текстуры/запекание/риг/анимация), аудио-станция
+(синтез/семплер/секвенсор/микшер/DSP/декодеры/стриминг), анимация
+(таймлайн/кривые/стейт-машины/motion matching/липсинк), материалы/шейдеры,
+VFX/частицы, свет/GI/запекание, катсцены/секвенсор, композитинг/видео/NLE,
+цветоуправление, сборка/публикация. Внешние форматы/CLI-конвертеры — только
+вторичный мост для импорта легаси; **внешний инструмент не считается
+покрытием CJM-стадии/роли** в скоркарте. Наличие такой зависимости в
+сценарии роли фиксируется как прореха (❌/🟡) и задача на собственный
+встроенный аналог в 3Tone/Редакторе.
+
 Легенда: ✅ есть система/слой и проверен тестами; 🟡 ядро есть, но нет
 UI/рабочего места/интеграции или это R&D; ❌ системы нет; 🧪 R&D-прототип.
+
+**Критерий оценки владельца (02.01.2027 11:00):** процесс и продукт далее
+оцениваются по **наполненности CJM для полных геймдев- и мультимедиа-команд**
+(этот документ — скоркарта). Каждая задача/волна должна явно двигать одну
+или несколько стадий CJM/ролей; приёмка волны обновляет статусы ниже и
+матрицу раздела 3, а бэклог раздел 5 синхронизируется с прорехами.
+
+### CJM-скоркарта (статус-срез 02.01.2027 11:00 GMT+3)
+
+| Стадия CJM | Статус | Что уже есть в 3Tone | Главные прорехи |
+| --- | --- | --- | --- |
+| 1. Onboarding/проект | 🟡 | Project Manager, `project.ogon`, recent projects, шаблонные демо, CLI help | нет шаблонов/мастеров проекта, онбординга/туториалов, ролей/прав проекта |
+| 2. Импорт/ассеты | 🟡 | asset pipeline core + Asset Browser UI (manifest/hash/reimport/import), OGON-only, glTF 2.0 (geometries/materials/textures/PBR/morph/skins/animations/scenes/cameras), FBX/OBJ/PNG/BMP/TGA, WAV, HDR (T-326i в работе) | нет EXR/JPG/JPEG/WebP, OGG/MP3/Opus, glTF vertex colors/tangents, EXR/видео; импорт FBX-анимаций/скинов в UI ограничен; нет авто-импорта/превью материалов/зависимостей в UI |
+| 3. Авторинг/блокинг | 🟡 | World/Location, DCC mesh (примитивы/extrude/inset/bevel/loop-cut/UV/bake/rig/IK/OGON), Animation workspace (клипы/треки/ключи/события/клик-drag/play/OGON), Materials library UI + PBR (metallic-roughness/emissive/occlusion maps), Story workspace + Play preview (`StoryRuntime`), LAN-co-op, Physics (rigid/AngularLimit/Motor/Spring/ragdoll OGON), AI (NavGrid/FlowField/BT/Utility/Perception), Audio core/MIDI parse/synth/writer/DSP effects (в работе), Particles CPU | нет скульпта/ретого/текстур-пейнта/материал-граф UI, VFX-редактора, Audio workspace/DAW-секвенсора, Lighting/Terrain/Atmosphere UI, Sequencer/катсцен, world streaming/массовых локаций, navmesh/NPC-редактора, 3D-preview анимации |
+| 4. Интеграция | 🟡 | scenario runtime (цели/переменные/диалоги/OGON save), GA graph/execution/DSL, script/plugin runtime (sandbox DSL, OGON manifest/bundle, CLI), game 2D Scene/GameLoop, net/game replication, audio graph/presets, external `convert-*` | нет полноценного ECS/gameplay-фреймворка (инвентарь/способности/триггеры/квесты как runtime), сохранений состояния игры, Play-режима редактора, интеграции сценария с объектами/триггерами мира |
+| 5. Итерация/предпросмотр | 🟡 | редактор viewport/picking/gizmo/undo, DCC wireframe/rig/UV/bake preview, Animation preview (AnimationPlayer) + Story Play, GL-рендер/PBR/skinned PBR, `pbr-render-check`, CUDA/GA backend, headless smoke/profile | нет Play/Test-режима (запуск локации/сценария/игры из редактора), hot-reload, 3D-предпросмотра анимации/физики по кнопке Play |
+| 6. Ревью/плейтест | 🟡 | LAN co-op session (живой тест 2 машин: launch/join/edit/remote changes OK), session token/invite/rate-limit/audit, review comments + audit UI (OGON `saves/review.ogon`), ReplayRecord/Inspect/Verify/Diff (CLI) | нет синхронизации комментариев/ревизий по сети, облака/relay, прав/утверждений, задач/треккера, телеметрии/плейтест-метрик, UI replay |
+| 7. Оптимизация/полировка | 🟡 | лимиты/аудит (`LIMITS_AUDIT`), profiling (`profile.rs`), GA lowering optimizer (T-314 18415→5008), AVX2/SSE/NEON SIMD 4/8-lane, CUDA parity/бенчи, PBR GL check, 2900+ тестов, CI | нет GPU/RAM-профайлера в UI, бюджетов кадра/платформ, shadow/occlusion/streaming/LOD-политики, PBR normal maps/TBN |
+| 8. Сборка/упаковка | 🟡 | `pack` 3PAK v1/v2, `cook` проекта (manifest, детерминизм, атомарность, `saves/` исключён), `--compress auto|none|force`, `verify-pack`, CI (fmt/clippy/tests/MSRV), release docs | нет installer/архива runtime, платформенных конфигов сборки, символов/краш-репортов, подписи/обновлений, cook-пайплайна из редактора, шаблонов CI проекта |
+| 9. Релиз/поддержка | 🟡 | OGON-версионирование, CHANGELOG/README/RUST_MIGRATION, MSRV, backward-compat тесты, automation смен | нет миграционного тулинга форматов/версий ассетов, аналитики/телеметрии, автообновления, полного пайплайна локализации (RTL/сложные скрипты/импорт-экспорт строк), store/платформенных релизов |
+
+**Покрытие ролей (сводно; детали — раздел 3):**
+- **✅/🟡 сильные:** Engine/Core, Graphics (GL+PBR+skinned+textures+GPU backend),
+  Rigger (DCC rig/IK/weights), Tools/Pipeline/CLI, Network LAN-co-op,
+  Gameplay-base (Story runtime/GA/DSL/script runtime), QA-base (tests/smokes/
+  replay), Build-base (cook/pack/verify).
+- **🟡 средние:** Game/Level Designer, Narrative/Quest, Technical Artist,
+  Animator, Audio Designer/Implementer, AI Programmer (NavGrid/FlowField/BT/
+  Utility/Perception), Localization (RU/EN/plural/pseudo/catalog + UI),
+  Co-op Review.
+- **❌/🟡 слабые (приоритет следующих волн):** Play/Test + ECS/gameplay+
+  сохранения игры; VFX-редактор/GPU-частицы; Video/NLE/EXR/JPEG/видео;
+  Lighting/Cinematic (тени/GI/Sequencer/тонмаппинг/HDR-пайплайн целиком);
+  Audio workspace/DAW/сжатые форматы; Live/XR/Mobile/Console; полировка
+  рендера (LOD/occlusion/GPU profiler); онбординг/шаблоны/справочник.
+
+**Планка качества (требование владельца 02.01.2027 11:45–11:50):** каждая
+система должна быть production-уровня Unity/UE/Godot и работать на реальном
+железе реальных вендоров. **CPU-путь не является приоритетом и не был
+запрошен владельцем:** для рендера/видео/VFX/аудио/GPU-систем первичен
+реальный аппаратный путь (OpenGL/GPU-шейдеры, framebuffer/post-process,
+instancing/compute, CUDA/NVPTX, HSA/AMDGPU, WASAPI, SIMD), а CPU-реализация
+допустима лишь как reference/fallback для детерминированных тестов и
+headless-проверок — она **не считается прогрессом CJM-системы и не может
+быть основой приёмки**. Оценка зрелости:
+- **L0** — контракт/формат/OGON/лимиты (не система);
+- **L1** — аппаратный прототип на реальном API/железе (GL-шейдер компилируется
+  и даёт эталонный пиксель, CUDA-паритет, WASAPI-поток, SIMD-путь и т.п.);
+- **L2** — production-пасс на реальном железе: PBR/нормали/тени/IBL/
+  post-process/HDR, GPU-частицы/instancing, realtime-аудио, сжатые/потоковые
+  форматы, профилирование и бюджеты кадра; только L2 закрывает CJM-стадию/роль;
+- **L3** — паритет с мейнстримом по возможностям/качеству/производительности.
+
+Задачи в бэклоге должны указывать конкретный аппаратный путь и проверку на
+реальном железе. Нельзя закрывать систему CPU-«игрушкой»; «работает на
+реальной машине» = реальный GPU/API: компиляция и запуск GL-шейдеров,
+GL-framebuffer/readback, CUDA/NVPTX-паритет, AVX2, WASAPI и т.д.
+
+**Правило ведения:** после каждой принятой волны обновлять эту скоркарту
+и строки раздела 3; в `docs/TASKS.md` у новых задач указывать
+CJM-стадию/роль; в приёмке задачи проверять не только тесты, но и проход
+CJM-сценария (UI/CLI/живой запуск/скриншот где применимо). **Zero-soft-vendor
+в приёмке:** если для сценария роли требуется внешний Blender/Maya/Houdini/
+DAW/аудиодвижок/анимационный пакет/NLE/композитор — задача/роль не закрыта,
+даже если есть конвертер/импорт-экспорт. Внешние DCC/движки/форматы — только
+мост для легаси; целевые системы — собственные модули 3Tone/Редактора в
+OGON/нативном формате.
 
 ## 1. Типичные роли геймдев/мультимедиа команды
 
@@ -222,6 +306,11 @@ UI/рабочего места/интеграции или это R&D; ❌ си�
     начать проект без знания CLI/исходников.
 
 ## 5. Приоритизированный бэклог новых задач (T-317+)
+
+> **Zero-soft-vendor:** все задачи ниже — на **собственные встроенные**
+> системы 3Tone/Редактора (zero-deps, OGON/нативные форматы), а не обёртки
+> над Blender/Maya/Houdini/DAW/аудиодвижками/анимационными пакетами/NLE.
+> Внешние форматы/инструменты — только вторичный мост для легаси-ассетов.
 
 Ниже — предлагаемые задачи по итогам карты (после feature freeze 02.01.2027
 20:00 GMT+3 — дедлайн 21:00 минус 1 час, решение владельца; до этого —

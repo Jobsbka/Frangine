@@ -23,20 +23,20 @@ use crate::ga::Motor;
 use crate::material::{resolve_material_bindings, MaterialBindings, MaterialDesc, MaterialValue};
 use crate::particles::ParticleInstance;
 use crate::render::{
-    fill_particle_vertices, identity, motor_to_palette_matrix, normalize_direction,
+    fill_particle_instance_attributes, identity, motor_to_palette_matrix, normalize_direction,
     pack_skin_attributes, skinned_max_joint_used, update_skinned_mesh_vertex_buffers,
-    validate_particle_batch_capacity, validate_skinned_mesh, DrawCommand, Mat4, Material,
-    RenderLighting, Renderer, MAX_RENDER_POINT_LIGHTS, PARTICLE_INSTANCE_FLOATS,
-    PARTICLE_VERTEX_FLOATS, PARTICLE_VERTICES_PER_INSTANCE, SKIN_ATTRIBUTE_BLOCKS,
+    validate_particle_batch_capacity, validate_skinned_mesh, ColorGradeError, ColorGradeSettings,
+    DrawCommand, Mat4, Material, PbrTextureSlots, RenderLighting, Renderer, ToneMapOperator,
+    MAX_RENDER_POINT_LIGHTS, PARTICLE_INSTANCE_ATTR_FLOATS, SKIN_ATTRIBUTE_BLOCKS,
     SKIN_ATTRIBUTE_BLOCK_FLOATS,
 };
 use crate::resource::ResourceHandle;
 use crate::shader::{
-    particle_billboard_shader, standard_material_shader, standard_material_shader_lit,
-    standard_material_shader_pbr_lit, standard_material_shader_pbr_skinned_dq_lit,
-    standard_material_shader_pbr_skinned_lit, standard_material_shader_skinned_dq_lit,
-    standard_material_shader_skinned_lit, ShaderCacheKey, ShaderProgram, SkinnedShaderGlslVersion,
-    SKINNED_MAX_JOINTS,
+    particle_billboard_instanced_shader, particle_billboard_instanced_shader_330,
+    standard_material_shader, standard_material_shader_lit, standard_material_shader_pbr_lit,
+    standard_material_shader_pbr_skinned_dq_lit, standard_material_shader_pbr_skinned_lit,
+    standard_material_shader_skinned_dq_lit, standard_material_shader_skinned_lit, ShaderCacheKey,
+    ShaderProgram, SkinnedShaderGlslVersion, SKINNED_MAX_JOINTS,
 };
 use crate::skinning::SkinWeights;
 use crate::ui_core::{ClipRect, Color, UiBatch, UiDrawList, UiShader, UiVertex};
@@ -55,6 +55,10 @@ const GL_PROJECTION: u32 = 0x1701;
 const GL_TRIANGLES: u32 = 0x0004;
 const GL_NO_ERROR: u32 = 0;
 const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_TEXTURE0: u32 = 0x84C0;
+const GL_TEXTURE1: u32 = 0x84C1;
+const GL_TEXTURE2: u32 = 0x84C2;
+const GL_TEXTURE3: u32 = 0x84C3;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_TEXTURE_WRAP_S: u32 = 0x2802;
@@ -76,6 +80,9 @@ const GL_COMPILE_STATUS: u32 = 0x8B81;
 const GL_LINK_STATUS: u32 = 0x8B82;
 const GL_FLOAT: u32 = 0x1406;
 const GL_UNSIGNED_INT: u32 = 0x1405;
+const GL_ARRAY_BUFFER: u32 = 0x8892;
+const GL_STATIC_DRAW: u32 = 0x88E4;
+const GL_DYNAMIC_DRAW: u32 = 0x88E8;
 const GL_MAX_VERTEX_UNIFORM_COMPONENTS: u32 = 0x8B4A;
 const GL_VENDOR: u32 = 0x1F00;
 const GL_RENDERER: u32 = 0x1F01;
@@ -125,7 +132,6 @@ extern "system" {
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glBlendFunc(source: u32, destination: u32);
     fn glDepthMask(flag: u8);
-    fn glDrawArrays(mode: u32, first: c_int, count: c_int);
     fn glDrawElements(mode: u32, count: c_int, element_type: u32, indices: *const c_void);
     fn glReadPixels(
         x: c_int,
@@ -177,7 +183,6 @@ extern "C" {
     fn glScissor(x: c_int, y: c_int, width: c_int, height: c_int);
     fn glBlendFunc(source: u32, destination: u32);
     fn glDepthMask(flag: u8);
-    fn glDrawArrays(mode: u32, first: c_int, count: c_int);
     fn glDrawElements(mode: u32, count: c_int, element_type: u32, indices: *const c_void);
     fn glReadPixels(
         x: c_int,
@@ -207,7 +212,7 @@ fn load_symbol(name: &[u8]) -> *const c_void {
 
 /// Query a core OpenGL 1.1 info string (`GL_VENDOR`, `GL_RENDERER`, `GL_VERSION`, ...).
 ///
-/// Returns `"недоступно"` when the driver returns a null pointer (for example when no
+/// Returns `"Р В Р вЂ¦Р В Р’ВµР В РўвЂР В РЎвЂўР РЋР С“Р РЋРІР‚С™Р РЋРЎвЂњР В РЎвЂ”Р В Р вЂ¦Р В РЎвЂў"` when the driver returns a null pointer (for example when no
 /// context is current or the enum is unsupported by a legacy driver).
 fn gl_string(name: u32) -> String {
     // SAFETY: `glGetString` returns a NUL-terminated UTF-8/ASCII string owned by the
@@ -316,6 +321,7 @@ struct ShaderApi {
     get_program_info_log: unsafe extern "system" fn(u32, c_int, *mut c_int, *mut c_char),
     delete_program: unsafe extern "system" fn(u32),
     use_program: unsafe extern "system" fn(u32),
+    active_texture: unsafe extern "system" fn(u32),
     get_uniform_location: unsafe extern "system" fn(u32, *const c_char) -> c_int,
     get_attrib_location: unsafe extern "system" fn(u32, *const c_char) -> c_int,
     uniform_matrix_4fv: unsafe extern "system" fn(c_int, c_int, u8, *const f32),
@@ -361,6 +367,7 @@ impl ShaderApi {
             ),
             delete_program: load_proc!("glDeleteProgram", unsafe extern "system" fn(u32)),
             use_program: load_proc!("glUseProgram", unsafe extern "system" fn(u32)),
+            active_texture: load_proc!("glActiveTexture", unsafe extern "system" fn(u32)),
             get_uniform_location: load_proc!(
                 "glGetUniformLocation",
                 unsafe extern "system" fn(u32, *const c_char) -> c_int
@@ -422,6 +429,22 @@ struct GlShaderProgram {
     u_metallic: c_int,
     u_roughness: c_int,
     u_emissive: c_int,
+    u_metallic_roughness_map: c_int,
+    u_emissive_map: c_int,
+    u_occlusion_map: c_int,
+    u_has_mr_map: c_int,
+    u_has_emissive_map: c_int,
+    u_has_occlusion_map: c_int,
+    u_grade_enabled: c_int,
+    u_exposure_ev: c_int,
+    u_tone_map: c_int,
+    u_gamma: c_int,
+    u_contrast: c_int,
+    u_saturation: c_int,
+    u_temperature: c_int,
+    u_tint: c_int,
+    u_vignette: c_int,
+    u_viewport: c_int,
     a_position: c_int,
     a_uv: c_int,
     a_normal: c_int,
@@ -908,22 +931,121 @@ fn query_lit_locations(api: &ShaderApi, program: u32, shading: ShadingMode) -> L
     }
 }
 
-fn query_pbr_locations(
-    api: &ShaderApi,
-    program: u32,
-    shading: ShadingMode,
-) -> (c_int, c_int, c_int) {
+/// Locations of the PBR surface parameters and optional texture-map uniforms.
+#[derive(Clone, Copy)]
+struct PbrUniformLocations {
+    metallic: c_int,
+    roughness: c_int,
+    emissive: c_int,
+    metallic_roughness_map: c_int,
+    emissive_map: c_int,
+    occlusion_map: c_int,
+    has_mr_map: c_int,
+    has_emissive_map: c_int,
+    has_occlusion_map: c_int,
+    grade_enabled: c_int,
+    exposure_ev: c_int,
+    tone_map: c_int,
+    gamma: c_int,
+    contrast: c_int,
+    saturation: c_int,
+    temperature: c_int,
+    tint: c_int,
+    vignette: c_int,
+    viewport: c_int,
+}
+
+impl PbrUniformLocations {
+    fn none() -> Self {
+        Self {
+            metallic: -1,
+            roughness: -1,
+            emissive: -1,
+            metallic_roughness_map: -1,
+            emissive_map: -1,
+            occlusion_map: -1,
+            has_mr_map: -1,
+            has_emissive_map: -1,
+            has_occlusion_map: -1,
+            grade_enabled: -1,
+            exposure_ev: -1,
+            tone_map: -1,
+            gamma: -1,
+            contrast: -1,
+            saturation: -1,
+            temperature: -1,
+            tint: -1,
+            vignette: -1,
+            viewport: -1,
+        }
+    }
+
+    fn is_complete(self) -> bool {
+        self.metallic >= 0
+            && self.roughness >= 0
+            && self.emissive >= 0
+            && self.metallic_roughness_map >= 0
+            && self.emissive_map >= 0
+            && self.occlusion_map >= 0
+            && self.has_mr_map >= 0
+            && self.has_emissive_map >= 0
+            && self.has_occlusion_map >= 0
+            && self.grade_enabled >= 0
+            && self.exposure_ev >= 0
+            && self.tone_map >= 0
+            && self.gamma >= 0
+            && self.contrast >= 0
+            && self.saturation >= 0
+            && self.temperature >= 0
+            && self.tint >= 0
+            && self.vignette >= 0
+            && self.viewport >= 0
+    }
+}
+
+fn query_pbr_locations(api: &ShaderApi, program: u32, shading: ShadingMode) -> PbrUniformLocations {
     if !matches!(shading, ShadingMode::Pbr) {
-        return (-1, -1, -1);
+        return PbrUniformLocations::none();
     }
     // SAFETY: `program` was linked in the current context; the name pointers are
     // NUL-terminated literals and the queries are read-only.
     unsafe {
-        (
-            (api.get_uniform_location)(program, b"u_metallic\0".as_ptr().cast()),
-            (api.get_uniform_location)(program, b"u_roughness\0".as_ptr().cast()),
-            (api.get_uniform_location)(program, b"u_emissive\0".as_ptr().cast()),
-        )
+        PbrUniformLocations {
+            metallic: (api.get_uniform_location)(program, b"u_metallic\0".as_ptr().cast()),
+            roughness: (api.get_uniform_location)(program, b"u_roughness\0".as_ptr().cast()),
+            emissive: (api.get_uniform_location)(program, b"u_emissive\0".as_ptr().cast()),
+            metallic_roughness_map: (api.get_uniform_location)(
+                program,
+                b"u_metallic_roughness_map\0".as_ptr().cast(),
+            ),
+            emissive_map: (api.get_uniform_location)(program, b"u_emissive_map\0".as_ptr().cast()),
+            occlusion_map: (api.get_uniform_location)(
+                program,
+                b"u_occlusion_map\0".as_ptr().cast(),
+            ),
+            has_mr_map: (api.get_uniform_location)(program, b"u_has_mr_map\0".as_ptr().cast()),
+            has_emissive_map: (api.get_uniform_location)(
+                program,
+                b"u_has_emissive_map\0".as_ptr().cast(),
+            ),
+            has_occlusion_map: (api.get_uniform_location)(
+                program,
+                b"u_has_occlusion_map\0".as_ptr().cast(),
+            ),
+            grade_enabled: (api.get_uniform_location)(
+                program,
+                b"u_grade_enabled\0".as_ptr().cast(),
+            ),
+            exposure_ev: (api.get_uniform_location)(program, b"u_exposure_ev\0".as_ptr().cast()),
+            tone_map: (api.get_uniform_location)(program, b"u_tone_map\0".as_ptr().cast()),
+            gamma: (api.get_uniform_location)(program, b"u_gamma\0".as_ptr().cast()),
+            contrast: (api.get_uniform_location)(program, b"u_contrast\0".as_ptr().cast()),
+            saturation: (api.get_uniform_location)(program, b"u_saturation\0".as_ptr().cast()),
+            temperature: (api.get_uniform_location)(program, b"u_temperature\0".as_ptr().cast()),
+            tint: (api.get_uniform_location)(program, b"u_tint\0".as_ptr().cast()),
+            vignette: (api.get_uniform_location)(program, b"u_vignette\0".as_ptr().cast()),
+            viewport: (api.get_uniform_location)(program, b"u_viewport\0".as_ptr().cast()),
+        }
     }
 }
 
@@ -961,14 +1083,12 @@ fn resolve_shader_locations(
             u_point_light_count,
             a_normal,
         ) = query_lit_locations(api, program, flags.shading);
-        let (u_metallic, u_roughness, u_emissive) =
-            query_pbr_locations(api, program, flags.shading);
+        let pbr = query_pbr_locations(api, program, flags.shading);
         let (u_bone, u_bone_real, u_bone_dual, a_joints, a_weights, a_joints2, a_weights2) =
             query_skinning_locations(api, program, flags);
         let a_position = (api.get_attrib_location)(program, b"a_position\0".as_ptr().cast());
         let a_uv = (api.get_attrib_location)(program, b"a_uv\0".as_ptr().cast());
-        let skinning_attributes =
-            a_joints >= 0 && a_weights >= 0 && a_joints2 >= 0 && a_weights2 >= 0;
+        let skin_ok = a_joints >= 0 && a_weights >= 0 && a_joints2 >= 0 && a_weights2 >= 0;
         let valid = u_projection >= 0
             && u_view >= 0
             && u_model >= 0
@@ -983,14 +1103,13 @@ fn resolve_shader_locations(
                     && u_point_color >= 0
                     && u_point_light_count >= 0
                     && a_normal >= 0))
-            && (!matches!(flags.shading, ShadingMode::Pbr)
-                || (u_metallic >= 0 && u_roughness >= 0 && u_emissive >= 0))
+            && (!matches!(flags.shading, ShadingMode::Pbr) || pbr.is_complete())
             && (matches!(
                 flags.skinning,
                 SkinningMode::None | SkinningMode::DualQuaternion
-            ) || (u_bone >= 0 && skinning_attributes))
+            ) || (u_bone >= 0 && skin_ok))
             && (!matches!(flags.skinning, SkinningMode::DualQuaternion)
-                || (u_bone_real >= 0 && u_bone_dual >= 0 && skinning_attributes));
+                || (u_bone_real >= 0 && u_bone_dual >= 0 && skin_ok));
         if !valid {
             (api.delete_program)(program);
             return Err(format!(
@@ -1011,9 +1130,25 @@ fn resolve_shader_locations(
             u_point_pos,
             u_point_color,
             u_point_light_count,
-            u_metallic,
-            u_roughness,
-            u_emissive,
+            u_metallic: pbr.metallic,
+            u_roughness: pbr.roughness,
+            u_emissive: pbr.emissive,
+            u_metallic_roughness_map: pbr.metallic_roughness_map,
+            u_emissive_map: pbr.emissive_map,
+            u_occlusion_map: pbr.occlusion_map,
+            u_has_mr_map: pbr.has_mr_map,
+            u_has_emissive_map: pbr.has_emissive_map,
+            u_has_occlusion_map: pbr.has_occlusion_map,
+            u_grade_enabled: pbr.grade_enabled,
+            u_exposure_ev: pbr.exposure_ev,
+            u_tone_map: pbr.tone_map,
+            u_gamma: pbr.gamma,
+            u_contrast: pbr.contrast,
+            u_saturation: pbr.saturation,
+            u_temperature: pbr.temperature,
+            u_tint: pbr.tint,
+            u_vignette: pbr.vignette,
+            u_viewport: pbr.viewport,
             a_position,
             a_uv,
             a_normal,
@@ -2012,11 +2147,35 @@ impl ShaderState {
         let skinned_dq = load_skinned_dq_programs(&api, vertex_uniform_component_limit());
         let pbr_skinned = load_pbr_skinned_programs(&api, vertex_uniform_component_limit());
         let pbr_skinned_dq = load_pbr_skinned_dq_programs(&api, vertex_uniform_component_limit());
-        let particle_untextured =
-            build_particle_shader_program_report(&api, &particle_billboard_shader(false), false)
-                .ok();
-        let particle_textured =
-            build_particle_shader_program_report(&api, &particle_billboard_shader(true), true).ok();
+        // Prefer GLSL 330 instanced shaders on core-profile contexts, then fall back to 120.
+        let particle_untextured = build_particle_shader_program_report(
+            &api,
+            &particle_billboard_instanced_shader_330(false),
+            false,
+        )
+        .ok()
+        .or_else(|| {
+            build_particle_shader_program_report(
+                &api,
+                &particle_billboard_instanced_shader(false),
+                false,
+            )
+            .ok()
+        });
+        let particle_textured = build_particle_shader_program_report(
+            &api,
+            &particle_billboard_instanced_shader_330(true),
+            true,
+        )
+        .ok()
+        .or_else(|| {
+            build_particle_shader_program_report(
+                &api,
+                &particle_billboard_instanced_shader(true),
+                true,
+            )
+            .ok()
+        });
         Ok(Self {
             api,
             untextured,
@@ -3115,6 +3274,112 @@ pub(crate) fn pack_lighting(lighting: &RenderLighting) -> PackedLighting {
     }
 }
 
+/// Packed uniform values for the PBR fragment color grade block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PackedColorGrade {
+    pub enabled: c_int,
+    pub exposure_ev: f32,
+    pub tone_map: c_int,
+    pub gamma: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub temperature: f32,
+    pub tint: f32,
+    pub vignette: f32,
+    pub viewport: [f32; 2],
+}
+
+fn tone_map_shader_index(operator: ToneMapOperator) -> c_int {
+    match operator {
+        ToneMapOperator::None => 0,
+        ToneMapOperator::Reinhard => 1,
+        ToneMapOperator::AcesFitted => 2,
+        ToneMapOperator::Neutral => 3,
+        ToneMapOperator::Filmic => 4,
+    }
+}
+
+fn color_grade_viewport_size(viewport: [u32; 2]) -> [f32; 2] {
+    [
+        if viewport[0] == 0 {
+            1.0
+        } else {
+            viewport[0] as f32
+        },
+        if viewport[1] == 0 {
+            1.0
+        } else {
+            viewport[1] as f32
+        },
+    ]
+}
+
+/// Convert the active color grade state and draw viewport into GL uniform values.
+///
+/// `None` produces disabled (`u_grade_enabled = 0`) neutral values so the shader
+/// takes its unmodified legacy path. `Some(settings)` validates first and maps
+/// `ToneMapOperator` to its GLSL integer id. Invalid settings return the typed
+/// [`ColorGradeError`].
+pub(crate) fn pack_color_grade(
+    settings: Option<&ColorGradeSettings>,
+    viewport: [u32; 2],
+) -> Result<PackedColorGrade, ColorGradeError> {
+    let viewport = color_grade_viewport_size(viewport);
+    let Some(settings) = settings else {
+        return Ok(PackedColorGrade {
+            enabled: 0,
+            exposure_ev: 0.0,
+            tone_map: 0,
+            gamma: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            temperature: 0.0,
+            tint: 0.0,
+            vignette: 0.0,
+            viewport,
+        });
+    };
+    settings.validate()?;
+    Ok(PackedColorGrade {
+        enabled: 1,
+        exposure_ev: settings.exposure_ev,
+        tone_map: tone_map_shader_index(settings.tone_map),
+        gamma: settings.gamma,
+        contrast: settings.contrast,
+        saturation: settings.saturation,
+        temperature: settings.temperature,
+        tint: settings.tint,
+        vignette: settings.vignette_intensity,
+        viewport,
+    })
+}
+
+/// Validated color grade state with transactional set/clear semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ColorGradeState {
+    settings: Option<ColorGradeSettings>,
+}
+
+impl ColorGradeState {
+    fn set(&mut self, settings: &ColorGradeSettings) -> Result<(), ColorGradeError> {
+        settings.validate()?;
+        self.settings = Some(*settings);
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.settings = None;
+    }
+
+    fn settings(&self) -> Option<ColorGradeSettings> {
+        self.settings
+    }
+
+    fn pack(&self, viewport: [u32; 2]) -> Result<PackedColorGrade, ColorGradeError> {
+        pack_color_grade(self.settings.as_ref(), viewport)
+    }
+}
+
 /// Validated PBR uniforms ready for the GLSL PBR lit programs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PbrUniformValues {
@@ -3124,11 +3389,145 @@ struct PbrUniformValues {
     emissive: [f32; 3],
 }
 
+/// Resolved PBR texture-map flags uploaded to the PBR fragment shaders.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PbrTextureFlags {
+    metallic_roughness: bool,
+    emissive: bool,
+    occlusion: bool,
+}
+
+/// GL texture ids bound to the PBR texture units 1..3 for one PBR draw.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PbrTextureBindings {
+    metallic_roughness: Option<u32>,
+    emissive: Option<u32>,
+    occlusion: Option<u32>,
+}
+
+/// Derive the shader `u_has_*` flags from configured texture-map slots.
+fn pbr_texture_flags(slots: PbrTextureSlots) -> PbrTextureFlags {
+    let [metallic_roughness, emissive, occlusion] = slots.handles();
+    PbrTextureFlags {
+        metallic_roughness: metallic_roughness.is_some(),
+        emissive: emissive.is_some(),
+        occlusion: occlusion.is_some(),
+    }
+}
+
+/// Validate that PBR texture maps are only present together with validated PBR params.
+fn validate_pbr_texture_slots(material: &Material) -> Result<(), String> {
+    if !material.pbr_textures.is_empty() && material.pbr.is_none() {
+        return Err("PBR texture maps require material pbr parameters".into());
+    }
+    Ok(())
+}
+
+/// Validate that every configured PBR texture-map handle was uploaded beforehand.
+fn validate_pbr_texture_handles<F>(material: &Material, mut is_uploaded: F) -> Result<(), String>
+where
+    F: FnMut(ResourceHandle) -> bool,
+{
+    validate_pbr_texture_slots(material)?;
+    for handle in material.pbr_textures.handles().into_iter().flatten() {
+        if !is_uploaded(handle) {
+            return Err(format!(
+                "material references an unuploaded PBR texture map handle {handle:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve configured PBR texture-map handles through `resolve`, preserving slot order.
+fn resolve_pbr_texture_bindings<F>(
+    material: &Material,
+    mut resolve: F,
+) -> Result<PbrTextureBindings, String>
+where
+    F: FnMut(ResourceHandle) -> Result<u32, String>,
+{
+    let mut resolve_slot = |label: &str, handle: Option<ResourceHandle>| match handle {
+        Some(handle) => resolve(handle)
+            .map(Some)
+            .map_err(|error| format!("PBR {label} map: {error}")),
+        None => Ok(None),
+    };
+    Ok(PbrTextureBindings {
+        metallic_roughness: resolve_slot(
+            "metallic-roughness",
+            material.pbr_textures.metallic_roughness,
+        )?,
+        emissive: resolve_slot("emissive", material.pbr_textures.emissive)?,
+        occlusion: resolve_slot("occlusion", material.pbr_textures.occlusion)?,
+    })
+}
+
+/// Upload PBR texture-map flags/sampler units and bind texture units 1..3.
+///
+/// # Safety
+/// The owning GL context must be current on this thread, `program` must be the active
+/// linked program, and every supplied texture id must belong to that context.
+unsafe fn bind_pbr_texture_state(
+    api: &ShaderApi,
+    program: &GlShaderProgram,
+    flags: PbrTextureFlags,
+    bindings: PbrTextureBindings,
+) {
+    (api.uniform_1i)(program.u_has_mr_map, c_int::from(flags.metallic_roughness));
+    (api.uniform_1i)(program.u_has_emissive_map, c_int::from(flags.emissive));
+    (api.uniform_1i)(program.u_has_occlusion_map, c_int::from(flags.occlusion));
+    // PBR map samplers always point at units 1..3; unit 0 is the base texture.
+    (api.uniform_1i)(program.u_metallic_roughness_map, 1);
+    (api.uniform_1i)(program.u_emissive_map, 2);
+    (api.uniform_1i)(program.u_occlusion_map, 3);
+    let mut bound_map = false;
+    for (unit, texture_id) in [
+        (GL_TEXTURE1, bindings.metallic_roughness),
+        (GL_TEXTURE2, bindings.emissive),
+        (GL_TEXTURE3, bindings.occlusion),
+    ] {
+        if let Some(texture_id) = texture_id {
+            (api.active_texture)(unit);
+            glBindTexture(GL_TEXTURE_2D, texture_id);
+            bound_map = true;
+        }
+    }
+    if bound_map {
+        (api.active_texture)(GL_TEXTURE0);
+    }
+}
+
+/// Unbind PBR texture units 1..3 and restore the active texture unit to 0.
+///
+/// # Safety
+/// The owning GL context must be current on this thread and every bound id must have been
+/// created in that context.
+unsafe fn unbind_pbr_texture_bindings(api: &ShaderApi, bindings: PbrTextureBindings) {
+    let mut changed = false;
+    for (unit, texture) in [
+        (GL_TEXTURE1, bindings.metallic_roughness),
+        (GL_TEXTURE2, bindings.emissive),
+        (GL_TEXTURE3, bindings.occlusion),
+    ] {
+        if texture.is_some() {
+            (api.active_texture)(unit);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            changed = true;
+        }
+    }
+    if changed {
+        (api.active_texture)(GL_TEXTURE0);
+    }
+}
+
 /// Per-draw shader state passed to `bind_shader_draw_state`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ShaderDrawState {
     lit: bool,
     pbr: Option<PbrUniformValues>,
+    pbr_flags: PbrTextureFlags,
+    pbr_textures: PbrTextureBindings,
 }
 
 /// Validate `material.pbr` and extract the values uploaded to the PBR uniforms.
@@ -3279,10 +3678,61 @@ fn resolve_indexed_program(
     }
 }
 
+/// Statistics from a real GPU instanced particle draw.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ParticleGpuStats {
+    /// Number of particle instances submitted to the GPU.
+    pub instance_count: usize,
+    /// Number of GPU draw calls issued.
+    pub draw_calls: usize,
+    /// Bytes uploaded to the instance buffer for this draw.
+    pub uploaded_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ParticleInstancingApi {
+    gen_buffers: unsafe extern "system" fn(c_int, *mut u32),
+    bind_buffer: unsafe extern "system" fn(u32, u32),
+    buffer_data: unsafe extern "system" fn(u32, isize, *const c_void, u32),
+    buffer_sub_data: unsafe extern "system" fn(u32, isize, isize, *const c_void),
+    delete_buffers: unsafe extern "system" fn(c_int, *const u32),
+    vertex_attrib_divisor: unsafe extern "system" fn(u32, u32),
+    draw_arrays_instanced: unsafe extern "system" fn(u32, c_int, c_int, c_int),
+}
+
+impl ParticleInstancingApi {
+    fn load() -> Option<Self> {
+        Some(Self {
+            gen_buffers: load_proc!("glGenBuffers", unsafe extern "system" fn(c_int, *mut u32)),
+            bind_buffer: load_proc!("glBindBuffer", unsafe extern "system" fn(u32, u32)),
+            buffer_data: load_proc!(
+                "glBufferData",
+                unsafe extern "system" fn(u32, isize, *const c_void, u32)
+            ),
+            buffer_sub_data: load_proc!(
+                "glBufferSubData",
+                unsafe extern "system" fn(u32, isize, isize, *const c_void)
+            ),
+            delete_buffers: load_proc!(
+                "glDeleteBuffers",
+                unsafe extern "system" fn(c_int, *const u32)
+            ),
+            vertex_attrib_divisor: load_proc!(
+                "glVertexAttribDivisor",
+                unsafe extern "system" fn(u32, u32)
+            ),
+            draw_arrays_instanced: load_proc!(
+                "glDrawArraysInstanced",
+                unsafe extern "system" fn(u32, c_int, c_int, c_int)
+            ),
+        })
+    }
+}
+
 struct GlParticleBatch {
     capacity: usize,
     count: usize,
-    vertices: Vec<f32>,
+    instance_floats: Vec<f32>,
 }
 
 /// Renderer state shared by WGL and GLX contexts. Native context objects stay in the
@@ -3308,12 +3758,30 @@ pub struct GlRenderer {
     view: Mat4,
     projection: Mat4,
     lighting: RenderLighting,
+    color_grade: ColorGradeState,
+    grade_viewport: [u32; 2],
+    particle_instancing: Option<ParticleInstancingApi>,
+    particle_quad_vbo: u32,
+    particle_instance_vbo: u32,
+    particle_instance_capacity: usize,
+    particle_upload_scratch: Vec<f32>,
 }
 
 impl Default for GlRenderer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[derive(Clone, Copy)]
+struct ParticleDrawParams<'a> {
+    view: &'a Mat4,
+    projection: &'a Mat4,
+    model: &'a Mat4,
+    albedo: [f32; 4],
+    texture: Option<u32>,
+    additive: bool,
+    instance_count: usize,
 }
 
 impl GlRenderer {
@@ -3386,7 +3854,37 @@ impl GlRenderer {
             view: identity(),
             projection: identity(),
             lighting: RenderLighting::default(),
+            color_grade: ColorGradeState::default(),
+            grade_viewport: [0, 0],
+            particle_instancing: ParticleInstancingApi::load(),
+            particle_quad_vbo: 0,
+            particle_instance_vbo: 0,
+            particle_instance_capacity: 0,
+            particle_upload_scratch: Vec::new(),
         }
+    }
+
+    /// Validate and enable PBR color grading/tone mapping for subsequent draws.
+    ///
+    /// Applies to PBR fragment programs (non-skinned and skinned LBS/DQ, GLSL
+    /// 120/330). Legacy Lambert/unlit programs ignore it. Invalid settings return the
+    /// typed [`ColorGradeError`] and leave the previous state unchanged.
+    pub fn set_color_grade(
+        &mut self,
+        settings: &ColorGradeSettings,
+    ) -> Result<(), ColorGradeError> {
+        self.color_grade.set(settings)
+    }
+
+    /// Disable PBR color grading/tone mapping (restores byte-identical default output).
+    pub fn clear_color_grade(&mut self) {
+        self.color_grade.clear();
+    }
+
+    /// Return the active color grade settings, or `None` when grading is disabled.
+    #[must_use]
+    pub fn color_grade(&self) -> Option<ColorGradeSettings> {
+        self.color_grade.settings()
     }
 
     fn ensure_ui_shader(&mut self) -> Result<(ShaderApi, UiShaderProgram), String> {
@@ -3431,8 +3929,22 @@ impl GlRenderer {
         model: &Mat4,
         texture: Option<u32>,
         state: ShaderDrawState,
-    ) {
-        let ShaderDrawState { lit, pbr } = state;
+    ) -> Result<(), String> {
+        let ShaderDrawState {
+            lit,
+            pbr,
+            pbr_flags,
+            pbr_textures,
+        } = state;
+        let color_grade = if pbr.is_some() {
+            Some(
+                self.color_grade
+                    .pack(self.grade_viewport)
+                    .map_err(|error| format!("invalid color grade: {error}"))?,
+            )
+        } else {
+            None
+        };
         (api.use_program)(program.program);
         // `render.rs` matrices are stored column-major, matching OpenGL's default
         // non-transposed uniform layout.
@@ -3450,6 +3962,19 @@ impl GlRenderer {
                 values.emissive[1],
                 values.emissive[2],
             );
+            bind_pbr_texture_state(api, program, pbr_flags, pbr_textures);
+            if let Some(grade) = color_grade {
+                (api.uniform_1i)(program.u_grade_enabled, grade.enabled);
+                (api.uniform_1f)(program.u_exposure_ev, grade.exposure_ev);
+                (api.uniform_1i)(program.u_tone_map, grade.tone_map);
+                (api.uniform_1f)(program.u_gamma, grade.gamma);
+                (api.uniform_1f)(program.u_contrast, grade.contrast);
+                (api.uniform_1f)(program.u_saturation, grade.saturation);
+                (api.uniform_1f)(program.u_temperature, grade.temperature);
+                (api.uniform_1f)(program.u_tint, grade.tint);
+                (api.uniform_1f)(program.u_vignette, grade.vignette);
+                (api.uniform_2f)(program.u_viewport, grade.viewport[0], grade.viewport[1]);
+            }
         }
         if lit {
             let packed = pack_lighting(&self.lighting);
@@ -3488,6 +4013,7 @@ impl GlRenderer {
             (api.uniform_1i)(program.u_texture, 0);
             (api.uniform_1i)(program.u_use_texture, 1);
         }
+        Ok(())
     }
 
     fn draw_indexed_shader(
@@ -3505,7 +4031,14 @@ impl GlRenderer {
         let count = c_int::try_from(indices.len())
             .map_err(|_| "draw index count is too large".to_string())?;
         let api = &shaders.api;
+        validate_pbr_texture_slots(material)?;
         let pbr_values = pbr_uniform_values(material)?;
+        let pbr_textures = if pbr_values.is_some() {
+            resolve_pbr_texture_bindings(material, |handle| self.resolve_texture_id(handle))?
+        } else {
+            PbrTextureBindings::default()
+        };
+        let pbr_flags = pbr_texture_flags(material.pbr_textures);
         let mesh_normals = mesh
             .normals()
             .filter(|normals| normals.len() == mesh.vertices.len());
@@ -3540,8 +4073,10 @@ impl GlRenderer {
                 ShaderDrawState {
                     lit,
                     pbr: pbr_values,
+                    pbr_flags,
+                    pbr_textures,
                 },
-            );
+            )?;
             let position_location = program.a_position as u32;
             (api.enable_vertex_attrib_array)(position_location);
             (api.vertex_attrib_pointer)(
@@ -3581,6 +4116,7 @@ impl GlRenderer {
                 (api.disable_vertex_attrib_array)(location);
             }
             (api.disable_vertex_attrib_array)(position_location);
+            unbind_pbr_texture_bindings(api, pbr_textures);
             if texture.is_some() {
                 glBindTexture(GL_TEXTURE_2D, 0);
             }
@@ -3886,6 +4422,290 @@ impl GlRenderer {
         self.materials.clear();
         self.render_targets.clear();
     }
+
+    fn ensure_particle_quad_vbo(&mut self, inst: &ParticleInstancingApi) -> Result<u32, String> {
+        const QUAD_CORNERS: [f32; 12] = [
+            -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0,
+        ];
+        if self.particle_quad_vbo != 0 {
+            return Ok(self.particle_quad_vbo);
+        }
+        let mut id: u32 = 0;
+        // SAFETY: GL context is current; id points to writable stack storage.
+        unsafe {
+            (inst.gen_buffers)(1, std::ptr::addr_of_mut!(id));
+        }
+        if id == 0 {
+            return Err("glGenBuffers returned 0 for particle quad VBO".into());
+        }
+        let bytes = (QUAD_CORNERS.len() * std::mem::size_of::<f32>()) as isize;
+        // SAFETY: buffer is bound to a valid GL_ARRAY_BUFFER target on the current context;
+        // data pointer/size match QUAD_CORNERS.
+        unsafe {
+            (inst.bind_buffer)(GL_ARRAY_BUFFER, id);
+            (inst.buffer_data)(
+                GL_ARRAY_BUFFER,
+                bytes,
+                QUAD_CORNERS.as_ptr().cast::<c_void>(),
+                GL_STATIC_DRAW,
+            );
+            (inst.bind_buffer)(GL_ARRAY_BUFFER, 0);
+        }
+        self.particle_quad_vbo = id;
+        Ok(id)
+    }
+
+    fn ensure_particle_instance_vbo(
+        &mut self,
+        inst: &ParticleInstancingApi,
+        min_capacity_instances: usize,
+    ) -> Result<u32, String> {
+        if self.particle_instance_vbo != 0
+            && self.particle_instance_capacity >= min_capacity_instances
+        {
+            return Ok(self.particle_instance_vbo);
+        }
+        let new_capacity = min_capacity_instances.max(1);
+        let bytes = new_capacity
+            .checked_mul(PARTICLE_INSTANCE_ATTR_FLOATS)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| "particle instance VBO size overflow".to_string())?
+            as isize;
+        if self.particle_instance_vbo == 0 {
+            let mut id: u32 = 0;
+            // SAFETY: GL context is current; id points to writable stack storage.
+            unsafe {
+                (inst.gen_buffers)(1, std::ptr::addr_of_mut!(id));
+            }
+            if id == 0 {
+                return Err("glGenBuffers returned 0 for particle instance VBO".into());
+            }
+            self.particle_instance_vbo = id;
+        }
+        // SAFETY: buffer id is valid on the current context; allocating with null data
+        // reserves capacity without reading from user memory.
+        unsafe {
+            (inst.bind_buffer)(GL_ARRAY_BUFFER, self.particle_instance_vbo);
+            (inst.buffer_data)(GL_ARRAY_BUFFER, bytes, std::ptr::null(), GL_DYNAMIC_DRAW);
+            (inst.bind_buffer)(GL_ARRAY_BUFFER, 0);
+        }
+        self.particle_instance_capacity = new_capacity;
+        // Keep scratch in sync with GPU capacity to avoid draw-path allocations.
+        let scratch_floats = new_capacity * PARTICLE_INSTANCE_ATTR_FLOATS;
+        if self.particle_upload_scratch.len() < scratch_floats {
+            self.particle_upload_scratch.resize(scratch_floats, 0.0);
+        }
+        Ok(self.particle_instance_vbo)
+    }
+
+    #[allow(clippy::too_many_lines)] // Exhaustive schema/GL command dispatch kept linear with strict validation order.
+    fn draw_particle_instances_prepared(
+        &mut self,
+        params: ParticleDrawParams<'_>,
+    ) -> Result<ParticleGpuStats, String> {
+        let ParticleDrawParams {
+            view,
+            projection,
+            model,
+            albedo,
+            texture,
+            additive,
+            instance_count,
+        } = params;
+        let inst = self.particle_instancing.ok_or_else(|| {
+            "particle instancing is unavailable: required GL instancing entry points are missing"
+                .to_string()
+        })?;
+        let (api, program) = {
+            let shaders = self
+                .shaders
+                .as_ref()
+                .ok_or_else(|| "shader pipeline is unavailable".to_string())?;
+            let program = if texture.is_some() {
+                shaders.particle_textured
+            } else {
+                shaders.particle_untextured
+            }
+            .ok_or_else(|| "particle shader programs are unavailable".to_string())?;
+            (shaders.api, program)
+        };
+
+        if instance_count == 0 {
+            return Ok(ParticleGpuStats {
+                instance_count: 0,
+                draw_calls: 0,
+                uploaded_bytes: 0,
+            });
+        }
+
+        let used_floats = instance_count
+            .checked_mul(PARTICLE_INSTANCE_ATTR_FLOATS)
+            .ok_or_else(|| "particle instance buffer size overflow".to_string())?;
+        if self.particle_upload_scratch.len() < used_floats {
+            return Err("particle upload scratch is smaller than prepared instance data".into());
+        }
+        let quad_vbo = self.ensure_particle_quad_vbo(&inst)?;
+        let instance_vbo = self.ensure_particle_instance_vbo(&inst, instance_count)?;
+        let uploaded_bytes = used_floats * std::mem::size_of::<f32>();
+        let upload_bytes_isize = isize::try_from(uploaded_bytes)
+            .map_err(|_| "particle upload size overflow".to_string())?;
+        // SAFETY: context is current; buffers/program/locations are valid; sizes come from
+        // validated instance data.
+        unsafe {
+            (inst.bind_buffer)(GL_ARRAY_BUFFER, instance_vbo);
+            (inst.buffer_sub_data)(
+                GL_ARRAY_BUFFER,
+                0,
+                upload_bytes_isize,
+                self.particle_upload_scratch.as_ptr().cast::<c_void>(),
+            );
+
+            (api.use_program)(program.program);
+            (api.uniform_matrix_4fv)(program.u_projection, 1, 0, projection.as_ptr());
+            (api.uniform_matrix_4fv)(program.u_view, 1, 0, view.as_ptr());
+            (api.uniform_matrix_4fv)(program.u_model, 1, 0, model.as_ptr());
+            (api.uniform_4f)(program.u_albedo, albedo[0], albedo[1], albedo[2], albedo[3]);
+            if let Some(texture_id) = texture {
+                glBindTexture(GL_TEXTURE_2D, texture_id);
+                (api.uniform_1i)(program.u_texture, 0);
+                (api.uniform_1i)(program.u_use_texture, 1);
+            } else if program.u_texture >= 0 {
+                glBindTexture(GL_TEXTURE_2D, 0);
+                (api.uniform_1i)(program.u_texture, 0);
+                (api.uniform_1i)(program.u_use_texture, 0);
+            }
+
+            glEnable(GL_BLEND);
+            glBlendFunc(
+                GL_SRC_ALPHA,
+                if additive {
+                    GL_ONE
+                } else {
+                    GL_ONE_MINUS_SRC_ALPHA
+                },
+            );
+            glDepthMask(0); // GL_FALSE
+
+            let stride = (PARTICLE_INSTANCE_ATTR_FLOATS * std::mem::size_of::<f32>()) as c_int;
+
+            // Per-vertex quad corners (divisor 0).
+            (inst.bind_buffer)(GL_ARRAY_BUFFER, quad_vbo);
+            let corner_loc = program.a_corner as u32;
+            (api.enable_vertex_attrib_array)(corner_loc);
+            (api.vertex_attrib_pointer)(
+                corner_loc,
+                2,
+                GL_FLOAT,
+                0,
+                (2 * std::mem::size_of::<f32>()) as c_int,
+                std::ptr::null(),
+            );
+            (inst.vertex_attrib_divisor)(corner_loc, 0);
+
+            // Per-instance attributes (divisor 1).
+            (inst.bind_buffer)(GL_ARRAY_BUFFER, instance_vbo);
+            let center_loc = program.a_center as u32;
+            let color_loc = program.a_color as u32;
+            let params_loc = program.a_params as u32;
+            (api.enable_vertex_attrib_array)(center_loc);
+            (api.vertex_attrib_pointer)(center_loc, 3, GL_FLOAT, 0, stride, std::ptr::null());
+            (inst.vertex_attrib_divisor)(center_loc, 1);
+
+            (api.enable_vertex_attrib_array)(color_loc);
+            (api.vertex_attrib_pointer)(
+                color_loc,
+                4,
+                GL_FLOAT,
+                0,
+                stride,
+                (3 * std::mem::size_of::<f32>()) as usize as *const c_void,
+            );
+            (inst.vertex_attrib_divisor)(color_loc, 1);
+
+            (api.enable_vertex_attrib_array)(params_loc);
+            (api.vertex_attrib_pointer)(
+                params_loc,
+                3,
+                GL_FLOAT,
+                0,
+                stride,
+                (7 * std::mem::size_of::<f32>()) as usize as *const c_void,
+            );
+            (inst.vertex_attrib_divisor)(params_loc, 1);
+
+            let draw_count = c_int::try_from(instance_count)
+                .map_err(|_| "particle instance count is too large".to_string())?;
+            (inst.draw_arrays_instanced)(GL_TRIANGLES, 0, 6, draw_count);
+
+            // Restore attrib divisors/bindings so later non-instanced draws are unaffected.
+            (inst.vertex_attrib_divisor)(center_loc, 0);
+            (inst.vertex_attrib_divisor)(color_loc, 0);
+            (inst.vertex_attrib_divisor)(params_loc, 0);
+            (api.disable_vertex_attrib_array)(params_loc);
+            (api.disable_vertex_attrib_array)(color_loc);
+            (api.disable_vertex_attrib_array)(center_loc);
+            (api.disable_vertex_attrib_array)(corner_loc);
+            (inst.bind_buffer)(GL_ARRAY_BUFFER, 0);
+
+            glDepthMask(1); // GL_TRUE
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDisable(GL_BLEND);
+            if texture.is_some() {
+                glBindTexture(GL_TEXTURE_2D, 0);
+            }
+            (api.use_program)(0);
+        }
+
+        Ok(ParticleGpuStats {
+            instance_count,
+            draw_calls: 1,
+            uploaded_bytes,
+        })
+    }
+
+    /// Draw billboard particles directly with GPU instancing (GL path).
+    ///
+    /// Validates instances, uploads per-instance attributes into a reusable GPU buffer,
+    /// issues one instanced draw call, and returns draw statistics. No per-draw heap
+    /// allocations are performed when the existing instance buffer capacity is sufficient.
+    /// Errors leave GL program/buffer bindings in a cleaned-up state.
+    pub fn render_particles(
+        &mut self,
+        view: &Mat4,
+        projection: &Mat4,
+        instances: &[ParticleInstance],
+    ) -> Result<ParticleGpuStats, String> {
+        let instance_count = instances.len();
+        if instance_count == 0 {
+            // Keep the explicit no-op contract.
+            return Ok(ParticleGpuStats {
+                instance_count: 0,
+                draw_calls: 0,
+                uploaded_bytes: 0,
+            });
+        }
+        let used_floats = instance_count
+            .checked_mul(PARTICLE_INSTANCE_ATTR_FLOATS)
+            .ok_or_else(|| "particle instance buffer size overflow".to_string())?;
+        if self.particle_upload_scratch.len() < used_floats {
+            self.particle_upload_scratch.resize(used_floats, 0.0);
+        }
+        // Transactional validation+fill into reusable scratch.
+        let _ = fill_particle_instance_attributes(
+            &mut self.particle_upload_scratch[..used_floats],
+            instances,
+        )?;
+        let model = identity();
+        self.draw_particle_instances_prepared(ParticleDrawParams {
+            view,
+            projection,
+            model: &model,
+            albedo: [1.0, 1.0, 1.0, 1.0],
+            texture: None,
+            additive: false,
+            instance_count,
+        })
+    }
 }
 
 impl Renderer for GlRenderer {
@@ -3905,6 +4725,7 @@ impl Renderer for GlRenderer {
             return Err("viewport dimensions are too large".into());
         }
         self.viewport = viewport;
+        self.grade_viewport = viewport;
         self.bind_default_target();
         // SAFETY: the owning platform context is current for this thread.
         unsafe {
@@ -3934,6 +4755,14 @@ impl Renderer for GlRenderer {
                             .map_err(|error| format!("invalid lighting: {error}"))?;
                         self.lighting = **lighting;
                     }
+                    DrawCommand::SetColorGrade(ref settings) => {
+                        self.color_grade
+                            .set(settings)
+                            .map_err(|error| format!("invalid color grade: {error}"))?;
+                    }
+                    DrawCommand::ClearColorGrade => {
+                        self.color_grade.clear();
+                    }
                     DrawCommand::SetViewport {
                         x,
                         y,
@@ -3944,6 +4773,7 @@ impl Renderer for GlRenderer {
                             return Err("viewport dimensions must be nonzero".into());
                         }
                         glViewport(x, y, width as c_int, height as c_int);
+                        self.grade_viewport = [width, height];
                     }
                     DrawCommand::SetRenderTarget(target) => match target {
                         Some(handle) => {
@@ -4056,6 +4886,7 @@ impl Renderer for GlRenderer {
                         if count == 0 || count > mesh_data.indices.len() {
                             return Err("draw index count is out of range".into());
                         }
+                        validate_pbr_texture_slots(material_data)?;
                         let pbr_values = pbr_uniform_values(material_data)?;
                         if usize::from(mesh_data.max_joint_used) >= palette_data.joint_count {
                             return Err(format!(
@@ -4067,6 +4898,14 @@ impl Renderer for GlRenderer {
                             Some(handle) => Some(self.resolve_texture_id(handle)?),
                             None => None,
                         };
+                        let pbr_textures = if pbr_values.is_some() {
+                            resolve_pbr_texture_bindings(material_data, |handle| {
+                                self.resolve_texture_id(handle)
+                            })?
+                        } else {
+                            PbrTextureBindings::default()
+                        };
+                        let pbr_flags = pbr_texture_flags(material_data.pbr_textures);
                         if self.shaders.is_none() {
                             if pbr_values.is_some() {
                                 return Err(
@@ -4166,8 +5005,10 @@ impl Renderer for GlRenderer {
                             ShaderDrawState {
                                 lit: true,
                                 pbr: pbr_values,
+                                pbr_flags,
+                                pbr_textures,
                             },
-                        );
+                        )?;
                         if use_dq {
                             (api.uniform_4fv)(
                                 program.u_bone_real,
@@ -4277,6 +5118,7 @@ impl Renderer for GlRenderer {
                         (api.disable_vertex_attrib_array)(joints_location);
                         (api.disable_vertex_attrib_array)(normal_location);
                         (api.disable_vertex_attrib_array)(position_location);
+                        unbind_pbr_texture_bindings(api, pbr_textures);
                         if texture.is_some() {
                             glBindTexture(GL_TEXTURE_2D, 0);
                         }
@@ -4505,114 +5347,25 @@ impl Renderer for GlRenderer {
                                 }
                                 None => None,
                             };
-                            let shaders = self
-                                .shaders
-                                .as_ref()
-                                .ok_or_else(|| "shader pipeline is unavailable".to_string())?;
-                            let program = if texture.is_some() {
-                                shaders.particle_textured
-                            } else {
-                                shaders.particle_untextured
-                            };
-                            let program = program.ok_or_else(|| {
-                                "particle shader programs are unavailable".to_string()
-                            })?;
-                            let api = &shaders.api;
-                            let vertex_count = requested * PARTICLE_VERTICES_PER_INSTANCE;
-                            let draw_count = c_int::try_from(vertex_count).map_err(|_| {
-                                "particle draw vertex count is too large".to_string()
-                            })?;
-
-                            (api.use_program)(program.program);
-                            (api.uniform_matrix_4fv)(
-                                program.u_projection,
-                                1,
-                                0,
-                                self.projection.as_ptr(),
-                            );
-                            (api.uniform_matrix_4fv)(program.u_view, 1, 0, self.view.as_ptr());
-                            (api.uniform_matrix_4fv)(program.u_model, 1, 0, model.as_ptr());
-                            (api.uniform_4f)(
-                                program.u_albedo,
-                                material_data.albedo[0],
-                                material_data.albedo[1],
-                                material_data.albedo[2],
-                                material_data.albedo[3],
-                            );
-                            if let Some(texture_id) = texture {
-                                glBindTexture(GL_TEXTURE_2D, texture_id);
-                                (api.uniform_1i)(program.u_texture, 0);
-                                (api.uniform_1i)(program.u_use_texture, 1);
-                            } else {
-                                glBindTexture(GL_TEXTURE_2D, 0);
-                                if program.u_texture >= 0 {
-                                    (api.uniform_1i)(program.u_texture, 0);
-                                    (api.uniform_1i)(program.u_use_texture, 0);
-                                }
+                            let used_floats = requested * PARTICLE_INSTANCE_ATTR_FLOATS;
+                            if self.particle_upload_scratch.len() < used_floats {
+                                self.particle_upload_scratch.resize(used_floats, 0.0);
                             }
-
-                            glEnable(GL_BLEND);
-                            glBlendFunc(
-                                GL_SRC_ALPHA,
-                                if additive {
-                                    GL_ONE
-                                } else {
-                                    GL_ONE_MINUS_SRC_ALPHA
-                                },
-                            );
-                            glDepthMask(0); // GL_FALSE: keep depth test, no depth writes.
-
-                            let stride =
-                                (PARTICLE_VERTEX_FLOATS * std::mem::size_of::<f32>()) as c_int;
-                            let base = batch.vertices.as_ptr().cast::<c_void>();
-                            let center_loc = program.a_center as u32;
-                            let corner_loc = program.a_corner as u32;
-                            let color_loc = program.a_color as u32;
-                            let params_loc = program.a_params as u32;
-                            (api.enable_vertex_attrib_array)(center_loc);
-                            (api.vertex_attrib_pointer)(center_loc, 3, GL_FLOAT, 0, stride, base);
-                            (api.enable_vertex_attrib_array)(corner_loc);
-                            (api.vertex_attrib_pointer)(
-                                corner_loc,
-                                2,
-                                GL_FLOAT,
-                                0,
-                                stride,
-                                base.add(3 * std::mem::size_of::<f32>()),
-                            );
-                            (api.enable_vertex_attrib_array)(color_loc);
-                            (api.vertex_attrib_pointer)(
-                                color_loc,
-                                4,
-                                GL_FLOAT,
-                                0,
-                                stride,
-                                base.add(5 * std::mem::size_of::<f32>()),
-                            );
-                            (api.enable_vertex_attrib_array)(params_loc);
-                            (api.vertex_attrib_pointer)(
-                                params_loc,
-                                3,
-                                GL_FLOAT,
-                                0,
-                                stride,
-                                base.add(9 * std::mem::size_of::<f32>()),
-                            );
-
-                            glDrawArrays(GL_TRIANGLES, 0, draw_count);
-
-                            (api.disable_vertex_attrib_array)(params_loc);
-                            (api.disable_vertex_attrib_array)(color_loc);
-                            (api.disable_vertex_attrib_array)(corner_loc);
-                            (api.disable_vertex_attrib_array)(center_loc);
-
-                            glDepthMask(1); // GL_TRUE
-                            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-                            glDisable(GL_BLEND);
-                            if texture.is_some() {
-                                glBindTexture(GL_TEXTURE_2D, 0);
-                            }
-                            (api.use_program)(0);
+                            self.particle_upload_scratch[..used_floats]
+                                .copy_from_slice(&batch.instance_floats[..used_floats]);
+                            let albedo = material_data.albedo;
+                            let model_m = model;
+                            let view = self.view;
+                            let projection = self.projection;
+                            let _ = self.draw_particle_instances_prepared(ParticleDrawParams {
+                                view: &view,
+                                projection: &projection,
+                                model: &model_m,
+                                albedo,
+                                texture,
+                                additive,
+                                instance_count: requested,
+                            })?;
                         }
                     }
                 }
@@ -4826,6 +5579,7 @@ impl Renderer for GlRenderer {
         material: &Material,
     ) -> Result<(), String> {
         Material::new(material.albedo)?;
+        validate_pbr_texture_slots(material)?;
         let textured = material.texture.is_some();
         if pbr_uniform_values(material)?.is_some() {
             let Some(shaders) = self.shaders.as_ref() else {
@@ -4849,6 +5603,9 @@ impl Renderer for GlRenderer {
                 return Err("material references an unuploaded texture or render target".into());
             }
         }
+        validate_pbr_texture_handles(material, |handle| {
+            self.textures.contains_key(&handle) || self.render_targets.contains_key(&handle)
+        })?;
         if self.materials.contains_key(&handle) {
             return Err("material handle is already uploaded".into());
         }
@@ -4902,13 +5659,12 @@ impl Renderer for GlRenderer {
         if self.particle_batches.contains_key(&handle) {
             return Err("particle batch handle is already uploaded".into());
         }
-        let vertices = vec![0.0_f32; capacity * PARTICLE_INSTANCE_FLOATS];
         self.particle_batches.insert(
             handle,
             GlParticleBatch {
                 capacity,
                 count: 0,
-                vertices,
+                instance_floats: vec![0.0_f32; capacity * PARTICLE_INSTANCE_ATTR_FLOATS],
             },
         );
         Ok(())
@@ -4930,12 +5686,11 @@ impl Renderer for GlRenderer {
                 batch.capacity
             ));
         }
-        let used_floats = particles.len() * PARTICLE_INSTANCE_FLOATS;
+        let used_floats = particles.len() * PARTICLE_INSTANCE_ATTR_FLOATS;
         // Validate+fill transactionally into the existing buffer prefix.
-        // fill_particle_vertices validates before any write.
-        fill_particle_vertices(&mut batch.vertices[..used_floats], particles)?;
-        // Zero the stale tail only when shrinking? Not required; count gates draw range.
-        // Keeping tail untouched avoids unnecessary work and no allocation.
+        // fill_particle_instance_attributes validates before any write.
+        fill_particle_instance_attributes(&mut batch.instance_floats[..used_floats], particles)?;
+        // Count gates the draw range; stale tail is intentionally left untouched.
         batch.count = particles.len();
         Ok(())
     }
@@ -4977,6 +5732,26 @@ impl Renderer for GlRenderer {
     fn release_all(&mut self) -> Result<(), String> {
         self.delete_textures_for_drop();
         Ok(())
+    }
+}
+
+impl Drop for GlRenderer {
+    fn drop(&mut self) {
+        if let Some(inst) = self.particle_instancing {
+            // SAFETY: best-effort cleanup; valid only when the owning GL context is
+            // still current on this thread (the normal case for in-process use).
+            unsafe {
+                if self.particle_instance_vbo != 0 {
+                    (inst.delete_buffers)(1, &self.particle_instance_vbo);
+                    self.particle_instance_vbo = 0;
+                    self.particle_instance_capacity = 0;
+                }
+                if self.particle_quad_vbo != 0 {
+                    (inst.delete_buffers)(1, &self.particle_quad_vbo);
+                    self.particle_quad_vbo = 0;
+                }
+            }
+        }
     }
 }
 
@@ -6348,6 +7123,7 @@ mod tests {
                 albedo: bad.base_color,
                 texture: None,
                 pbr: Some(bad),
+                pbr_textures: PbrTextureSlots::default(),
             };
             let error = pbr_uniform_values(&broken).unwrap_err();
             assert!(
@@ -6463,12 +7239,82 @@ mod tests {
                 assert_eq!(reflection.uniform_kind("u_texture"), None);
                 assert_eq!(reflection.uniform_kind("u_use_texture"), None);
             }
+            for (name, kind) in [
+                ("u_metallic_roughness_map", ShaderUniformKind::Sampler2D),
+                ("u_emissive_map", ShaderUniformKind::Sampler2D),
+                ("u_occlusion_map", ShaderUniformKind::Sampler2D),
+                ("u_has_mr_map", ShaderUniformKind::Int),
+                ("u_has_emissive_map", ShaderUniformKind::Int),
+                ("u_has_occlusion_map", ShaderUniformKind::Int),
+            ] {
+                assert_eq!(
+                    reflection.uniform_kind(name),
+                    Some(kind),
+                    "{name} (textured={textured})"
+                );
+            }
             // The uniform names queried by `resolve_shader_locations` must match the
             // shader source declarations exactly.
             assert!(program.fragment.contains("uniform vec4 u_albedo;"));
             assert!(program.fragment.contains("uniform float u_metallic;"));
             assert!(program.fragment.contains("uniform float u_roughness;"));
             assert!(program.fragment.contains("uniform vec3 u_emissive;"));
+            assert!(program
+                .fragment
+                .contains("uniform sampler2D u_metallic_roughness_map;"));
+            assert!(program
+                .fragment
+                .contains("uniform sampler2D u_emissive_map;"));
+            assert!(program
+                .fragment
+                .contains("uniform sampler2D u_occlusion_map;"));
+            assert_pbr_color_grade_uniform_contract(
+                &program,
+                &reflection,
+                &format!("textured={textured}"),
+            );
+        }
+    }
+
+    fn assert_pbr_color_grade_uniform_contract(
+        program: &ShaderProgram,
+        reflection: &crate::shader::ShaderReflection,
+        context: &str,
+    ) {
+        for (name, kind) in [
+            ("u_grade_enabled", ShaderUniformKind::Int),
+            ("u_exposure_ev", ShaderUniformKind::Float),
+            ("u_tone_map", ShaderUniformKind::Int),
+            ("u_gamma", ShaderUniformKind::Float),
+            ("u_contrast", ShaderUniformKind::Float),
+            ("u_saturation", ShaderUniformKind::Float),
+            ("u_temperature", ShaderUniformKind::Float),
+            ("u_tint", ShaderUniformKind::Float),
+            ("u_vignette", ShaderUniformKind::Float),
+            ("u_viewport", ShaderUniformKind::Vec2),
+        ] {
+            assert_eq!(
+                reflection.uniform_kind(name),
+                Some(kind),
+                "{context} uniform {name}"
+            );
+        }
+        for declaration in [
+            "uniform int u_grade_enabled;",
+            "uniform float u_exposure_ev;",
+            "uniform int u_tone_map;",
+            "uniform float u_gamma;",
+            "uniform float u_contrast;",
+            "uniform float u_saturation;",
+            "uniform float u_temperature;",
+            "uniform float u_tint;",
+            "uniform float u_vignette;",
+            "uniform vec2 u_viewport;",
+        ] {
+            assert!(
+                program.fragment.contains(declaration),
+                "{context} missing {declaration}"
+            );
         }
     }
 
@@ -6620,6 +7466,12 @@ mod tests {
             ("u_metallic", ShaderUniformKind::Float),
             ("u_roughness", ShaderUniformKind::Float),
             ("u_emissive", ShaderUniformKind::Vec3),
+            ("u_metallic_roughness_map", ShaderUniformKind::Sampler2D),
+            ("u_emissive_map", ShaderUniformKind::Sampler2D),
+            ("u_occlusion_map", ShaderUniformKind::Sampler2D),
+            ("u_has_mr_map", ShaderUniformKind::Int),
+            ("u_has_emissive_map", ShaderUniformKind::Int),
+            ("u_has_occlusion_map", ShaderUniformKind::Int),
             ("u_light_dir", ShaderUniformKind::Vec3),
             ("u_light_color", ShaderUniformKind::Vec3),
             ("u_ambient", ShaderUniformKind::Vec3),
@@ -6660,6 +7512,475 @@ mod tests {
         assert!(program.fragment.contains("uniform float u_metallic;"));
         assert!(program.fragment.contains("uniform float u_roughness;"));
         assert!(program.fragment.contains("uniform vec3 u_emissive;"));
+        assert!(program
+            .fragment
+            .contains("uniform sampler2D u_metallic_roughness_map;"));
+        assert!(program
+            .fragment
+            .contains("uniform sampler2D u_emissive_map;"));
+        assert!(program
+            .fragment
+            .contains("uniform sampler2D u_occlusion_map;"));
+        assert!(program.fragment.contains("uniform int u_has_mr_map;"));
+        assert!(program.fragment.contains("uniform int u_has_emissive_map;"));
+        assert!(program
+            .fragment
+            .contains("uniform int u_has_occlusion_map;"));
+        assert_pbr_color_grade_uniform_contract(program, &reflection, &program.name);
         assert!(program.fragment.contains("for (int i = 0; i < 16; i++)"));
+    }
+
+    #[test]
+    fn pbr_texture_slot_validation_and_flags_are_deterministic() {
+        use crate::material::PbrMaterialParams;
+
+        let mut arena = ResourceArena::<()>::new();
+        let mr = arena.insert(()).unwrap();
+        let emissive = arena.insert(()).unwrap();
+        let occlusion = arena.insert(()).unwrap();
+        let params = PbrMaterialParams::default();
+
+        let legacy = Material::new([0.5; 4]).unwrap();
+        assert_eq!(validate_pbr_texture_slots(&legacy), Ok(()));
+        assert_eq!(
+            pbr_texture_flags(legacy.pbr_textures),
+            PbrTextureFlags::default()
+        );
+        assert_eq!(validate_pbr_texture_handles(&legacy, |_| false), Ok(()));
+
+        // Non-empty maps without PBR parameters are rejected.
+        let maps_without_pbr = Material {
+            albedo: [0.5; 4],
+            texture: None,
+            pbr: None,
+            pbr_textures: PbrTextureSlots {
+                metallic_roughness: Some(mr),
+                emissive: None,
+                occlusion: Some(occlusion),
+            },
+        };
+        let error = validate_pbr_texture_slots(&maps_without_pbr).unwrap_err();
+        assert!(error.contains("PBR texture maps"), "{error}");
+        assert!(validate_pbr_texture_handles(&maps_without_pbr, |_| true).is_err());
+
+        let slots = PbrTextureSlots {
+            metallic_roughness: Some(mr),
+            emissive: Some(emissive),
+            occlusion: Some(occlusion),
+        };
+        let material = Material::pbr(params)
+            .unwrap()
+            .with_pbr_textures(slots)
+            .unwrap();
+        assert_eq!(
+            pbr_texture_flags(material.pbr_textures),
+            PbrTextureFlags {
+                metallic_roughness: true,
+                emissive: true,
+                occlusion: true,
+            }
+        );
+        assert_eq!(validate_pbr_texture_handles(&material, |_| true), Ok(()));
+
+        // Only the missing handle is reported, and validation is left-to-right stable.
+        let missing = [
+            (
+                PbrTextureSlots {
+                    metallic_roughness: Some(mr),
+                    ..PbrTextureSlots::default()
+                },
+                mr,
+            ),
+            (
+                PbrTextureSlots {
+                    emissive: Some(emissive),
+                    ..PbrTextureSlots::default()
+                },
+                emissive,
+            ),
+            (
+                PbrTextureSlots {
+                    occlusion: Some(occlusion),
+                    ..PbrTextureSlots::default()
+                },
+                occlusion,
+            ),
+        ];
+        for (index, (partial, handle)) in missing.into_iter().enumerate() {
+            let partial_material = Material::pbr(params)
+                .unwrap()
+                .with_pbr_textures(partial)
+                .unwrap();
+            let error =
+                validate_pbr_texture_handles(&partial_material, |uploaded| uploaded != handle)
+                    .unwrap_err();
+            assert!(
+                error.contains("unuploaded PBR texture map") && error.contains("handle"),
+                "case {index}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn pbr_texture_binding_resolution_is_deterministic() {
+        use crate::material::PbrMaterialParams;
+
+        let mut arena = ResourceArena::<()>::new();
+        let mr = arena.insert(()).unwrap();
+        let emissive = arena.insert(()).unwrap();
+        let occlusion = arena.insert(()).unwrap();
+        let params = PbrMaterialParams::default();
+        let slots = PbrTextureSlots {
+            metallic_roughness: Some(mr),
+            emissive: Some(emissive),
+            occlusion: Some(occlusion),
+        };
+        let material = Material::pbr(params)
+            .unwrap()
+            .with_pbr_textures(slots)
+            .unwrap();
+        let maps_without_pbr = Material {
+            albedo: [0.5; 4],
+            texture: None,
+            pbr: None,
+            pbr_textures: PbrTextureSlots {
+                metallic_roughness: Some(mr),
+                emissive: None,
+                occlusion: Some(occlusion),
+            },
+        };
+
+        // Resolution preserves the slot-to-unit assignment and ignores empty slots.
+        let resolved = resolve_pbr_texture_bindings(&material, |handle| {
+            if handle == mr {
+                Ok(11)
+            } else if handle == emissive {
+                Ok(22)
+            } else {
+                Ok(33)
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            resolved,
+            PbrTextureBindings {
+                metallic_roughness: Some(11),
+                emissive: Some(22),
+                occlusion: Some(33),
+            }
+        );
+        assert_eq!(
+            pbr_texture_flags(PbrTextureSlots {
+                emissive: Some(emissive),
+                ..PbrTextureSlots::default()
+            }),
+            PbrTextureFlags {
+                metallic_roughness: false,
+                emissive: true,
+                occlusion: false,
+            }
+        );
+        let empty_resolved = resolve_pbr_texture_bindings(
+            &Material::pbr(params).unwrap(),
+            |_| -> Result<u32, String> { panic!("empty slots must not resolve") },
+        )
+        .unwrap();
+        assert_eq!(empty_resolved, PbrTextureBindings::default());
+        assert_eq!(
+            pbr_texture_flags(PbrTextureSlots::default()),
+            PbrTextureFlags::default()
+        );
+
+        let error = resolve_pbr_texture_bindings(&material, |handle| {
+            if handle == mr {
+                Ok(1)
+            } else {
+                Err("unknown texture/render target handle".to_string())
+            }
+        })
+        .unwrap_err();
+        assert!(error.contains("PBR emissive map"), "{error}");
+        assert!(error.contains("unknown texture/render target handle"));
+
+        let error = resolve_pbr_texture_bindings(&maps_without_pbr, |handle| {
+            if handle == occlusion {
+                Err("missing".to_string())
+            } else {
+                Ok(1)
+            }
+        })
+        .unwrap_err();
+        assert!(error.contains("PBR occlusion map"), "{error}");
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn pack_color_grade_maps_settings_and_disabled_defaults() {
+        assert_eq!(
+            pack_color_grade(None, [128, 96]),
+            Ok(PackedColorGrade {
+                enabled: 0,
+                exposure_ev: 0.0,
+                tone_map: 0,
+                gamma: 1.0,
+                contrast: 1.0,
+                saturation: 1.0,
+                temperature: 0.0,
+                tint: 0.0,
+                vignette: 0.0,
+                viewport: [128.0, 96.0],
+            })
+        );
+        assert!(
+            matches!(pack_color_grade(None, [0, 0]), Ok(packed) if packed.viewport == [1.0, 1.0])
+        );
+
+        for (operator, expected_id) in [
+            (ToneMapOperator::None, 0),
+            (ToneMapOperator::Reinhard, 1),
+            (ToneMapOperator::AcesFitted, 2),
+            (ToneMapOperator::Neutral, 3),
+            (ToneMapOperator::Filmic, 4),
+        ] {
+            let settings = ColorGradeSettings {
+                exposure_ev: -1.5,
+                tone_map: operator,
+                gamma: 1.8,
+                contrast: 1.2,
+                saturation: 0.5,
+                temperature: 0.3,
+                tint: -0.2,
+                vignette_intensity: 0.4,
+            };
+            assert_eq!(
+                pack_color_grade(Some(&settings), [320, 200]),
+                Ok(PackedColorGrade {
+                    enabled: 1,
+                    exposure_ev: -1.5,
+                    tone_map: expected_id,
+                    gamma: 1.8,
+                    contrast: 1.2,
+                    saturation: 0.5,
+                    temperature: 0.3,
+                    tint: -0.2,
+                    vignette: 0.4,
+                    viewport: [320.0, 200.0],
+                })
+            );
+        }
+
+        let invalid = ColorGradeSettings {
+            gamma: 0.0,
+            ..ColorGradeSettings::default()
+        };
+        assert_eq!(
+            pack_color_grade(Some(&invalid), [10, 10]),
+            Err(ColorGradeError::InvalidSetting {
+                field: "gamma",
+                value: 0.0,
+                min: 0.1,
+                max: 4.0,
+            })
+        );
+    }
+
+    #[test]
+    fn color_grade_state_set_clear_and_invalid_are_transactional() {
+        let mut state = ColorGradeState::default();
+        assert_eq!(state.settings(), None);
+        assert!(matches!(state.pack([64, 64]), Ok(packed) if packed.enabled == 0));
+
+        let valid = ColorGradeSettings {
+            exposure_ev: 1.0,
+            tone_map: ToneMapOperator::Filmic,
+            vignette_intensity: 0.25,
+            ..ColorGradeSettings::default()
+        };
+        assert_eq!(state.set(&valid), Ok(()));
+        assert_eq!(state.settings(), Some(valid));
+        let Ok(packed) = state.pack([64, 32]) else {
+            panic!("valid color grade settings must pack");
+        };
+        assert_eq!(packed.enabled, 1);
+        assert_eq!(packed.tone_map, 4);
+        assert_eq!(packed.exposure_ev, 1.0);
+        assert_eq!(packed.viewport, [64.0, 32.0]);
+
+        let invalid = ColorGradeSettings {
+            exposure_ev: f32::NAN,
+            ..ColorGradeSettings::default()
+        };
+        assert!(matches!(
+            state.set(&invalid),
+            Err(ColorGradeError::InvalidSetting {
+                field: "exposure_ev",
+                ..
+            })
+        ));
+        assert_eq!(state.settings(), Some(valid));
+
+        state.clear();
+        assert_eq!(state.settings(), None);
+        assert!(matches!(state.pack([64, 64]), Ok(packed) if packed.enabled == 0));
+    }
+
+    mod fake_shader_api {
+        use super::ShaderApi;
+        use std::ffi::{c_char, c_int, c_void, CStr};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Mutex;
+
+        static MISSING_UNIFORM: Mutex<String> = Mutex::new(String::new());
+        static DELETED_PROGRAMS: AtomicU32 = AtomicU32::new(0);
+
+        macro_rules! stub {
+            ($name:ident($($arg:ty),*) -> $ret:ty) => {
+                unsafe extern "system" fn $name($(_: $arg),*) -> $ret {
+                    unreachable!("unexpected GL call in fake shader API")
+                }
+            };
+        }
+
+        stub!(create_shader(u32) -> u32);
+        stub!(shader_source(u32, c_int, *const *const c_char, *const c_int) -> ());
+        stub!(compile_shader(u32) -> ());
+        stub!(get_shader_iv(u32, u32, *mut c_int) -> ());
+        stub!(get_shader_info_log(u32, c_int, *mut c_int, *mut c_char) -> ());
+        stub!(delete_shader(u32) -> ());
+        stub!(create_program() -> u32);
+        stub!(attach_shader(u32, u32) -> ());
+        stub!(link_program(u32) -> ());
+        stub!(get_program_iv(u32, u32, *mut c_int) -> ());
+        stub!(get_program_info_log(u32, c_int, *mut c_int, *mut c_char) -> ());
+        stub!(use_program(u32) -> ());
+        stub!(active_texture(u32) -> ());
+        stub!(uniform_matrix_4fv(c_int, c_int, u8, *const f32) -> ());
+        stub!(uniform_4f(c_int, f32, f32, f32, f32) -> ());
+        stub!(uniform_3f(c_int, f32, f32, f32) -> ());
+        stub!(uniform_4fv(c_int, c_int, *const f32) -> ());
+        stub!(uniform_2f(c_int, f32, f32) -> ());
+        stub!(uniform_1f(c_int, f32) -> ());
+        stub!(uniform_1i(c_int, c_int) -> ());
+        stub!(vertex_attrib_pointer(u32, c_int, u32, u8, c_int, *const c_void) -> ());
+        stub!(enable_vertex_attrib_array(u32) -> ());
+        stub!(disable_vertex_attrib_array(u32) -> ());
+
+        unsafe extern "system" fn delete_program(_program: u32) {
+            DELETED_PROGRAMS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        unsafe extern "system" fn get_uniform_location(
+            _program: u32,
+            name: *const c_char,
+        ) -> c_int {
+            let name = CStr::from_ptr(name).to_string_lossy();
+            let missing = match MISSING_UNIFORM.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if name.as_ref() == missing.as_str() {
+                -1
+            } else {
+                1
+            }
+        }
+
+        unsafe extern "system" fn get_attrib_location(
+            _program: u32,
+            _name: *const c_char,
+        ) -> c_int {
+            1
+        }
+
+        pub(super) fn api() -> ShaderApi {
+            ShaderApi {
+                create_shader,
+                shader_source,
+                compile_shader,
+                get_shader_iv,
+                get_shader_info_log,
+                delete_shader,
+                create_program,
+                attach_shader,
+                link_program,
+                get_program_iv,
+                get_program_info_log,
+                delete_program,
+                use_program,
+                active_texture,
+                get_uniform_location,
+                get_attrib_location,
+                uniform_matrix_4fv,
+                uniform_4f,
+                uniform_3f,
+                uniform_4fv,
+                uniform_2f,
+                uniform_1f,
+                uniform_1i,
+                vertex_attrib_pointer,
+                enable_vertex_attrib_array,
+                disable_vertex_attrib_array,
+            }
+        }
+
+        pub(super) fn set_missing(name: &str) {
+            let mut value = match MISSING_UNIFORM.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *value = name.to_owned();
+        }
+
+        pub(super) fn deleted_programs() -> u32 {
+            DELETED_PROGRAMS.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn reset_deleted_programs() {
+            DELETED_PROGRAMS.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn pbr_reflection_validation_rejects_missing_grade_uniforms_on_mock_api() {
+        let api = fake_shader_api::api();
+        for textured in [false, true] {
+            let source = crate::shader::standard_material_shader_pbr_lit(textured);
+            let flags = ShaderVariantFlags {
+                textured,
+                shading: ShadingMode::Pbr,
+                skinning: SkinningMode::None,
+            };
+            fake_shader_api::set_missing("");
+            let program = match resolve_shader_locations(&api, 1, &source.name, flags) {
+                Ok(program) => program,
+                Err(error) => panic!("valid mock reflection failed: {error}"),
+            };
+            assert!(program.u_grade_enabled >= 0);
+            assert!(program.u_viewport >= 0);
+            for name in [
+                "u_grade_enabled",
+                "u_exposure_ev",
+                "u_tone_map",
+                "u_gamma",
+                "u_contrast",
+                "u_saturation",
+                "u_temperature",
+                "u_tint",
+                "u_vignette",
+                "u_viewport",
+            ] {
+                fake_shader_api::reset_deleted_programs();
+                fake_shader_api::set_missing(name);
+                let Err(error) = resolve_shader_locations(&api, 1, &source.name, flags) else {
+                    panic!("missing grade uniform {name} must be rejected");
+                };
+                assert!(
+                    error.contains("missing required uniforms or attributes"),
+                    "{name} (textured={textured}): {error}"
+                );
+                assert_eq!(fake_shader_api::deleted_programs(), 1);
+            }
+        }
+        fake_shader_api::set_missing("");
     }
 }

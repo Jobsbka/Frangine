@@ -458,6 +458,7 @@ struct PackEntry {
     kind: PackKind,
     data: Vec<u8>,
     compressed: bool,
+    stored_len: usize,
 }
 
 /// Validated read-only pack. All payload checksums are verified while parsing.
@@ -560,6 +561,15 @@ impl PackReader {
     pub fn is_compressed(&self, name: &str) -> Option<bool> {
         self.entries.get(name).map(|entry| entry.compressed)
     }
+    /// Return the stored payload byte length of a named entry in the archive.
+    ///
+    /// For entries stored with `3LZ1` this is the compressed payload size; for
+    /// raw entries it equals [`Self::size`]. Returns `None` when the entry does
+    /// not exist.
+    #[must_use]
+    pub fn stored_size(&self, name: &str) -> Option<usize> {
+        self.entries.get(name).map(|entry| entry.stored_len)
+    }
     /// Read a blob entry payload.
     pub fn read_blob(&self, name: &str) -> Result<&[u8], PackError> {
         let entry = self
@@ -649,6 +659,7 @@ fn parse_entry_v1(bytes: &[u8], offset: usize) -> Result<(String, PackEntry, usi
         name,
         PackEntry {
             kind,
+            stored_len: data.len(),
             data: data.to_vec(),
             compressed: false,
         },
@@ -734,6 +745,7 @@ fn parse_entry_v2(
             kind,
             data,
             compressed,
+            stored_len,
         },
         data_end,
     ))
@@ -830,6 +842,34 @@ impl Default for CookLimits {
     }
 }
 
+/// Payload compression policy applied to entries produced by project cook.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CookCompression {
+    /// Store every cooked entry verbatim.
+    #[default]
+    None,
+    /// Try `3LZ1` only for files that can plausibly shrink: files above the
+    /// codec input limit and already-compressed media extensions (`png`, `jpg`,
+    /// `jpeg`, `ogg`, `mp3`, `flac`) are stored verbatim, and every attempted
+    /// payload is stored compressed only when the codec result is strictly
+    /// smaller than the original.
+    Auto,
+    /// Pass every cooked entry through `PackCompression::Lz`: each file is
+    /// compressed with `3LZ1` and falls back to raw storage when compression
+    /// does not shrink it. Files above the codec's 64 MiB input limit fail
+    /// with a typed compression error.
+    Force,
+}
+
+/// Options controlling project cook.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CookOptions {
+    /// Compression policy for cooked entries and the generated manifest.
+    pub compression: CookCompression,
+    /// Resource limits enforced while walking and packing the project.
+    pub limits: CookLimits,
+}
+
 /// Summary of a completed project cook.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CookReport {
@@ -846,6 +886,9 @@ pub struct CookReport {
     pub manifest_name: String,
     /// Deterministic FNV-1a 64 hash of the generated manifest bytes.
     pub manifest_hash: u64,
+    /// Number of cooked project files stored with `3LZ1` compression
+    /// (excluding the generated manifest).
+    pub compressed_files: usize,
 }
 
 impl CookReport {
@@ -1650,23 +1693,108 @@ fn read_project_manifest(path: &Path, limits: &CookLimits) -> Result<Vec<u8>, Co
     Ok(bytes)
 }
 
-fn manifest_entry_value(path: &str, data: &[u8]) -> Result<OgonValue, CookError> {
+#[derive(Clone, Copy, Debug)]
+struct CookEntryPlan {
+    requested: PackCompression,
+    compressed: bool,
+    stored_size: usize,
+}
+
+struct CookedProjectFile {
+    name: String,
+    data: Vec<u8>,
+    plan: CookEntryPlan,
+}
+
+fn auto_compress_eligible(name: &str, data: &[u8]) -> bool {
+    if data.len() > compress::MAX_INPUT_BYTES {
+        return false;
+    }
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    !matches!(
+        extension.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "ogg" | "mp3" | "flac")
+    )
+}
+
+fn plan_cook_entry(
+    name: &str,
+    data: &[u8],
+    compression: CookCompression,
+) -> Result<CookEntryPlan, CookError> {
+    let requested = match compression {
+        CookCompression::None => PackCompression::None,
+        CookCompression::Force => PackCompression::Lz,
+        CookCompression::Auto => {
+            if auto_compress_eligible(name, data) {
+                PackCompression::Lz
+            } else {
+                PackCompression::None
+            }
+        }
+    };
+    match requested {
+        PackCompression::None => Ok(CookEntryPlan {
+            requested,
+            compressed: false,
+            stored_size: data.len(),
+        }),
+        PackCompression::Lz => {
+            let compressed_bytes = compress::compress(data)
+                .map_err(|error| CookError::Pack(PackError::from(error)))?;
+            if compressed_bytes.len() < data.len() {
+                Ok(CookEntryPlan {
+                    requested,
+                    compressed: true,
+                    stored_size: compressed_bytes.len(),
+                })
+            } else {
+                Ok(CookEntryPlan {
+                    requested,
+                    compressed: false,
+                    stored_size: data.len(),
+                })
+            }
+        }
+    }
+}
+
+fn manifest_entry_value(file: &CookedProjectFile) -> Result<OgonValue, CookError> {
     let mut object = BTreeMap::new();
-    object.insert("path".to_owned(), OgonValue::String(path.to_owned()));
+    object.insert("path".to_owned(), OgonValue::String(file.name.clone()));
     object.insert(
         "kind".to_owned(),
-        OgonValue::String(cook_file_kind(path).to_owned()),
+        OgonValue::String(cook_file_kind(&file.name).to_owned()),
     );
-    let size = i64::try_from(data.len())
-        .map_err(|_| limit_exceeded("размер файла", path, usize::MAX, data.len()))?;
+    let size = i64::try_from(file.data.len())
+        .map_err(|_| limit_exceeded("размер файла", &file.name, usize::MAX, file.data.len()))?;
+    let stored_size = i64::try_from(file.plan.stored_size).map_err(|_| {
+        limit_exceeded(
+            "размер файла",
+            &file.name,
+            usize::MAX,
+            file.plan.stored_size,
+        )
+    })?;
     object.insert("size".to_owned(), OgonValue::Int(size));
-    object.insert("hash".to_owned(), OgonValue::String(fnv1a64_hex(data)));
+    object.insert("stored_size".to_owned(), OgonValue::Int(stored_size));
+    object.insert(
+        "compressed".to_owned(),
+        OgonValue::Bool(file.plan.compressed),
+    );
+    object.insert(
+        "hash".to_owned(),
+        OgonValue::String(fnv1a64_hex(&file.data)),
+    );
     Ok(OgonValue::Object(object))
 }
 
 fn build_cook_manifest(
     project_id: &str,
-    files: &BTreeMap<String, Vec<u8>>,
+    files: &[CookedProjectFile],
 ) -> Result<Vec<u8>, CookError> {
     let mut custom = BTreeMap::new();
     custom.insert("format".to_owned(), COOK_MANIFEST_FORMAT.to_owned());
@@ -1679,16 +1807,31 @@ fn build_cook_manifest(
     };
     let mut entries = Vec::with_capacity(files.len());
     let mut total_bytes = 0usize;
-    for (path, data) in files {
-        total_bytes = total_bytes
-            .checked_add(data.len())
-            .ok_or_else(|| limit_exceeded("суммарный размер", path, usize::MAX, usize::MAX))?;
-        entries.push(manifest_entry_value(path, data)?);
+    let mut stored_bytes = 0usize;
+    let mut compressed_entries = 0usize;
+    for file in files {
+        total_bytes = total_bytes.checked_add(file.data.len()).ok_or_else(|| {
+            limit_exceeded("суммарный размер", &file.name, usize::MAX, usize::MAX)
+        })?;
+        stored_bytes = stored_bytes
+            .checked_add(file.plan.stored_size)
+            .ok_or_else(|| {
+                limit_exceeded("суммарный размер", &file.name, usize::MAX, usize::MAX)
+            })?;
+        if file.plan.compressed {
+            compressed_entries += 1;
+        }
+        entries.push(manifest_entry_value(file)?);
     }
     let entry_count = i64::try_from(files.len())
         .map_err(|_| invalid_project(COOK_MANIFEST_NAME, "слишком много записей манифеста"))?;
     let total_bytes_i64 = i64::try_from(total_bytes)
         .map_err(|_| invalid_project(COOK_MANIFEST_NAME, "слишком большой размер манифеста"))?;
+    let stored_bytes_i64 = i64::try_from(stored_bytes)
+        .map_err(|_| invalid_project(COOK_MANIFEST_NAME, "слишком большой размер манифеста"))?;
+    let compressed_entries_i64 = i64::try_from(compressed_entries).map_err(|_| {
+        invalid_project(COOK_MANIFEST_NAME, "слишком много сжатых записей манифеста")
+    })?;
     let mut node = OgonNode::new(COOK_MANIFEST_NODE_TYPE, COOK_MANIFEST_NODE_ID);
     node.attributes.insert(
         "cook_version".to_owned(),
@@ -1706,6 +1849,12 @@ fn build_cook_manifest(
         .insert("entry_count".to_owned(), OgonValue::Int(entry_count));
     node.attributes
         .insert("total_bytes".to_owned(), OgonValue::Int(total_bytes_i64));
+    node.attributes
+        .insert("stored_bytes".to_owned(), OgonValue::Int(stored_bytes_i64));
+    node.attributes.insert(
+        "compressed_entries".to_owned(),
+        OgonValue::Int(compressed_entries_i64),
+    );
     node.attributes.insert(
         "excluded_dirs".to_owned(),
         OgonValue::Array(
@@ -1727,22 +1876,47 @@ fn build_cook_manifest(
 /// Cook a validated project into deterministic `.3pak` bytes and a report.
 ///
 /// The project directory must contain a canonical OGON `project.ogon`. Files
-/// under `assets/`, `scenes/`, and `scripts/` are stored verbatim as
-/// [`PackKind::Blob`] entries with normalized `/` names sorted by path;
-/// `saves/` is excluded. A generated `cook/manifest.ogon` entry lists every
-/// cooked file with its extension-derived `kind`, `size` and FNV-1a 64 `hash`.
-/// A valid project with no content files returns [`CookError::EmptyProject`].
+/// under `assets/`, `scenes/`, and `scripts/` are stored as [`PackKind::Blob`]
+/// entries with normalized `/` names sorted by path; `saves/` is excluded. A
+/// generated `cook/manifest.ogon` entry lists every cooked file with its
+/// extension-derived `kind`, original `size`, stored `stored_size`, compression
+/// `compressed` flag and FNV-1a 64 `hash`.
+///
+/// This entry point stores payloads verbatim (equivalent to
+/// [`CookCompression::None`]); use [`cook_project_to_bytes_with_options`] to
+/// enable deterministic `3LZ1` compression. A valid project with no content
+/// files returns [`CookError::EmptyProject`].
 pub fn cook_project_to_bytes(
     project_dir: impl AsRef<Path>,
 ) -> Result<(Vec<u8>, CookReport), CookError> {
-    cook_project_to_bytes_with_limits(project_dir, &CookLimits::default())
+    cook_project_to_bytes_with_options(project_dir, &CookOptions::default())
 }
 
-/// Cook a project into deterministic `.3pak` bytes using explicit [`CookLimits`].
+/// Cook a project into deterministic `.3pak` bytes using explicit [`CookLimits`]
+/// and no compression.
 pub fn cook_project_to_bytes_with_limits(
     project_dir: impl AsRef<Path>,
     limits: &CookLimits,
 ) -> Result<(Vec<u8>, CookReport), CookError> {
+    let options = CookOptions {
+        compression: CookCompression::None,
+        limits: limits.clone(),
+    };
+    cook_project_to_bytes_with_options(project_dir, &options)
+}
+
+/// Cook a project into deterministic `.3pak` bytes using explicit [`CookOptions`].
+///
+/// Compression planning is deterministic and matches [`PackWriter`]'s storage
+/// decision: every payload is stored compressed only when its `3LZ1` block is
+/// strictly smaller than the original. The manifest records the resulting
+/// per-file compression flag, logical size, stored size and original-data hash,
+/// and archive bytes are identical across repeated runs with the same options.
+pub fn cook_project_to_bytes_with_options(
+    project_dir: impl AsRef<Path>,
+    options: &CookOptions,
+) -> Result<(Vec<u8>, CookReport), CookError> {
+    let limits = &options.limits;
     let project_dir = project_dir.as_ref();
     let root_canonical = validate_project_root(project_dir)?;
     let project_manifest_path = project_dir.join(COOK_PROJECT_MANIFEST);
@@ -1797,13 +1971,27 @@ pub fn cook_project_to_bytes_with_limits(
     let content_files: Vec<String> = files.keys().cloned().collect();
     let content_bytes = total_bytes;
     let content_entries = files.len();
-    let manifest_bytes = build_cook_manifest(&project_id, &files)?;
+    let mut cooked = Vec::with_capacity(files.len());
+    for (name, data) in files {
+        let plan = plan_cook_entry(&name, &data, options.compression)?;
+        cooked.push(CookedProjectFile { name, data, plan });
+    }
+    let manifest_bytes = build_cook_manifest(&project_id, &cooked)?;
+    let manifest_plan = plan_cook_entry(COOK_MANIFEST_NAME, &manifest_bytes, options.compression)?;
     let manifest_hash = fnv1a64(&manifest_bytes);
     let mut writer = PackWriter::new();
-    for (name, data) in files {
-        writer.add_blob(&name, data)?;
+    let mut compressed_files = 0usize;
+    for file in cooked {
+        if file.plan.compressed {
+            compressed_files += 1;
+        }
+        writer.add_blob_with_compression(&file.name, file.data, file.plan.requested)?;
     }
-    writer.add_blob(COOK_MANIFEST_NAME, manifest_bytes)?;
+    writer.add_blob_with_compression(
+        COOK_MANIFEST_NAME,
+        manifest_bytes,
+        manifest_plan.requested,
+    )?;
     let pack_bytes = writer.build()?;
     let report = CookReport {
         entries: content_entries + 1,
@@ -1812,6 +2000,7 @@ pub fn cook_project_to_bytes_with_limits(
         pack_bytes: pack_bytes.len(),
         manifest_name: COOK_MANIFEST_NAME.to_owned(),
         manifest_hash,
+        compressed_files,
     };
     Ok((pack_bytes, report))
 }
@@ -1976,24 +2165,971 @@ fn write_cook_output(path: &Path, bytes: &[u8]) -> Result<(), CookError> {
 ///
 /// Existing output is replaced only after the complete archive is written and
 /// synced to a sibling temporary file; on any failure the temporary file is
-/// removed and an existing output file is left intact.
+/// removed and an existing output file is left intact. This entry point stores
+/// payloads verbatim (equivalent to [`CookCompression::None`]).
 pub fn cook_project(
     project_dir: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
 ) -> Result<CookReport, CookError> {
-    cook_project_with_limits(project_dir, out_path, &CookLimits::default())
+    cook_project_with_options(project_dir, out_path, &CookOptions::default())
 }
 
-/// Cook a project directory with explicit [`CookLimits`] and atomically write
-/// the resulting `.3pak` file.
+/// Cook a project directory with explicit [`CookLimits`] and no compression,
+/// atomically writing the resulting `.3pak` file.
 pub fn cook_project_with_limits(
     project_dir: impl AsRef<Path>,
     out_path: impl AsRef<Path>,
     limits: &CookLimits,
 ) -> Result<CookReport, CookError> {
-    let (bytes, report) = cook_project_to_bytes_with_limits(project_dir, limits)?;
+    let options = CookOptions {
+        compression: CookCompression::None,
+        limits: limits.clone(),
+    };
+    cook_project_with_options(project_dir, out_path, &options)
+}
+
+/// Cook a project directory with explicit [`CookOptions`] and atomically write
+/// the resulting `.3pak` file.
+pub fn cook_project_with_options(
+    project_dir: impl AsRef<Path>,
+    out_path: impl AsRef<Path>,
+    options: &CookOptions,
+) -> Result<CookReport, CookError> {
+    let (bytes, report) = cook_project_to_bytes_with_options(project_dir, options)?;
     write_cook_output(out_path.as_ref(), &bytes)?;
     Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Pack verification
+// ---------------------------------------------------------------------------
+
+/// Maximum allowed UTF-8 size in bytes of a cook manifest parsed during
+/// verification.
+pub const VERIFY_MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Summary of a successful integrity verification of a cooked `.3pak`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackVerifyReport {
+    /// Number of verified project entries (excluding `cook/manifest.ogon`).
+    pub entries_checked: usize,
+    /// Total logical bytes of the verified project entries.
+    pub bytes: usize,
+    /// Total stored payload bytes of the verified project entries in the archive.
+    pub stored_bytes: usize,
+    /// Number of verified project entries stored with `3LZ1` compression.
+    pub compressed_entries: usize,
+    /// Whether the cook manifest passed all structural and content checks.
+    pub manifest_ok: bool,
+    /// Deterministic FNV-1a 64 hash of the archived manifest bytes.
+    pub manifest_hash: u64,
+    /// Project identifier from `project.ogon`, matching the manifest.
+    pub project_id: String,
+}
+
+/// Typed errors produced by pack integrity verification.
+#[derive(Debug)]
+pub enum VerifyError {
+    /// The archive could not be parsed or failed structural/CRC validation.
+    Pack(PackError),
+    /// A verification resource limit was exceeded.
+    LimitExceeded {
+        /// Limit kind in Russian (for example `файлов`).
+        resource: &'static str,
+        /// Offending path or field name.
+        path: String,
+        /// Configured limit.
+        limit: usize,
+        /// Actual or requested value.
+        actual: usize,
+    },
+    /// `project.ogon` is missing from the archive.
+    ProjectMissing,
+    /// `cook/manifest.ogon` is missing from the archive.
+    ManifestMissing,
+    /// `project.ogon` failed cook/OGON validation.
+    Project(CookError),
+    /// `cook/manifest.ogon` is not valid OGON.
+    ManifestOgon {
+        /// Parser error.
+        error: crate::ogon::OgonError,
+    },
+    /// `cook/manifest.ogon` structure or field values are invalid.
+    ManifestInvalid {
+        /// Human-readable Russian reason.
+        message: String,
+    },
+    /// A manifest entry is missing from the archive.
+    EntryMissing {
+        /// Missing entry name.
+        name: String,
+    },
+    /// An archive entry is not listed in the manifest.
+    EntryExtra {
+        /// Extra entry name.
+        name: String,
+    },
+    /// An entry has an unexpected payload kind.
+    KindMismatch {
+        /// Entry name.
+        name: String,
+        /// Expected kind name (`blob`).
+        expected: &'static str,
+        /// Actual kind stored in the archive.
+        actual: PackKind,
+    },
+    /// Logical entry size differs from the manifest.
+    SizeMismatch {
+        /// Entry name.
+        name: String,
+        /// Size declared by the manifest.
+        manifest: usize,
+        /// Actual decompressed size in the archive.
+        actual: usize,
+    },
+    /// Stored payload size differs from the manifest.
+    StoredSizeMismatch {
+        /// Entry name.
+        name: String,
+        /// Stored size declared by the manifest.
+        manifest: usize,
+        /// Actual stored payload size in the archive.
+        actual: usize,
+    },
+    /// Entry hash differs from the manifest.
+    HashMismatch {
+        /// Entry name.
+        name: String,
+        /// Hash declared by the manifest.
+        expected: String,
+        /// Hash of the actual archived data.
+        actual: String,
+    },
+    /// Entry compression flag differs from the manifest.
+    CompressionMismatch {
+        /// Entry name.
+        name: String,
+        /// Compression flag declared by the manifest.
+        manifest: bool,
+        /// Compression flag stored in the archive.
+        actual: bool,
+    },
+    /// An aggregate manifest counter differs from the verified entries.
+    CountMismatch {
+        /// Manifest field name.
+        field: &'static str,
+        /// Value declared by the manifest.
+        manifest: usize,
+        /// Actual value computed from the archive.
+        actual: usize,
+    },
+    /// Manifest `project_id` differs from `project.ogon`.
+    ProjectIdMismatch {
+        /// Identifier declared by the manifest.
+        manifest: String,
+        /// Identifier from `project.ogon`.
+        project: String,
+    },
+}
+
+fn pack_kind_name(kind: PackKind) -> &'static str {
+    match kind {
+        PackKind::Blob => "blob",
+        PackKind::Texture => "texture",
+        PackKind::Mesh => "mesh",
+    }
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pack(error) => write!(f, "ошибка чтения пака: {error}"),
+            Self::LimitExceeded {
+                resource,
+                path,
+                limit,
+                actual,
+            } => write!(
+                f,
+                "превышен лимит проверки пака «{resource}» для {path}: {actual} > {limit}"
+            ),
+            Self::ProjectMissing => f.write_str("в архиве отсутствует project.ogon"),
+            Self::ManifestMissing => f.write_str("в архиве отсутствует cook/manifest.ogon"),
+            Self::Project(error) => write!(f, "некорректный project.ogon в архиве: {error}"),
+            Self::ManifestOgon { error } => write!(f, "ошибка OGON манифеста cook: {error}"),
+            Self::ManifestInvalid { message } => {
+                write!(f, "некорректный манифест cook: {message}")
+            }
+            Self::EntryMissing { name } => {
+                write!(f, "запись манифеста отсутствует в архиве: {name}")
+            }
+            Self::EntryExtra { name } => {
+                write!(f, "лишняя запись архива, отсутствующая в манифесте: {name}")
+            }
+            Self::KindMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "неверный тип записи {name}: ожидался {expected}, фактически {}",
+                pack_kind_name(*actual)
+            ),
+            Self::SizeMismatch {
+                name,
+                manifest,
+                actual,
+            } => write!(
+                f,
+                "несовпадение размера записи {name}: манифест {manifest}, архив {actual}"
+            ),
+            Self::StoredSizeMismatch {
+                name,
+                manifest,
+                actual,
+            } => write!(
+                f,
+                "несовпадение сохранённого размера записи {name}: манифест {manifest}, архив {actual}"
+            ),
+            Self::HashMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "несовпадение хеша записи {name}: манифест {expected}, фактически {actual}"
+            ),
+            Self::CompressionMismatch {
+                name,
+                manifest,
+                actual,
+            } => write!(
+                f,
+                "несовпадение флага сжатия записи {name}: манифест {manifest}, архив {actual}"
+            ),
+            Self::CountMismatch {
+                field,
+                manifest,
+                actual,
+            } => write!(
+                f,
+                "несовпадение поля манифеста {field}: указано {manifest}, фактически {actual}"
+            ),
+            Self::ProjectIdMismatch { manifest, project } => write!(
+                f,
+                "project_id манифеста «{manifest}» не совпадает с проектом «{project}»"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VerifyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pack(error) => Some(error),
+            Self::Project(error) => Some(error),
+            Self::ManifestOgon { error } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<PackError> for VerifyError {
+    fn from(value: PackError) -> Self {
+        Self::Pack(value)
+    }
+}
+
+fn verify_limit(
+    resource: &'static str,
+    path: impl Into<String>,
+    limit: usize,
+    actual: usize,
+) -> VerifyError {
+    VerifyError::LimitExceeded {
+        resource,
+        path: path.into(),
+        limit,
+        actual,
+    }
+}
+
+fn manifest_invalid(message: impl Into<String>) -> VerifyError {
+    VerifyError::ManifestInvalid {
+        message: message.into(),
+    }
+}
+
+fn manifest_uint(object: &BTreeMap<String, OgonValue>, key: &str) -> Result<usize, VerifyError> {
+    let Some(OgonValue::Int(value)) = object.get(key) else {
+        return Err(manifest_invalid(format!(
+            "поле «{key}» должно быть целым числом"
+        )));
+    };
+    if *value < 0 {
+        return Err(manifest_invalid(format!(
+            "поле «{key}» не должно быть отрицательным"
+        )));
+    }
+    usize::try_from(*value)
+        .map_err(|_| manifest_invalid(format!("поле «{key}» выходит за пределы usize")))
+}
+
+fn check_manifest_keys(
+    object: &BTreeMap<String, OgonValue>,
+    expected: &[&str],
+    context: &str,
+) -> Result<(), VerifyError> {
+    for key in object.keys() {
+        if !expected.contains(&key.as_str()) {
+            return Err(manifest_invalid(format!(
+                "{context}: неизвестный атрибут «{key}»"
+            )));
+        }
+    }
+    for key in expected {
+        if !object.contains_key(*key) {
+            return Err(manifest_invalid(format!(
+                "{context}: отсутствует атрибут «{key}»"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_allowed_cook_entry(name: &str) -> bool {
+    if name == COOK_PROJECT_MANIFEST {
+        return true;
+    }
+    COOK_CONTENT_DIRS.iter().any(|directory| {
+        match name
+            .strip_prefix(directory)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            Some(rest) => !rest.is_empty(),
+            None => false,
+        }
+    })
+}
+
+fn validate_verify_name(name: &str, limits: &CookLimits) -> Result<(), VerifyError> {
+    match validate_pack_name(name, limits) {
+        Ok(()) => {}
+        Err(CookError::LimitExceeded {
+            resource,
+            path,
+            limit,
+            actual,
+        }) => return Err(verify_limit(resource, path, limit, actual)),
+        Err(CookError::UnsafePath { path, reason }) => {
+            return Err(manifest_invalid(format!(
+                "недопустимый путь «{path}»: {reason}"
+            )));
+        }
+        Err(error) => {
+            return Err(manifest_invalid(format!(
+                "некорректный путь «{name}»: {error}"
+            )));
+        }
+    }
+    if !is_allowed_cook_entry(name) {
+        return Err(manifest_invalid(format!(
+            "путь «{name}» вне содержимого cook"
+        )));
+    }
+    Ok(())
+}
+
+struct ParsedManifestEntry {
+    size: usize,
+    stored_size: usize,
+    compressed: bool,
+    hash: String,
+}
+
+struct ParsedCookManifest {
+    project_id: String,
+    entry_count: usize,
+    total_bytes: usize,
+    stored_bytes: usize,
+    compressed_entries: usize,
+    entries: BTreeMap<String, ParsedManifestEntry>,
+}
+
+fn validate_manifest_metadata(metadata: &OgonMetadata) -> Result<(), VerifyError> {
+    if metadata.version.as_deref() != Some(OGON_VERSION) {
+        return Err(manifest_invalid(format!(
+            "версия OGON манифеста должна быть {OGON_VERSION}"
+        )));
+    }
+    if metadata.author.is_some() || metadata.description.is_some() {
+        return Err(manifest_invalid(
+            "недопустимые метаданные author/description манифеста",
+        ));
+    }
+    for key in metadata.custom.keys() {
+        if key != "format" && key != "schema" {
+            return Err(manifest_invalid(format!(
+                "неизвестный ключ метаданных манифеста «{key}»"
+            )));
+        }
+    }
+    if metadata.custom.get("format").map(String::as_str) != Some(COOK_MANIFEST_FORMAT) {
+        return Err(manifest_invalid(format!(
+            "формат манифеста должен быть «{COOK_MANIFEST_FORMAT}»"
+        )));
+    }
+    if metadata.custom.get("schema").map(String::as_str) != Some(COOK_MANIFEST_SCHEMA) {
+        return Err(manifest_invalid(format!(
+            "схема манифеста должна быть «{COOK_MANIFEST_SCHEMA}»"
+        )));
+    }
+    Ok(())
+}
+
+struct ParsedManifestHeader {
+    project_id: String,
+    entry_count: usize,
+    total_bytes: usize,
+    stored_bytes: usize,
+    compressed_entries: usize,
+}
+
+fn parse_manifest_header(node: &OgonNode) -> Result<ParsedManifestHeader, VerifyError> {
+    check_manifest_keys(
+        &node.attributes,
+        &[
+            "cook_version",
+            "project_id",
+            "hash_algorithm",
+            "entry_count",
+            "total_bytes",
+            "stored_bytes",
+            "compressed_entries",
+            "excluded_dirs",
+            "entries",
+        ],
+        "узел manifest",
+    )?;
+    match node.attributes.get("cook_version") {
+        Some(OgonValue::Int(value)) if *value == i64::from(COOK_VERSION) => {}
+        _ => {
+            return Err(manifest_invalid(format!(
+                "неподдерживаемая версия манифеста cook (ожидается {COOK_VERSION})"
+            )));
+        }
+    }
+    let Some(project_id) = node
+        .attributes
+        .get("project_id")
+        .and_then(OgonValue::as_str)
+    else {
+        return Err(manifest_invalid("поле project_id должно быть строкой"));
+    };
+    if project_id.is_empty() {
+        return Err(manifest_invalid("поле project_id не должно быть пустым"));
+    }
+    if node
+        .attributes
+        .get("hash_algorithm")
+        .and_then(OgonValue::as_str)
+        != Some("fnv1a64")
+    {
+        return Err(manifest_invalid(
+            "поле hash_algorithm должно быть «fnv1a64»",
+        ));
+    }
+    let entry_count = manifest_uint(&node.attributes, "entry_count")?;
+    let total_bytes = manifest_uint(&node.attributes, "total_bytes")?;
+    let stored_bytes = manifest_uint(&node.attributes, "stored_bytes")?;
+    let compressed_entries = manifest_uint(&node.attributes, "compressed_entries")?;
+    let Some(OgonValue::Array(excluded_dirs)) = node.attributes.get("excluded_dirs") else {
+        return Err(manifest_invalid("поле excluded_dirs должно быть массивом"));
+    };
+    let excluded_matches = excluded_dirs.len() == COOK_EXCLUDED_DIRS.len()
+        && excluded_dirs
+            .iter()
+            .zip(COOK_EXCLUDED_DIRS)
+            .all(|(value, expected)| value.as_str() == Some(expected));
+    if !excluded_matches {
+        return Err(manifest_invalid("неверный список excluded_dirs манифеста"));
+    }
+    Ok(ParsedManifestHeader {
+        project_id: project_id.to_owned(),
+        entry_count,
+        total_bytes,
+        stored_bytes,
+        compressed_entries,
+    })
+}
+
+fn parse_manifest_entry_fields(
+    path: &str,
+    object: &BTreeMap<String, OgonValue>,
+) -> Result<ParsedManifestEntry, VerifyError> {
+    let size = manifest_uint(object, "size")?;
+    let stored_size = manifest_uint(object, "stored_size")?;
+    let compressed = match object.get("compressed") {
+        Some(OgonValue::Bool(value)) => *value,
+        _ => {
+            return Err(manifest_invalid(format!(
+                "запись манифеста {path}: compressed должен быть bool"
+            )));
+        }
+    };
+    if compressed {
+        if stored_size >= size {
+            return Err(manifest_invalid(format!(
+                "запись манифеста {path}: сжатый размер должен быть меньше исходного"
+            )));
+        }
+    } else if stored_size != size {
+        return Err(manifest_invalid(format!(
+            "запись манифеста {path}: для несжатой записи stored_size должен равняться size"
+        )));
+    }
+    let Some(hash) = object.get("hash").and_then(OgonValue::as_str) else {
+        return Err(manifest_invalid(format!(
+            "запись манифеста {path}: hash должен быть строкой"
+        )));
+    };
+    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(manifest_invalid(format!(
+            "запись манифеста {path}: hash должен быть 16-значным hex"
+        )));
+    }
+    Ok(ParsedManifestEntry {
+        size,
+        stored_size,
+        compressed,
+        hash: hash.to_owned(),
+    })
+}
+
+fn parse_manifest_entry(
+    index: usize,
+    entry: &OgonValue,
+    limits: &CookLimits,
+) -> Result<(String, ParsedManifestEntry), VerifyError> {
+    let Some(object) = entry.as_object() else {
+        return Err(manifest_invalid(format!(
+            "запись манифеста #{index} должна быть объектом"
+        )));
+    };
+    check_manifest_keys(
+        object,
+        &["path", "kind", "size", "stored_size", "compressed", "hash"],
+        "запись манифеста",
+    )?;
+    let Some(path) = object.get("path").and_then(OgonValue::as_str) else {
+        return Err(manifest_invalid(format!(
+            "запись манифеста #{index}: path должен быть строкой"
+        )));
+    };
+    if path == COOK_MANIFEST_NAME {
+        return Err(manifest_invalid("манифест не должен перечислять сам себя"));
+    }
+    validate_verify_name(path, limits)?;
+    let Some(kind) = object.get("kind").and_then(OgonValue::as_str) else {
+        return Err(manifest_invalid(format!(
+            "запись манифеста {path}: kind должен быть строкой"
+        )));
+    };
+    let expected_kind = cook_file_kind(path);
+    if kind != expected_kind {
+        return Err(manifest_invalid(format!(
+            "запись манифеста {path}: неверный kind «{kind}» (ожидается «{expected_kind}»)"
+        )));
+    }
+    let parsed = parse_manifest_entry_fields(path, object)?;
+    Ok((path.to_owned(), parsed))
+}
+
+fn parse_manifest_entries(
+    node: &OgonNode,
+    limits: &CookLimits,
+) -> Result<BTreeMap<String, ParsedManifestEntry>, VerifyError> {
+    let Some(OgonValue::Array(entries)) = node.attributes.get("entries") else {
+        return Err(manifest_invalid("поле entries должно быть массивом"));
+    };
+    let mut parsed_entries = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let (path, parsed) = parse_manifest_entry(index, entry, limits)?;
+        if parsed_entries.insert(path.clone(), parsed).is_some() {
+            return Err(manifest_invalid(format!(
+                "повторяющаяся запись манифеста: {path}"
+            )));
+        }
+    }
+    if !parsed_entries.contains_key(COOK_PROJECT_MANIFEST) {
+        return Err(manifest_invalid("манифест не содержит project.ogon"));
+    }
+    if parsed_entries.len() <= 1 {
+        return Err(manifest_invalid(
+            "манифест не содержит файлов содержимого проекта",
+        ));
+    }
+    Ok(parsed_entries)
+}
+
+fn parse_manifest_node(
+    node: &OgonNode,
+    limits: &CookLimits,
+) -> Result<ParsedCookManifest, VerifyError> {
+    if node.type_name != COOK_MANIFEST_NODE_TYPE || node.id != COOK_MANIFEST_NODE_ID {
+        return Err(manifest_invalid(format!(
+            "ожидался узел @{COOK_MANIFEST_NODE_TYPE} {COOK_MANIFEST_NODE_ID}, найден @{} {}",
+            node.type_name, node.id
+        )));
+    }
+    if !node.tags.is_empty() {
+        return Err(manifest_invalid("узел манифеста не должен иметь тегов"));
+    }
+    let header = parse_manifest_header(node)?;
+    let entries = parse_manifest_entries(node, limits)?;
+    Ok(ParsedCookManifest {
+        project_id: header.project_id,
+        entry_count: header.entry_count,
+        total_bytes: header.total_bytes,
+        stored_bytes: header.stored_bytes,
+        compressed_entries: header.compressed_entries,
+        entries,
+    })
+}
+
+fn parse_cook_manifest(
+    bytes: &[u8],
+    limits: &CookLimits,
+) -> Result<ParsedCookManifest, VerifyError> {
+    let max_manifest = VERIFY_MAX_MANIFEST_BYTES.min(limits.max_file_bytes);
+    if bytes.len() > max_manifest {
+        return Err(verify_limit(
+            "размер манифеста",
+            COOK_MANIFEST_NAME,
+            max_manifest,
+            bytes.len(),
+        ));
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| manifest_invalid(format!("манифест не является UTF-8: {error}")))?;
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Err(manifest_invalid(
+            "манифест cook должен быть в формате OGON: JSON отвергнут",
+        ));
+    }
+    if !trimmed.starts_with("#!ogon") {
+        return Err(manifest_invalid("ожидался заголовок #!ogon манифеста cook"));
+    }
+    let document =
+        OgonDocument::parse(text).map_err(|error| VerifyError::ManifestOgon { error })?;
+    validate_manifest_metadata(&document.metadata)?;
+    if !document.schemas.is_empty()
+        || !document.graph.data_blocks.is_empty()
+        || !document.graph.tables.is_empty()
+        || !document.graph.templates.is_empty()
+        || !document.graph.edges.is_empty()
+    {
+        return Err(manifest_invalid(
+            "недопустимые посторонние блоки/связи в манифесте cook",
+        ));
+    }
+    if document.graph.nodes.len() != 1 {
+        return Err(manifest_invalid(
+            "манифест cook должен содержать ровно один узел manifest",
+        ));
+    }
+    let Some(node) = document.graph.nodes.first() else {
+        return Err(manifest_invalid("манифест cook не содержит узел manifest"));
+    };
+    parse_manifest_node(node, limits)
+}
+
+fn validate_verified_project_names(
+    reader: &PackReader,
+    manifest: &ParsedCookManifest,
+    limits: &CookLimits,
+) -> Result<(), VerifyError> {
+    let project_names: Vec<&str> = reader
+        .names()
+        .filter(|name| *name != COOK_MANIFEST_NAME)
+        .collect();
+    if project_names.len() > limits.max_files {
+        let offending = project_names
+            .get(limits.max_files)
+            .copied()
+            .unwrap_or(COOK_PROJECT_MANIFEST);
+        return Err(verify_limit(
+            "файлов",
+            offending,
+            limits.max_files,
+            project_names.len(),
+        ));
+    }
+    let mut logical_total = 0usize;
+    for name in &project_names {
+        validate_verify_name(name, limits)?;
+        let Some(size) = reader.size(name) else {
+            return Err(VerifyError::EntryMissing {
+                name: (*name).to_owned(),
+            });
+        };
+        if size > limits.max_file_bytes {
+            return Err(verify_limit(
+                "размер файла",
+                *name,
+                limits.max_file_bytes,
+                size,
+            ));
+        }
+        let next_total = logical_total.checked_add(size).ok_or_else(|| {
+            verify_limit(
+                "суммарный размер",
+                *name,
+                limits.max_total_bytes,
+                usize::MAX,
+            )
+        })?;
+        if next_total > limits.max_total_bytes {
+            return Err(verify_limit(
+                "суммарный размер",
+                *name,
+                limits.max_total_bytes,
+                next_total,
+            ));
+        }
+        logical_total = next_total;
+    }
+    for name in &project_names {
+        if !manifest.entries.contains_key(*name) {
+            return Err(VerifyError::EntryExtra {
+                name: (*name).to_owned(),
+            });
+        }
+    }
+    for name in manifest.entries.keys() {
+        if name == COOK_MANIFEST_NAME || !reader.contains(name) {
+            return Err(VerifyError::EntryMissing { name: name.clone() });
+        }
+    }
+    Ok(())
+}
+
+fn verify_manifest_entry(
+    reader: &PackReader,
+    name: &str,
+    expected: &ParsedManifestEntry,
+) -> Result<(usize, usize, bool), VerifyError> {
+    let Some(kind) = reader.kind(name) else {
+        return Err(VerifyError::EntryMissing {
+            name: name.to_owned(),
+        });
+    };
+    if kind != PackKind::Blob {
+        return Err(VerifyError::KindMismatch {
+            name: name.to_owned(),
+            expected: "blob",
+            actual: kind,
+        });
+    }
+    let data = reader.read_blob(name)?;
+    let actual_size = data.len();
+    if expected.size != actual_size {
+        return Err(VerifyError::SizeMismatch {
+            name: name.to_owned(),
+            manifest: expected.size,
+            actual: actual_size,
+        });
+    }
+    let Some(actual_compressed) = reader.is_compressed(name) else {
+        return Err(VerifyError::EntryMissing {
+            name: name.to_owned(),
+        });
+    };
+    if expected.compressed != actual_compressed {
+        return Err(VerifyError::CompressionMismatch {
+            name: name.to_owned(),
+            manifest: expected.compressed,
+            actual: actual_compressed,
+        });
+    }
+    let Some(actual_stored) = reader.stored_size(name) else {
+        return Err(VerifyError::EntryMissing {
+            name: name.to_owned(),
+        });
+    };
+    if expected.stored_size != actual_stored {
+        return Err(VerifyError::StoredSizeMismatch {
+            name: name.to_owned(),
+            manifest: expected.stored_size,
+            actual: actual_stored,
+        });
+    }
+    let actual_hash = fnv1a64_hex(data);
+    if expected.hash != actual_hash {
+        return Err(VerifyError::HashMismatch {
+            name: name.to_owned(),
+            expected: expected.hash.clone(),
+            actual: actual_hash,
+        });
+    }
+    Ok((actual_size, actual_stored, actual_compressed))
+}
+
+fn verify_manifest_totals(
+    manifest: &ParsedCookManifest,
+    entries_checked: usize,
+    bytes_total: usize,
+    stored_total: usize,
+    compressed_total: usize,
+) -> Result<(), VerifyError> {
+    if manifest.entry_count != entries_checked {
+        return Err(VerifyError::CountMismatch {
+            field: "entry_count",
+            manifest: manifest.entry_count,
+            actual: entries_checked,
+        });
+    }
+    if manifest.total_bytes != bytes_total {
+        return Err(VerifyError::CountMismatch {
+            field: "total_bytes",
+            manifest: manifest.total_bytes,
+            actual: bytes_total,
+        });
+    }
+    if manifest.stored_bytes != stored_total {
+        return Err(VerifyError::CountMismatch {
+            field: "stored_bytes",
+            manifest: manifest.stored_bytes,
+            actual: stored_total,
+        });
+    }
+    if manifest.compressed_entries != compressed_total {
+        return Err(VerifyError::CountMismatch {
+            field: "compressed_entries",
+            manifest: manifest.compressed_entries,
+            actual: compressed_total,
+        });
+    }
+    Ok(())
+}
+
+fn verify_reader(
+    reader: &PackReader,
+    limits: &CookLimits,
+) -> Result<PackVerifyReport, VerifyError> {
+    if !reader.contains(COOK_PROJECT_MANIFEST) {
+        return Err(VerifyError::ProjectMissing);
+    }
+    if !reader.contains(COOK_MANIFEST_NAME) {
+        return Err(VerifyError::ManifestMissing);
+    }
+    let Some(project_kind) = reader.kind(COOK_PROJECT_MANIFEST) else {
+        return Err(VerifyError::ProjectMissing);
+    };
+    if project_kind != PackKind::Blob {
+        return Err(VerifyError::KindMismatch {
+            name: COOK_PROJECT_MANIFEST.to_owned(),
+            expected: "blob",
+            actual: project_kind,
+        });
+    }
+    let project_bytes = reader.read_blob(COOK_PROJECT_MANIFEST)?;
+    let project_id = validate_project_ogon(COOK_PROJECT_MANIFEST, project_bytes)
+        .map_err(VerifyError::Project)?;
+    let Some(manifest_kind) = reader.kind(COOK_MANIFEST_NAME) else {
+        return Err(VerifyError::ManifestMissing);
+    };
+    if manifest_kind != PackKind::Blob {
+        return Err(VerifyError::KindMismatch {
+            name: COOK_MANIFEST_NAME.to_owned(),
+            expected: "blob",
+            actual: manifest_kind,
+        });
+    }
+    let manifest_bytes = reader.read_blob(COOK_MANIFEST_NAME)?;
+    let manifest = parse_cook_manifest(manifest_bytes, limits)?;
+    if manifest.project_id != project_id {
+        return Err(VerifyError::ProjectIdMismatch {
+            manifest: manifest.project_id,
+            project: project_id,
+        });
+    }
+    validate_verified_project_names(reader, &manifest, limits)?;
+    let mut entries_checked = 0usize;
+    let mut bytes_total = 0usize;
+    let mut stored_total = 0usize;
+    let mut compressed_total = 0usize;
+    for (name, expected) in &manifest.entries {
+        let (size, stored, compressed) = verify_manifest_entry(reader, name, expected)?;
+        entries_checked += 1;
+        if compressed {
+            compressed_total += 1;
+        }
+        bytes_total = bytes_total.checked_add(size).ok_or_else(|| {
+            verify_limit("суммарный размер", name, limits.max_total_bytes, usize::MAX)
+        })?;
+        stored_total = stored_total
+            .checked_add(stored)
+            .ok_or_else(|| verify_limit("суммарный размер", name, usize::MAX, usize::MAX))?;
+    }
+    verify_manifest_totals(
+        &manifest,
+        entries_checked,
+        bytes_total,
+        stored_total,
+        compressed_total,
+    )?;
+    Ok(PackVerifyReport {
+        entries_checked,
+        bytes: bytes_total,
+        stored_bytes: stored_total,
+        compressed_entries: compressed_total,
+        manifest_ok: true,
+        manifest_hash: fnv1a64(manifest_bytes),
+        project_id,
+    })
+}
+
+/// Verify a cooked `.3pak` archive provided as bytes.
+///
+/// The archive is parsed through [`PackReader`] (magic, version, flags,
+/// checked lengths, `3LZ1` decompression limits, CRC-32 and aggregate size
+/// limits). Verification then requires `project.ogon` and `cook/manifest.ogon`,
+/// validates `project.ogon` with the cook OGON schema, parses the manifest
+/// strictly, and compares its entry list, kinds, logical sizes, stored sizes,
+/// compression flags, hashes and aggregate counters against the decompressed
+/// archive entries using default [`CookLimits`].
+pub fn verify_pack(bytes: &[u8]) -> Result<PackVerifyReport, VerifyError> {
+    verify_pack_with_limits(bytes, &CookLimits::default())
+}
+
+/// Verify a cooked `.3pak` archive from bytes using explicit [`CookLimits`].
+pub fn verify_pack_with_limits(
+    bytes: &[u8],
+    limits: &CookLimits,
+) -> Result<PackVerifyReport, VerifyError> {
+    let reader = PackReader::from_bytes(bytes)?;
+    verify_reader(&reader, limits)
+}
+
+/// Load and verify a cooked `.3pak` archive from a file.
+///
+/// The file size is checked against the pack limit before reading. All other
+/// checks match [`verify_pack`]; filesystem failures surface as
+/// [`VerifyError::Pack`] wrapping [`PackError::Io`].
+pub fn verify_pack_file(path: impl AsRef<Path>) -> Result<PackVerifyReport, VerifyError> {
+    verify_pack_file_with_limits(path, &CookLimits::default())
+}
+
+/// Load and verify a cooked `.3pak` archive from a file using explicit
+/// [`CookLimits`].
+pub fn verify_pack_file_with_limits(
+    path: impl AsRef<Path>,
+    limits: &CookLimits,
+) -> Result<PackVerifyReport, VerifyError> {
+    let reader = PackReader::load_from_file(path)?;
+    verify_reader(&reader, limits)
 }
 
 #[cfg(test)]
@@ -3000,5 +4136,672 @@ mod tests {
         cook_project(project.path(), &nested).unwrap();
         assert!(nested.is_file());
         assert!(find_temp_files(out_dir.path()).is_empty());
+    }
+
+    fn cook_options(compression: CookCompression) -> CookOptions {
+        CookOptions {
+            compression,
+            limits: CookLimits::default(),
+        }
+    }
+
+    fn compression_project_fixture(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let project_text = project_ogon_text();
+        write_project_file(root, COOK_PROJECT_MANIFEST, project_text.as_bytes());
+        let repeat = vec![b'A'; 16_384];
+        let random = lcg_bytes(0x2468_ace0, 4_096);
+        let png = vec![b'Z'; 8_192];
+        write_project_file(root, "assets/repeat.bin", &repeat);
+        write_project_file(root, "assets/random.bin", &random);
+        write_project_file(root, "assets/photo.png", &png);
+        vec![
+            (COOK_PROJECT_MANIFEST.to_owned(), project_text.into_bytes()),
+            ("assets/repeat.bin".to_owned(), repeat),
+            ("assets/random.bin".to_owned(), random),
+            ("assets/photo.png".to_owned(), png),
+        ]
+    }
+
+    fn manifest_node_for_test(document: &mut OgonDocument) -> &mut OgonNode {
+        document
+            .graph
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == COOK_MANIFEST_NODE_ID)
+            .expect("manifest node")
+    }
+
+    fn forge_manifest_document(
+        manifest_bytes: &[u8],
+        edit: impl FnOnce(&mut OgonDocument),
+    ) -> Vec<u8> {
+        let text = std::str::from_utf8(manifest_bytes).expect("manifest UTF-8");
+        let mut document = OgonDocument::parse(text).expect("manifest OGON");
+        edit(&mut document);
+        document.to_ogon().expect("manifest serialize").into_bytes()
+    }
+
+    fn forge_manifest_entry(
+        manifest_bytes: &[u8],
+        target: &str,
+        edit: impl FnOnce(&mut BTreeMap<String, OgonValue>),
+    ) -> Vec<u8> {
+        forge_manifest_document(manifest_bytes, |document| {
+            let node = manifest_node_for_test(document);
+            let Some(OgonValue::Array(entries)) = node.attributes.get_mut("entries") else {
+                panic!("manifest entries array");
+            };
+            let index = entries
+                .iter()
+                .position(|entry| entry.get("path").and_then(OgonValue::as_str) == Some(target))
+                .expect("manifest entry");
+            let OgonValue::Object(object) = &mut entries[index] else {
+                panic!("manifest entry object");
+            };
+            edit(object);
+        })
+    }
+
+    fn raw_pack(entries: Vec<(String, Vec<u8>)>) -> Vec<u8> {
+        let mut writer = PackWriter::new();
+        for (name, data) in entries {
+            writer.add_blob(&name, data).unwrap();
+        }
+        writer.build().unwrap()
+    }
+
+    fn reader_entries(reader: &PackReader) -> Vec<(String, Vec<u8>)> {
+        reader
+            .names()
+            .map(|name| (name.to_owned(), reader.read_blob(name).unwrap().to_vec()))
+            .collect()
+    }
+
+    fn pack_with_replaced_entry(
+        entries: &[(String, Vec<u8>)],
+        target: &str,
+        replacement: Vec<u8>,
+    ) -> Vec<u8> {
+        let mut modified = entries.to_vec();
+        let slot = modified
+            .iter_mut()
+            .find(|(name, _)| name == target)
+            .expect("pack entry");
+        slot.1 = replacement;
+        raw_pack(modified)
+    }
+
+    fn rebuild_preserving_compression(
+        reader: &PackReader,
+        replaced_name: &str,
+        replacement: Vec<u8>,
+    ) -> Vec<u8> {
+        let mut writer = PackWriter::new();
+        for name in reader.names() {
+            let data = if name == replaced_name {
+                replacement.clone()
+            } else {
+                reader.read_blob(name).unwrap().to_vec()
+            };
+            let compression = if reader.is_compressed(name) == Some(true) {
+                PackCompression::Lz
+            } else {
+                PackCompression::None
+            };
+            writer
+                .add_blob_with_compression(name, data, compression)
+                .unwrap();
+        }
+        writer.build().unwrap()
+    }
+
+    fn assert_manifest_matches_reader(reader: &PackReader, report: &CookReport) {
+        let manifest_bytes = reader.read_blob(COOK_MANIFEST_NAME).unwrap();
+        let document = OgonDocument::parse(std::str::from_utf8(manifest_bytes).unwrap()).unwrap();
+        let node = document
+            .graph
+            .node_by_id(COOK_MANIFEST_NODE_ID)
+            .expect("manifest node");
+        let compressed_entries = node
+            .attributes
+            .get("compressed_entries")
+            .and_then(OgonValue::as_int)
+            .expect("compressed_entries");
+        let stored_bytes = node
+            .attributes
+            .get("stored_bytes")
+            .and_then(OgonValue::as_int)
+            .expect("stored_bytes");
+        let total_bytes = node
+            .attributes
+            .get("total_bytes")
+            .and_then(OgonValue::as_int)
+            .expect("total_bytes");
+        let entries = node
+            .attributes
+            .get("entries")
+            .and_then(OgonValue::as_array)
+            .expect("entries");
+        let mut expected_compressed = 0i64;
+        let mut expected_stored = 0i64;
+        let mut expected_total = 0i64;
+        for entry in entries {
+            let object = entry.as_object().expect("entry object");
+            let path = object.get("path").and_then(OgonValue::as_str).unwrap();
+            let data = reader.read_blob(path).unwrap();
+            let size = object.get("size").and_then(OgonValue::as_int).unwrap();
+            let stored_size = object
+                .get("stored_size")
+                .and_then(OgonValue::as_int)
+                .unwrap();
+            let compressed = object
+                .get("compressed")
+                .and_then(OgonValue::as_bool)
+                .unwrap();
+            let hash = object.get("hash").and_then(OgonValue::as_str).unwrap();
+            assert_eq!(size, i64::try_from(data.len()).unwrap());
+            assert_eq!(
+                stored_size,
+                i64::try_from(reader.stored_size(path).unwrap()).unwrap()
+            );
+            assert_eq!(compressed, reader.is_compressed(path).unwrap());
+            assert_eq!(hash, fnv1a64_hex(data));
+            expected_total += size;
+            expected_stored += stored_size;
+            if compressed {
+                expected_compressed += 1;
+            }
+        }
+        assert_eq!(compressed_entries, expected_compressed);
+        assert_eq!(
+            usize::try_from(compressed_entries).unwrap(),
+            report.compressed_files
+        );
+        assert_eq!(stored_bytes, expected_stored);
+        assert_eq!(total_bytes, expected_total);
+        assert_eq!(usize::try_from(total_bytes).unwrap(), report.bytes);
+    }
+
+    #[test]
+    fn cooks_project_with_none_auto_and_force_compression() {
+        let project = TempDir::new("cook-compression");
+        let expected = compression_project_fixture(project.path());
+
+        let (default_bytes, default_report) = cook_project_to_bytes(project.path()).unwrap();
+        let (none_bytes, none_report) = cook_project_to_bytes_with_options(
+            project.path(),
+            &cook_options(CookCompression::None),
+        )
+        .unwrap();
+        assert_eq!(default_bytes, none_bytes);
+        assert_eq!(default_report, none_report);
+        assert_eq!(none_report.compressed_files, 0);
+        let none_reader = PackReader::from_bytes(&none_bytes).unwrap();
+        for (name, _) in &expected {
+            assert_eq!(none_reader.is_compressed(name), Some(false));
+            assert_eq!(
+                none_reader.stored_size(name),
+                Some(none_reader.size(name).unwrap())
+            );
+        }
+        assert_eq!(
+            u32::from_le_bytes(none_bytes[4..8].try_into().unwrap()),
+            PACK_VERSION_V1
+        );
+        assert_manifest_matches_reader(&none_reader, &none_report);
+
+        let (auto_bytes, auto_report) = cook_project_to_bytes_with_options(
+            project.path(),
+            &cook_options(CookCompression::Auto),
+        )
+        .unwrap();
+        let (auto_bytes_again, auto_report_again) = cook_project_to_bytes_with_options(
+            project.path(),
+            &cook_options(CookCompression::Auto),
+        )
+        .unwrap();
+        assert_eq!(auto_bytes, auto_bytes_again);
+        assert_eq!(auto_report, auto_report_again);
+        assert!(auto_bytes.len() < none_bytes.len());
+        let auto_reader = PackReader::from_bytes(&auto_bytes).unwrap();
+        assert_eq!(auto_reader.is_compressed("assets/repeat.bin"), Some(true));
+        assert_eq!(auto_reader.is_compressed("assets/random.bin"), Some(false));
+        assert_eq!(auto_reader.is_compressed("assets/photo.png"), Some(false));
+        assert!(
+            auto_reader.stored_size("assets/repeat.bin").unwrap()
+                < auto_reader.size("assets/repeat.bin").unwrap()
+        );
+        assert_manifest_matches_reader(&auto_reader, &auto_report);
+        for (name, data) in &expected {
+            assert_eq!(auto_reader.read_blob(name).unwrap(), data.as_slice());
+        }
+        let auto_verify = verify_pack(&auto_bytes).unwrap();
+        assert!(auto_verify.manifest_ok);
+        assert_eq!(auto_verify.entries_checked, expected.len());
+        assert_eq!(auto_verify.bytes, auto_report.bytes);
+        assert_eq!(auto_verify.compressed_entries, auto_report.compressed_files);
+        assert_eq!(auto_verify.manifest_hash, auto_report.manifest_hash);
+        assert_eq!(auto_verify.project_id, "project");
+
+        let (force_bytes, force_report) = cook_project_to_bytes_with_options(
+            project.path(),
+            &cook_options(CookCompression::Force),
+        )
+        .unwrap();
+        let (force_bytes_again, force_report_again) = cook_project_to_bytes_with_options(
+            project.path(),
+            &cook_options(CookCompression::Force),
+        )
+        .unwrap();
+        assert_eq!(force_bytes, force_bytes_again);
+        assert_eq!(force_report, force_report_again);
+        let force_reader = PackReader::from_bytes(&force_bytes).unwrap();
+        assert_eq!(force_reader.is_compressed("assets/repeat.bin"), Some(true));
+        assert_eq!(force_reader.is_compressed("assets/random.bin"), Some(false));
+        assert_eq!(force_reader.is_compressed("assets/photo.png"), Some(true));
+        assert!(force_report.compressed_files > auto_report.compressed_files);
+        assert_manifest_matches_reader(&force_reader, &force_report);
+        for (name, data) in &expected {
+            assert_eq!(force_reader.read_blob(name).unwrap(), data.as_slice());
+        }
+        let force_verify = verify_pack(&force_bytes).unwrap();
+        assert_eq!(force_verify.bytes, force_report.bytes);
+        assert_eq!(
+            force_verify.compressed_entries,
+            force_report.compressed_files
+        );
+        assert!(force_verify.stored_bytes < force_verify.bytes);
+
+        let out_dir = TempDir::new("cook-compression-out");
+        let out_path = out_dir.path().join("compressed.3pak");
+        let file_report = cook_project_with_options(
+            project.path(),
+            &out_path,
+            &cook_options(CookCompression::Auto),
+        )
+        .unwrap();
+        assert_eq!(file_report, auto_report);
+        assert_eq!(fs::read(&out_path).unwrap(), auto_bytes);
+    }
+
+    #[test]
+    fn verifies_cooked_archive_success() {
+        let project = TempDir::new("verify-ok");
+        cook_project_fixture(project.path());
+        let (bytes, report) = cook_project_to_bytes(project.path()).unwrap();
+        let verified = verify_pack(&bytes).unwrap();
+        assert!(verified.manifest_ok);
+        assert_eq!(verified.entries_checked, 5);
+        assert_eq!(verified.bytes, report.bytes);
+        assert_eq!(verified.stored_bytes, report.bytes);
+        assert_eq!(verified.compressed_entries, 0);
+        assert_eq!(verified.manifest_hash, report.manifest_hash);
+        assert_eq!(verified.project_id, "project");
+
+        let out_dir = TempDir::new("verify-ok-file");
+        let path = out_dir.path().join("valid.3pak");
+        cook_project(project.path(), &path).unwrap();
+        assert_eq!(verify_pack_file(&path).unwrap(), verified);
+    }
+
+    #[test]
+    fn verify_rejects_corrupt_invalid_and_missing_archives() {
+        let project = TempDir::new("verify-corrupt");
+        cook_project_fixture(project.path());
+        let (bytes, _) = cook_project_to_bytes(project.path()).unwrap();
+
+        let mut corrupt = bytes.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        let error = verify_pack(&corrupt).unwrap_err();
+        assert!(matches!(
+            error,
+            VerifyError::Pack(PackError::ChecksumMismatch(_))
+        ));
+        assert!(error.to_string().contains("пак"));
+
+        assert!(matches!(
+            verify_pack(b"not a 3pak archive"),
+            Err(VerifyError::Pack(PackError::InvalidFormat))
+        ));
+        assert!(matches!(
+            verify_pack(&bytes[..bytes.len() - 1]),
+            Err(VerifyError::Pack(PackError::InvalidFormat))
+        ));
+
+        let missing = TempDir::new("verify-missing-file")
+            .path()
+            .join("missing.3pak");
+        let error = verify_pack_file(&missing).unwrap_err();
+        assert!(matches!(error, VerifyError::Pack(PackError::Io(_))));
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn verify_reports_missing_extra_and_project_errors() {
+        let project = TempDir::new("verify-entries");
+        cook_project_fixture(project.path());
+        let (bytes, _) = cook_project_to_bytes(project.path()).unwrap();
+        let reader = PackReader::from_bytes(&bytes).unwrap();
+        let entries = reader_entries(&reader);
+
+        let missing_entries: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .filter(|(name, _)| name != "assets/tex.png")
+            .cloned()
+            .collect();
+        let error = verify_pack(&raw_pack(missing_entries)).unwrap_err();
+        assert!(matches!(
+            error,
+            VerifyError::EntryMissing { ref name } if name == "assets/tex.png"
+        ));
+
+        let mut extra_entries = entries.clone();
+        extra_entries.push(("assets/extra.bin".to_owned(), b"extra".to_vec()));
+        let error = verify_pack(&raw_pack(extra_entries)).unwrap_err();
+        assert!(matches!(
+            error,
+            VerifyError::EntryExtra { ref name } if name == "assets/extra.bin"
+        ));
+
+        let no_manifest: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .filter(|(name, _)| name != COOK_MANIFEST_NAME)
+            .cloned()
+            .collect();
+        assert!(matches!(
+            verify_pack(&raw_pack(no_manifest)),
+            Err(VerifyError::ManifestMissing)
+        ));
+
+        let no_project: Vec<(String, Vec<u8>)> = entries
+            .iter()
+            .filter(|(name, _)| name != COOK_PROJECT_MANIFEST)
+            .cloned()
+            .collect();
+        assert!(matches!(
+            verify_pack(&raw_pack(no_project)),
+            Err(VerifyError::ProjectMissing)
+        ));
+
+        let json_project = pack_with_replaced_entry(
+            &entries,
+            COOK_PROJECT_MANIFEST,
+            br#"{"format":"3tone.editor.project"}"#.to_vec(),
+        );
+        let error = verify_pack(&json_project).unwrap_err();
+        assert!(matches!(
+            error,
+            VerifyError::Project(CookError::ProjectJsonRejected { .. })
+        ));
+        assert!(error.to_string().contains("JSON"));
+
+        let json_manifest = pack_with_replaced_entry(
+            &entries,
+            COOK_MANIFEST_NAME,
+            br#"{"format":"3tone.cook.manifest"}"#.to_vec(),
+        );
+        let error = verify_pack(&json_manifest).unwrap_err();
+        assert!(matches!(error, VerifyError::ManifestInvalid { .. }));
+        assert!(error.to_string().contains("JSON"));
+    }
+
+    fn verify_with_manifest(entries: &[(String, Vec<u8>)], manifest: Vec<u8>) -> VerifyError {
+        verify_pack(&pack_with_replaced_entry(
+            entries,
+            COOK_MANIFEST_NAME,
+            manifest,
+        ))
+        .unwrap_err()
+    }
+
+    #[test]
+    fn verify_reports_manifest_content_mismatches() {
+        let project = TempDir::new("verify-manifest-content");
+        cook_project_fixture(project.path());
+        let (bytes, _) = cook_project_to_bytes(project.path()).unwrap();
+        let reader = PackReader::from_bytes(&bytes).unwrap();
+        let entries = reader_entries(&reader);
+        let manifest_bytes = reader.read_blob(COOK_MANIFEST_NAME).unwrap().to_vec();
+
+        let forged_hash = forge_manifest_entry(&manifest_bytes, "assets/sub/data.bin", |object| {
+            object.insert(
+                "hash".to_owned(),
+                OgonValue::String("0000000000000000".to_owned()),
+            );
+        });
+        let error = verify_with_manifest(&entries, forged_hash);
+        assert!(matches!(
+            error,
+            VerifyError::HashMismatch { ref name, .. } if name == "assets/sub/data.bin"
+        ));
+
+        let forged_size = forge_manifest_entry(&manifest_bytes, "assets/sub/data.bin", |object| {
+            object.insert("size".to_owned(), OgonValue::Int(99));
+            object.insert("stored_size".to_owned(), OgonValue::Int(99));
+        });
+        let error = verify_with_manifest(&entries, forged_size);
+        assert!(matches!(
+            error,
+            VerifyError::SizeMismatch { ref name, manifest: 99, .. }
+                if name == "assets/sub/data.bin"
+        ));
+
+        let forged_compressed =
+            forge_manifest_entry(&manifest_bytes, "assets/sub/data.bin", |object| {
+                object.insert("compressed".to_owned(), OgonValue::Bool(true));
+                object.insert("stored_size".to_owned(), OgonValue::Int(1));
+            });
+        let error = verify_with_manifest(&entries, forged_compressed);
+        assert!(matches!(
+            error,
+            VerifyError::CompressionMismatch { ref name, manifest: true, actual: false }
+                if name == "assets/sub/data.bin"
+        ));
+    }
+
+    #[test]
+    fn verify_reports_manifest_counter_and_project_mismatches() {
+        let project = TempDir::new("verify-manifest-counters");
+        cook_project_fixture(project.path());
+        let (bytes, _) = cook_project_to_bytes(project.path()).unwrap();
+        let reader = PackReader::from_bytes(&bytes).unwrap();
+        let entries = reader_entries(&reader);
+        let manifest_bytes = reader.read_blob(COOK_MANIFEST_NAME).unwrap().to_vec();
+
+        let forged_count = forge_manifest_document(&manifest_bytes, |document| {
+            let node = manifest_node_for_test(document);
+            node.attributes
+                .insert("entry_count".to_owned(), OgonValue::Int(99));
+        });
+        let error = verify_with_manifest(&entries, forged_count);
+        assert!(matches!(
+            error,
+            VerifyError::CountMismatch {
+                field: "entry_count",
+                manifest: 99,
+                ..
+            }
+        ));
+
+        let forged_total = forge_manifest_document(&manifest_bytes, |document| {
+            let node = manifest_node_for_test(document);
+            node.attributes
+                .insert("total_bytes".to_owned(), OgonValue::Int(1));
+        });
+        let error = verify_with_manifest(&entries, forged_total);
+        assert!(matches!(
+            error,
+            VerifyError::CountMismatch {
+                field: "total_bytes",
+                manifest: 1,
+                ..
+            }
+        ));
+
+        let forged_project_id = forge_manifest_document(&manifest_bytes, |document| {
+            let node = manifest_node_for_test(document);
+            node.attributes.insert(
+                "project_id".to_owned(),
+                OgonValue::String("other".to_owned()),
+            );
+        });
+        let error = verify_with_manifest(&entries, forged_project_id);
+        assert!(matches!(
+            error,
+            VerifyError::ProjectIdMismatch { ref manifest, ref project }
+                if manifest == "other" && project == "project"
+        ));
+    }
+
+    #[test]
+    fn verify_reports_manifest_schema_and_path_errors() {
+        let project = TempDir::new("verify-manifest-schema");
+        cook_project_fixture(project.path());
+        let (bytes, _) = cook_project_to_bytes(project.path()).unwrap();
+        let reader = PackReader::from_bytes(&bytes).unwrap();
+        let entries = reader_entries(&reader);
+        let manifest_bytes = reader.read_blob(COOK_MANIFEST_NAME).unwrap().to_vec();
+
+        let forged_schema = forge_manifest_document(&manifest_bytes, |document| {
+            document
+                .metadata
+                .custom
+                .insert("schema".to_owned(), "2".to_owned());
+        });
+        let error = verify_with_manifest(&entries, forged_schema);
+        assert!(matches!(error, VerifyError::ManifestInvalid { .. }));
+
+        let forbidden_name = forge_manifest_document(&manifest_bytes, |document| {
+            let node = manifest_node_for_test(document);
+            let Some(OgonValue::Array(entries)) = node.attributes.get_mut("entries") else {
+                panic!("entries array");
+            };
+            let Some(OgonValue::Object(first)) = entries.first_mut() else {
+                panic!("first entry");
+            };
+            first.insert(
+                "path".to_owned(),
+                OgonValue::String("../escape.bin".to_owned()),
+            );
+        });
+        let error = verify_with_manifest(&entries, forbidden_name);
+        assert!(matches!(error, VerifyError::ManifestInvalid { .. }));
+    }
+
+    #[test]
+    fn verify_reports_compression_and_stored_size_mismatches() {
+        let project = TempDir::new("verify-compression-mismatch");
+        compression_project_fixture(project.path());
+        let (auto_bytes, _) = cook_project_to_bytes_with_options(
+            project.path(),
+            &cook_options(CookCompression::Auto),
+        )
+        .unwrap();
+        let auto_reader = PackReader::from_bytes(&auto_bytes).unwrap();
+        let raw_entries = reader_entries(&auto_reader);
+        let error = verify_pack(&raw_pack(raw_entries)).unwrap_err();
+        assert!(matches!(
+            error,
+            VerifyError::CompressionMismatch { ref name, manifest: true, actual: false }
+                if name == "assets/repeat.bin"
+        ));
+
+        let manifest_bytes = auto_reader.read_blob(COOK_MANIFEST_NAME).unwrap();
+        let original_stored = auto_reader
+            .stored_size("assets/repeat.bin")
+            .expect("repeat stored size");
+        assert!(original_stored > 1);
+        let forged_stored = forge_manifest_entry(manifest_bytes, "assets/repeat.bin", |object| {
+            object.insert(
+                "stored_size".to_owned(),
+                OgonValue::Int(i64::try_from(original_stored - 1).unwrap()),
+            );
+        });
+        let pack = rebuild_preserving_compression(&auto_reader, COOK_MANIFEST_NAME, forged_stored);
+        let error = verify_pack(&pack).unwrap_err();
+        assert!(matches!(
+            error,
+            VerifyError::StoredSizeMismatch { ref name, manifest, .. }
+                if name == "assets/repeat.bin"
+                    && manifest == original_stored - 1
+        ));
+    }
+
+    #[test]
+    fn verify_enforces_limits() {
+        let project = TempDir::new("verify-limits");
+        compression_project_fixture(project.path());
+        let (bytes, report) = cook_project_to_bytes(project.path()).unwrap();
+        let reader = PackReader::from_bytes(&bytes).unwrap();
+        let manifest_len = reader.read_blob(COOK_MANIFEST_NAME).unwrap().len();
+        let project_len = reader.read_blob(COOK_PROJECT_MANIFEST).unwrap().len();
+        let defaults = CookLimits::default();
+
+        let mut limits = defaults.clone();
+        limits.max_files = 2;
+        assert!(matches!(
+            verify_pack_with_limits(&bytes, &limits),
+            Err(VerifyError::LimitExceeded {
+                resource: "файлов",
+                ..
+            })
+        ));
+
+        let mut limits = defaults.clone();
+        limits.max_total_bytes = 8;
+        assert!(matches!(
+            verify_pack_with_limits(&bytes, &limits),
+            Err(VerifyError::LimitExceeded {
+                resource: "суммарный размер",
+                ..
+            })
+        ));
+
+        let mut limits = defaults.clone();
+        limits.max_depth = 1;
+        assert!(matches!(
+            verify_pack_with_limits(&bytes, &limits),
+            Err(VerifyError::LimitExceeded {
+                resource: "глубина пути",
+                ..
+            })
+        ));
+
+        let mut limits = defaults.clone();
+        limits.max_name_bytes = 4;
+        assert!(matches!(
+            verify_pack_with_limits(&bytes, &limits),
+            Err(VerifyError::LimitExceeded {
+                resource: "длина имени",
+                ..
+            })
+        ));
+
+        let mut limits = defaults.clone();
+        limits.max_file_bytes = manifest_len.saturating_sub(1);
+        assert!(matches!(
+            verify_pack_with_limits(&bytes, &limits),
+            Err(VerifyError::LimitExceeded {
+                resource: "размер манифеста",
+                ..
+            })
+        ));
+
+        let limit = manifest_len.max(project_len);
+        assert!(limit < 8_192);
+        let mut limits = defaults;
+        limits.max_file_bytes = limit;
+        assert!(matches!(
+            verify_pack_with_limits(&bytes, &limits),
+            Err(VerifyError::LimitExceeded {
+                resource: "размер файла",
+                ..
+            })
+        ));
+
+        let verified = verify_pack(&bytes).unwrap();
+        assert_eq!(verified.entries_checked, report.files.len());
+        assert_eq!(verified.bytes, report.bytes);
     }
 }

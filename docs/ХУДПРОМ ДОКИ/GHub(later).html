@@ -1,0 +1,847 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ХудПром - Архитектурная документация</title>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid@10.6.1/dist/mermaid.min.js"></script>
+    <script>mermaid.initialize({startOnLoad:true, theme:'dark'});</script>
+    <style>
+        :root {
+            --accent: #9C27B0;
+            --primary: #2a2a3a;
+            --secondary: #3a3a5a;
+            --text: #e0e0e0;
+            --background: #1e1e2e;
+            --card: #2d2d3e;
+            --header-height: 70px;
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background);
+            color: var(--text);
+            line-height: 1.8;
+            padding: 20px;
+            background: linear-gradient(135deg, var(--background) 0%, var(--primary) 100%);
+        }
+        
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding-top: var(--header-height);
+        }
+        
+        .tool-header {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            background: linear-gradient(90deg, var(--primary) 0%, var(--secondary) 100%);
+            padding: 15px 0;
+            z-index: 1000;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border-bottom: 2px solid var(--accent);
+        }
+        
+        .tool-header-content {
+            max-width: 1200px;
+            margin: 0 auto;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0 20px;
+        }
+        
+        .tool-title {
+            color: var(--accent);
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        .tool-title .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        .nav-links {
+            display: flex;
+            gap: 15px;
+            flex-wrap: wrap;
+        }
+        
+        .nav-links a {
+            color: #a0a0c0;
+            text-decoration: none;
+            font-weight: 500;
+            transition: all 0.3s;
+            padding: 5px 10px;
+            border-radius: 5px;
+        }
+        
+        .nav-links a:hover {
+            color: var(--accent);
+            background: rgba(255,255,255,0.1);
+        }
+        
+        .nav-links a.active {
+            background: var(--secondary);
+            color: var(--accent);
+        }
+        
+        h1 {
+            color: var(--accent);
+            font-size: 2.8rem;
+            margin-bottom: 20px;
+            text-shadow: 0 0 10px rgba(100, 181, 246, 0.3);
+        }
+        
+        h2 {
+            color: var(--accent);
+            padding-bottom: 15px;
+            margin: 40px 0 25px;
+            font-size: 2.2rem;
+            display: flex;
+            align-items: center;
+            border-bottom: 1px solid #444;
+        }
+        
+        h2 .emoji {
+            margin-right: 15px;
+            font-size: 1.8rem;
+        }
+        
+        h3 {
+            color: #90caf9;
+            margin: 30px 0 20px;
+            font-size: 1.8rem;
+            display: flex;
+            align-items: center;
+        }
+        
+        h3 .emoji {
+            margin-right: 10px;
+        }
+        
+        h4 {
+            color: #64b5f6;
+            margin: 25px 0 15px;
+            font-size: 1.4rem;
+        }
+        
+        p {
+            margin: 18px 0;
+            line-height: 1.8;
+            font-size: 1.1rem;
+        }
+        
+        ul, ol {
+            padding-left: 30px;
+            margin: 18px 0;
+        }
+        
+        li {
+            margin: 14px 0;
+            position: relative;
+            font-size: 1.1rem;
+        }
+        
+        .code-block {
+            background-color: #1a1a2a;
+            border-left: 4px solid var(--accent);
+            padding: 20px;
+            margin: 25px 0;
+            border-radius: 0 5px 5px 0;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 1rem;
+            white-space: pre-wrap;
+            line-height: 1.6;
+        }
+        
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: 25px;
+            margin: 25px 0;
+        }
+        
+        .card {
+            background-color: var(--card);
+            border-radius: 8px;
+            padding: 25px;
+            border: 1px solid #444;
+            transition: transform 0.3s, box-shadow 0.3s;
+        }
+        
+        .card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.4);
+            border-color: var(--accent);
+        }
+        
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 30px 0;
+            font-size: 1.05rem;
+        }
+        
+        th, td {
+            border: 1px solid #444;
+            padding: 15px;
+            text-align: left;
+        }
+        
+        th {
+            background-color: var(--primary);
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .mermaid {
+            background-color: #1a1a2a;
+            padding: 25px;
+            margin: 30px 0;
+            border-radius: 5px;
+            text-align: center;
+            overflow: auto;
+        }
+        
+        .emoji {
+            font-size: 1.3rem;
+            margin-right: 8px;
+            vertical-align: middle;
+        }
+        
+        .section {
+            background-color: var(--card);
+            border-radius: 10px;
+            padding: 35px;
+            margin: 35px 0;
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            border: 1px solid #444;
+        }
+        
+        .module-structure {
+            background-color: #1a1a2a;
+            padding: 25px;
+            border-radius: 8px;
+            margin: 25px 0;
+            font-family: monospace;
+            line-height: 1.6;
+            overflow-x: auto;
+        }
+        
+        .prompt-box {
+            background: linear-gradient(135deg, #1a1a2a 0%, #2a2a3a 100%);
+            border: 1px solid var(--accent);
+            border-radius: 8px;
+            padding: 25px;
+            margin-top: 40px;
+        }
+        
+        .prompt-box h3 {
+            color: var(--accent);
+            border-bottom: 1px solid #444;
+            padding-bottom: 10px;
+        }
+        
+        footer {
+            text-align: center;
+            padding: 50px 0 30px;
+            color: #a0a0c0;
+            border-top: 1px solid #444;
+            margin-top: 50px;
+            font-size: 1.1rem;
+        }
+        
+        .highlight {
+            color: var(--accent);
+            font-weight: bold;
+        }
+        
+        .package-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(450px, 1fr));
+            gap: 25px;
+        }
+        
+        .hub-card {
+            background: linear-gradient(135deg, var(--card) 0%, var(--primary) 100%);
+            border-radius: 10px;
+            padding: 30px;
+            text-align: center;
+            border: 1px solid var(--accent);
+            transition: all 0.3s;
+        }
+        
+        .hub-card:hover {
+            transform: scale(1.03);
+            box-shadow: 0 0 20px rgba(100, 181, 246, 0.3);
+        }
+        
+        .hub-card h3 {
+            color: var(--accent);
+            margin-top: 15px;
+        }
+        
+        .features-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+            gap: 25px;
+        }
+        
+        @media (max-width: 768px) {
+            .grid, .package-grid, .features-grid {
+                grid-template-columns: 1fr;
+            }
+            
+            .section {
+                padding: 25px;
+            }
+            
+            h1 {
+                font-size: 2.2rem;
+            }
+            
+            h2 {
+                font-size: 1.9rem;
+            }
+            
+            .tool-header-content {
+                flex-direction: column;
+                gap: 15px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="tool-header">
+        <div class="tool-header-content">
+            <div class="tool-title"><span class="emoji">🎨</span> ХудПром ЕКЭ</div>
+            <div class="nav-links">
+                <a href="#overview" class="active">Обзор</a>
+                <a href="#architecture">Архитектура</a>
+                <a href="#hup">Формат HUP</a>
+                <a href="#neuro">Нейро-платформа</a>
+                <a href="#workflow">Рабочие процессы</a>
+                <a href="#integration">Интеграция</a>
+            </div>
+        </div>
+    </div>
+    
+    <div class="container">
+        <h1>ХудПром: Единая Креативная Экосистема</h1>
+        <p>Архитектурная документация для интегрированного пакета креативных инструментов</p>
+        
+        <!-- 1. Обзор экосистемы -->
+        <div class="section" id="overview">
+            <h2><span class="emoji">🌐</span> Обзор экосистемы</h2>
+            
+            <div class="mermaid">
+                graph LR
+                A[СЦЕНАРИСТ] --> B[ЖИВОПИСЕЦ]
+                B --> C[ДЕКОРАТОР]
+                C --> D[АНИМАТОР]
+                D --> E[МОНТАЖЁР]
+                E --> F[ЗВУКАРЬ]
+                F --> G[Рендер-кластер]
+                A --> F
+                B --> E
+                C --> F
+            </div>
+            
+            <h3>📌 Ключевые преимущества</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>🚀 Единая среда разработки</h4>
+                    <ul>
+                        <li>Общий стек: C++17/Qt 6.5</li>
+                        <li>Совместимость между Windows/Linux/macOS</li>
+                        <li>Общие библиотеки и компоненты</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🔄 Сквозные рабочие процессы</h4>
+                    <ul>
+                        <li>Автоматическая передача данных между инструментами</li>
+                        <li>Контекстное переключение между задачами</li>
+                        <li>Единая система управления версиями</li>
+                    </ul>
+                </div>
+                <div class="card">
+                    <h4>🤖 Централизованный ИИ</h4>
+                    <ul>
+                        <li>Общие нейросетевые модели для всех инструментов</li>
+                        <li>Совместное использование вычислительных ресурсов</li>
+                        <li>Кросс-туловые ИИ-ассистенты</li>
+                    </ul>
+                </div>
+            </div>
+            
+            <h3>🎯 Целевые индустрии</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>🎬 Кинопроизводство</h4>
+                    <p>От сценария до финального монтажа в единой среде</p>
+                </div>
+                <div class="card">
+                    <h4>🎮 Разработка игр</h4>
+                    <p>Создание ассетов, анимации и окружения</p>
+                </div>
+                <div class="card">
+                    <h4>📱 Реклама и медиа</h4>
+                    <p>Быстрое создание контента для социальных сетей</p>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 2. Архитектура ядра -->
+        <div class="section" id="architecture">
+            <h2><span class="emoji">🏗️</span> Архитектура ядра</h2>
+            
+            <div class="mermaid">
+                graph TD
+                A[Ядро ХудПром] --> B[Менеджер проектов]
+                A --> C[Ресурсный пул]
+                A --> D[Нейро-движок]
+                A --> E[Система сообщений]
+                A --> F[API шлюз]
+                
+                B --> G[Формат HUP]
+                C --> H[Текстуры, Модели, Аудио]
+                D --> I[Общие модели ИИ]
+                E --> J[Межмодульная коммуникация]
+                F --> K[REST/Qt сигналы]
+            </div>
+            
+            <h3>📂 Структура кода</h3>
+            <div class="module-structure">
+src/
+├── core/                  # Общее ядро
+│   ├── HP_ProjectManager.cpp  # Менеджер проектов
+│   ├── HP_ResourcePool.cpp    # Пул ресурсов
+│   ├── HP_NeuroEngine.cpp     # Нейро-движок
+│   ├── HP_MessageBus.cpp      # Шина сообщений
+│   └── ...
+├── modules/
+│   ├── scenarist/         # СЦЕНАРИСТ
+│   ├── painter/           # ЖИВОПИСЕЦ
+│   ├── decorator/         # ДЕКОРАТОР
+│   ├── animator/          # АНИМАТОР
+│   ├── monter/            # МОНТАЖЁР
+│   └── zvukar/            # ЗВУКАРЬ
+├── common/                # Общие компоненты
+│   ├── widgets/           # Виджеты Qt
+│   ├── utils/             # Утилиты
+│   └── vulkan/            # Рендеринг Vulkan
+└── main.cpp               # Точка входа
+            </div>
+            
+            <h3>🧱 Ключевые компоненты ядра</h3>
+            <div class="code-block">
+// Пример класса менеджера проектов
+class HP_ProjectManager : public QObject {
+    Q_OBJECT
+public:
+    bool loadProject(const QString& path); // Загрузка проекта
+    QVariant getAsset(const QUuid& id);    // Получение ресурса
+    
+signals:
+    void assetUpdated(AssetType type, QUuid id); // Сигнал обновления
+};
+
+// Пример нейро-движка
+class HP_NeuroEngine {
+public:
+    enum Module { TEXT, IMAGE, AUDIO, ANIM };
+    
+    Tensor processRequest(Module module, const Tensor& input) {
+        // Обработка запроса с использованием общего кэша
+        return neuroCache[module]->process(input);
+    }
+    
+private:
+    QMap<Module, QSharedPointer<NeuroProcessor>> neuroCache;
+};
+
+// Шина сообщений
+class HP_MessageBus : public QObject {
+public:
+    static void publish(const QString& channel, const QVariant& data);
+    static void subscribe(const QString& channel, QObject* receiver, const char* method);
+};
+            </div>
+        </div>
+        
+        <!-- 3. Формат HUP -->
+        <div class="section" id="hup">
+            <h2><span class="emoji">💾</span> Формат HUP (ХудПром Unified Project)</h2>
+            
+            <div class="mermaid">
+                graph TD
+                A[project.hup] --> B[manifest.json]
+                A --> C[assets/]
+                A --> D[scenes/]
+                A --> E[3d_models/]
+                A --> F[sound_library/]
+                A --> G[renders/]
+                A --> H[.versions/]
+            </div>
+            
+            <h3>📝 Структура манифеста</h3>
+            <div class="code-block">
+{
+  "version": "1.0",
+  "metadata": {
+    "title": "Название проекта",
+    "author": "Команда проекта",
+    "created": "2025-06-22T10:00:00Z",
+    "modified": "2025-06-22T14:30:00Z",
+    "industry": "film" // film, game, advertising
+  },
+  "dependencies": {
+    "scenarist": "2.1.3",
+    "decorator": "1.8.2"
+  },
+  "assets": [
+    {
+      "id": "char_main",
+      "type": "3d_model",
+      "path": "3d_models/character.glb",
+      "versions": ["v1", "v2"]
+    },
+    {
+      "id": "bg_music",
+      "type": "audio",
+      "path": "sound_library/theme.wav",
+      "duration": 180.5
+    }
+  ],
+  "timelines": {
+    "main": {
+      "start": 0,
+      "end": 3600,
+      "fps": 25
+    }
+  }
+}
+            </div>
+            
+            <h3>🔗 Система управления версиями</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>🔄 Автоматическое версионирование</h4>
+                    <p>Каждое изменение сохраняется как дельта-объект</p>
+                </div>
+                <div class="card">
+                    <h4>🧩 Нелинейная история</h4>
+                    <p>Возможность создания альтернативных веток развития</p>
+                </div>
+                <div class="card">
+                    <h4>🔐 Криптографическая защита</h4>
+                    <p>Цифровая подпись для каждого вклада участника</p>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 4. Нейро-платформа -->
+        <div class="section" id="neuro">
+            <h2><span class="emoji">🤖</span> Нейро-платформа "ХудПром-Кортекс"</h2>
+            
+            <div class="mermaid">
+                graph LR
+                A[Запрос] --> B[API шлюз]
+                B --> C[Диспетчер моделей]
+                C --> D[Текстовая модель]
+                C --> E[Изобразительная модель]
+                C --> F[Аудио модель]
+                C --> G[Анимационная модель]
+                D --> H[Результат]
+                E --> H
+                F --> H
+                G --> H
+            </div>
+            
+            <h3>📊 Архитектура нейро-движка</h3>
+            <div class="module-structure">
+src/
+├── neuro/
+│   ├── CortexAPI.cpp         # Основной API
+│   ├── ModelManager.cpp      # Менеджер моделей
+│   ├── modules/
+│   │   ├── TextProcessor.cpp   # Обработка текста
+│   │   ├── ImageGenerator.cpp  # Генерация изображений
+│   │   ├── AudioSynthesizer.cpp # Синтез аудио
+│   │   └── MotionPredictor.cpp # Предсказание движения
+│   ├── cache/
+│   │   ├── ModelCache.cpp      # Кэш моделей
+│   │   └── InferenceCache.cpp  # Кэш результатов
+│   └── hardware/
+│       ├── GPUAccelerator.cpp  # GPU ускорение
+│       └── NeuralEngine.cpp    # Движок вывода
+            </div>
+            
+            <h3>🧪 Пример использования</h3>
+            <div class="code-block">
+// Создание концепт-арта по описанию сцены
+void generateConceptArt(const SceneDescription& scene) {
+    // Получение нейро-движка из ядра
+    auto* neuro = HPCore::NeuroEngine::instance();
+    
+    // Подготовка запроса
+    NeuroRequest request;
+    request.module = NeuroModule::IMAGE_GEN;
+    request.prompt = scene.description();
+    request.context = scene.visualReferences();
+    
+    // Выполнение запроса
+    NeuroResult result = neuro->processRequest(request);
+    
+    // Сохранение результата
+    if (result.success) {
+        HPCore::ResourcePool::saveAsset(result.data, "concept_art.png");
+    }
+}
+
+// Автоматическая генерация диалогов
+void generateDialog(Character& character, Scene& scene) {
+    NeuroRequest request;
+    request.module = NeuroModule::TEXT_GEN;
+    request.prompt = "Диалог для " + character.name() + " в сцене " + scene.title();
+    request.context = character.personalityTraits();
+    
+    NeuroResult result = neuro->processRequest(request);
+    
+    if (result.success) {
+        character.setDialog(result.text);
+    }
+}
+            </div>
+        </div>
+        
+        <!-- 5. Рабочие процессы -->
+        <div class="section" id="workflow">
+            <h2><span class="emoji">⚙️</span> Типовые рабочие процессы</h2>
+            
+            <h3>🎬 Процесс кинопроизводства</h3>
+            <div class="mermaid">
+sequenceDiagram
+    participant С as СЦЕНАРИСТ
+    participant Ж as ЖИВОПИСЕЦ
+    participant Д as ДЕКОРАТОР
+    participant А as АНИМАТОР
+    participant М as МОНТАЖЁР
+    participant З as ЗВУКАРЬ
+    
+    С->>Ж: Экспорт описания сцены
+    Ж->>Ж: Создание концепт-артов
+    Ж->>Д: Экспорт визуальных референсов
+    Д->>Д: Моделирование локации
+    Д->>А: Экспорт 3D-моделей
+    А->>А: Риггинг и анимация
+    А->>М: Экспорт анимации
+    М->>М: Монтаж сцены
+    М->>З: Экспорт таймлайна
+    З->>З: Создание звукового оформления
+    З->>М: Финальный микс
+</div>
+
+            <h3>🎮 Процесс разработки игр</h3>
+            <div class="mermaid">
+graph LR
+    A[СЦЕНАРИСТ] -->|Сюжет и диалоги| B[ЖИВОПИСЕЦ]
+    B -->|Концепт-арты| C[ДЕКОРАТОР]
+    C -->|3D-модели окружения| D[АНИМАТОР]
+    D -->|Анимация персонажей| E[ЗВУКАРЬ]
+    E -->|Игровые звуки| F[Игровой движок]
+    A --> F
+    C --> F
+    D --> F
+</div>
+
+            <h3>📱 Процесс создания рекламы</h3>
+            <div class="mermaid">
+graph TB
+    A[Креативный бриф] --> B{Инструменты}
+    B --> C[СЦЕНАРИСТ] -->|Сценарий| D[МОНТАЖЁР]
+    B --> E[ЖИВОПИСЕЦ] -->|Графика| D
+    B --> F[ЗВУКАРЬ] -->|Саунддизайн| D
+    D --> G[Финальный ролик]
+</div>
+        </div>
+        
+        <!-- 6. Интеграция -->
+        <div class="section" id="integration">
+            <h2><span class="emoji">🔗</span> Интеграционные сценарии</h2>
+            
+            <div class="mermaid">
+graph LR
+    A[СЦЕНАРИСТ] -->|Экспорт сценария| B[МОНТАЖЁР]
+    B -->|Таймлайн| C[ЗВУКАРЬ]
+    C -->|Аудиодорожки| B
+    D[ЖИВОПИСЕЦ] -->|Концепт-арты| E[ДЕКОРАТОР]
+    E -->|3D сцены| F[АНИМАТОР]
+    F -->|Анимация| B
+    B -->|Рендер| G[Кластер]
+</div>
+
+            <h3>🧩 Пример синхронизации анимации и звука</h3>
+            <div class="code-block">
+// В zvukar.cpp
+void Zvukar::onSpeechProcessed(const AudioAnalysis& analysis) {
+    // Отправка данных аниматору
+    QVariantMap data;
+    data["phonemes"] = analysis.phonemes;
+    data["timings"] = analysis.timings;
+    
+    HP_MessageBus::publish("animation/lip_sync", data);
+}
+
+// В animator.cpp
+void Animator::setupConnections() {
+    HP_MessageBus::subscribe("animation/lip_sync", this, 
+        SLOT(handleLipSyncData(QVariantMap)));
+}
+
+void Animator::handleLipSyncData(const QVariantMap& data) {
+    // Применение данных к персонажу
+    auto phonemes = data["phonemes"].toStringList();
+    auto timings = data["timings"].toList();
+    
+    character.applyLipSync(phonemes, timings);
+}
+</div>
+
+            <h3>🔄 Поддерживаемые платформы</h3>
+            <table>
+                <tr>
+                    <th>Платформа</th>
+                    <th>Статус</th>
+                    <th>Особенности</th>
+                </tr>
+                <tr>
+                    <td>Windows 10/11</td>
+                    <td>✅ Полная поддержка</td>
+                    <td>DirectX 12, NVENC</td>
+                </tr>
+                <tr>
+                    <td>Linux (Ubuntu, Fedora)</td>
+                    <td>✅ Полная поддержка</td>
+                    <td>Vulkan, OpenCL</td>
+                </tr>
+                <tr>
+                    <td>macOS (Intel/Apple Silicon)</td>
+                    <td>🟡 Частичная поддержка</td>
+                    <td>Metal, CoreML</td>
+                </tr>
+                <tr>
+                    <td>Рендер-кластер (Linux)</td>
+                    <td>✅ Полная поддержка</td>
+                    <td>MPI, Kubernetes</td>
+                </tr>
+            </table>
+        </div>
+        
+        <div class="prompt-box">
+            <h3>📅 План внедрения</h3>
+            <ol>
+                <li><strong>Этап 1 (1-2 месяц):</strong> Разработка ядра HP_Core с базовой интеграцией</li>
+                <li><strong>Этап 2 (3-4 месяц):</strong> Пилотное внедрение в СЦЕНАРИСТ-МОНТАЖЁР-ЗВУКАРЬ</li>
+                <li><strong>Этап 3 (5-6 месяц):</strong> Интеграция нейро-платформы и HUP формата</li>
+                <li><strong>Этап 4 (7-8 месяц):</strong> Полная интеграция всех инструментов</li>
+                <li><strong>Этап 5 (9-10 месяц):</strong> Тестирование и оптимизация</li>
+                <li><strong>Этап 6 (11 месяц):</strong> Публичный релиз экосистемы</li>
+            </ol>
+            
+            <h3>📊 Ожидаемые результаты</h3>
+            <div class="grid">
+                <div class="card">
+                    <h4>⏱️ Эффективность</h4>
+                    <p>Сокращение времени производства на 35-40%</p>
+                </div>
+                <div class="card">
+                    <h4>💾 Ресурсы</h4>
+                    <p>Уменьшение использования памяти на 25%</p>
+                </div>
+                <div class="card">
+                    <h4>🤝 Коллаборация</h4>
+                    <p>Ускорение командной работы в 2 раза</p>
+                </div>
+            </div>
+        </div>
+        
+        <div class="prompt-box">
+            <h3>🧠 Промпт для LLM-разработчика</h3>
+            <p>Разработай интегрированную экосистему креативных инструментов со следующими характеристиками:</p>
+            <ul>
+                <li>Единое ядро на C++17/Qt 6 с модульной архитектурой</li>
+                <li>Поддержка сквозных рабочих процессов для кино, игр и рекламы</li>
+                <li>Унифицированный формат проектов (HUP) с криптографической защитой</li>
+                <li>Централизованная нейро-платформа для всех инструментов</li>
+                <li>Реал-тайм коллаборация с Operational Transform для медиа</li>
+            </ul>
+            <p>Архитектура системы должна включать:</p>
+            <div class="module-structure">
+src/
+├── core/                  # Общее ядро
+│   ├── HP_ProjectManager.cpp  # Управление проектами
+│   ├── HP_ResourcePool.cpp    # Пул ресурсов
+│   ├── HP_NeuroEngine.cpp     # Нейро-движок
+│   ├── HP_MessageBus.cpp      # Шина сообщений
+│   └── ...
+├── modules/
+│   ├── scenarist/         # СЦЕНАРИСТ
+│   │   ├── ScriptEditor.cpp
+│   │   ├── AnalysisEngine.cpp
+│   │   └── ...
+│   ├── painter/           # ЖИВОПИСЕЦ
+│   │   ├── CanvasEngine.cpp
+│   │   ├── BrushSystem.cpp
+│   │   └── ...
+│   ├── decorator/         # ДЕКОРАТОР
+│   │   ├── ModelingCore.cpp
+│   │   ├── RenderEngine.cpp
+│   │   └── ...
+│   ├── animator/          # АНИМАТОР
+│   │   ├── RiggingSystem.cpp
+│   │   ├── MotionEngine.cpp
+│   │   └── ...
+│   ├── monter/            # МОНТАЖЁР
+│   │   ├── TimelineEngine.cpp
+│   │   ├── VideoProcessor.cpp
+│   │   └── ...
+│   └── zvukar/            # ЗВУКАРЬ
+│       ├── AudioEngine.cpp
+│       ├── MixerCore.cpp
+│       └── ...
+├── common/                # Общие компоненты
+│   ├── widgets/           # Виджеты Qt
+│   ├── utils/             # Утилиты
+│   └── vulkan/            # Рендеринг Vulkan
+└── main.cpp               # Точка входа
+            </div>
+            <p>Требования к реализации:</p>
+            <ol>
+                <li>Реализовать межмодульную коммуникацию через Qt сигналы/слоты</li>
+                <li>Обеспечить поддержку Windows/Linux/macOS с единой кодовой базой</li>
+                <li>Разработать систему дельта-компрессии для бинарных ресурсов</li>
+                <li>Интегрировать Vulkan-based рендерер для всех визуальных компонентов</li>
+                <li>Создать API для нейро-модулей с единым кэшем моделей</li>
+                <li>Реализовать CRDT для конфликт-фри коллаборации</li>
+                <li>Обеспечить производительность рендеринга 60 FPS при 4K разрешении</li>
+            </ol>
+        </div>
+        
+        <footer>
+            <p>ХудПром - Единая Креативная Экосистема: Техническая документация, версия 1.0</p>
+            <p>© 2025 ХудПром. Все права защищены.</p>
+        </footer>

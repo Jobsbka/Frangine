@@ -1,0 +1,1104 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>СЦЕНАРИСТ - ХудПром</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        /* ===== ДИЗАЙН-СИСТЕМА СЦЕНАРИСТА ===== */
+        :root {
+            /* Основные цвета */
+            --background-primary: #1e1e2e;
+            --background-secondary: #252526;
+            --background-tertiary: #2d2d3e;
+            --background-card: #2d2d3e;
+            
+            --text-primary: #e0e0e0;
+            --text-secondary: #a0a0c0;
+            --text-accent: #64b5f6;
+            
+            --border-primary: #3a3a3a;
+            --border-secondary: #444;
+            
+            /* Акцентные цвета */
+            --accent-scenarist: #4CAF50;
+            --accent-painter: #FF9800;
+            --accent-monter: #2196F3;
+            --accent-zvukar: #9C27B0;
+            --accent-animator: #00BCD4;
+            --accent-decorator: #795548;
+            
+            /* Состояния */
+            --state-success: #4CAF50;
+            --state-warning: #FF9800;
+            --state-error: #F44336;
+            --state-info: #2196F3;
+
+            /* Размеры */
+            --border-radius: 4px;
+            --spacing-xs: 4px;
+            --spacing-sm: 8px;
+            --spacing-md: 16px;
+            --spacing-lg: 24px;
+            --spacing-xl: 32px;
+            
+            /* Тени */
+            --shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.3);
+            --shadow-md: 0 4px 8px rgba(0, 0, 0, 0.4);
+            --shadow-lg: 0 8px 16px rgba(0, 0, 0, 0.5);
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background-primary);
+            color: var(--text-primary);
+            line-height: 1.6;
+            height: 100vh;
+            overflow: hidden;
+        }
+        
+        /* ===== ОСНОВНОЙ ИНТЕРФЕЙС ПРИЛОЖЕНИЯ ===== */
+        .app-container {
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+        }
+        
+        /* Шапка приложения */
+        .app-header {
+            background: linear-gradient(135deg, var(--background-secondary) 0%, var(--background-tertiary) 100%);
+            padding: var(--spacing-sm) var(--spacing-md);
+            border-bottom: 2px solid var(--accent-scenarist);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            height: 50px;
+        }
+        
+        .app-logo {
+            display: flex;
+            align-items: center;
+            gap: var(--spacing-sm);
+        }
+        
+        .app-logo-icon {
+            color: var(--accent-scenarist);
+            font-size: 1.5rem;
+        }
+        
+        .app-title {
+            font-weight: 600;
+            font-size: 1.2rem;
+        }
+        
+        .app-actions {
+            display: flex;
+            gap: var(--spacing-sm);
+        }
+        
+        /* Главное меню */
+        .app-menu {
+            background-color: var(--background-secondary);
+            padding: var(--spacing-xs) var(--spacing-md);
+            border-bottom: 1px solid var(--border-primary);
+            height: 40px;
+        }
+        
+        .menu-items {
+            display: flex;
+            gap: var(--spacing-lg);
+            height: 100%;
+        }
+        
+        .menu-item {
+            display: flex;
+            align-items: center;
+            padding: 0 var(--spacing-sm);
+            cursor: pointer;
+            color: var(--text-secondary);
+            transition: all 0.3s;
+            position: relative;
+        }
+        
+        .menu-item:hover {
+            color: var(--text-primary);
+        }
+        
+        .menu-item.active {
+            color: var(--accent-scenarist);
+        }
+        
+        .menu-item.active::after {
+            content: '';
+            position: absolute;
+            bottom: -11px;
+            left: 0;
+            width: 100%;
+            height: 2px;
+            background-color: var(--accent-scenarist);
+        }
+        
+        /* Основное содержимое */
+        .app-content {
+            display: flex;
+            flex: 1;
+            overflow: hidden;
+        }
+        
+        /* Левая панель */
+        .left-panel {
+            width: 280px;
+            background-color: var(--background-secondary);
+            border-right: 1px solid var(--border-primary);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        
+        .panel-header {
+            padding: var(--spacing-sm) var(--spacing-md);
+            border-bottom: 1px solid var(--border-primary);
+            font-weight: 500;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .panel-content {
+            flex: 1;
+            overflow-y: auto;
+            padding: var(--spacing-md);
+        }
+        
+        .project-list {
+            display: flex;
+            flex-direction: column;
+            gap: var(--spacing-sm);
+        }
+        
+        .project-item {
+            padding: var(--spacing-sm);
+            border-radius: var(--border-radius);
+            background-color: var(--background-tertiary);
+            cursor: pointer;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            gap: var(--spacing-sm);
+        }
+        
+        .project-item:hover {
+            background-color: #3a3a5a;
+        }
+        
+        .project-item.active {
+            background-color: var(--accent-scenarist);
+            color: white;
+        }
+        
+        .element-list {
+            display: flex;
+            flex-direction: column;
+            gap: var(--spacing-sm);
+        }
+        
+        .element-category {
+            margin-top: var(--spacing-md);
+            font-size: 0.9rem;
+            color: var(--text-secondary);
+            text-transform: uppercase;
+        }
+        
+        .element-item {
+            padding: var(--spacing-sm);
+            border-radius: var(--border-radius);
+            background-color: var(--background-tertiary);
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: var(--spacing-sm);
+            transition: all 0.2s;
+        }
+        
+        .element-item:hover {
+            background-color: #3a3a5a;
+        }
+        
+        .element-icon {
+            width: 20px;
+            height: 20px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.8rem;
+        }
+        
+        .character-icon {
+            background-color: rgba(76, 175, 80, 0.2);
+            color: var(--accent-scenarist);
+        }
+        
+        .location-icon {
+            background-color: rgba(33, 150, 243, 0.2);
+            color: var(--accent-monter);
+        }
+        
+        .organization-icon {
+            background-color: rgba(156, 39, 176, 0.2);
+            color: var(--accent-zvukar);
+        }
+        
+        .artifact-icon {
+            background-color: rgba(255, 152, 0, 0.2);
+            color: var(--accent-painter);
+        }
+        
+        /* Центральная область */
+        .center-area {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        
+        .editor-tabs {
+            background-color: var(--background-secondary);
+            border-bottom: 1px solid var(--border-primary);
+            display: flex;
+            padding: 0 var(--spacing-sm);
+        }
+        
+        .editor-tab {
+            padding: var(--spacing-sm) var(--spacing-md);
+            cursor: pointer;
+            position: relative;
+            color: var(--text-secondary);
+        }
+        
+        .editor-tab.active {
+            color: var(--text-primary);
+            background-color: var(--background-tertiary);
+        }
+        
+        .editor-tab.active::after {
+            content: '';
+            position: absolute;
+            bottom: -1px;
+            left: 0;
+            width: 100%;
+            height: 2px;
+            background-color: var(--accent-scenarist);
+        }
+        
+        .editor-container {
+            flex: 1;
+            overflow: hidden;
+            position: relative;
+        }
+        
+        .editor-wrapper {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            padding: var(--spacing-md);
+            overflow: auto;
+        }
+        
+        #script-editor {
+            width: 100%;
+            height: 100%;
+            background-color: var(--background-tertiary);
+            color: var(--text-primary);
+            border: 1px solid var(--border-primary);
+            border-radius: var(--border-radius);
+            padding: var(--spacing-md);
+            font-family: 'Courier New', monospace;
+            font-size: 1rem;
+            line-height: 1.6;
+            resize: none;
+            outline: none;
+            transition: border-color 0.3s;
+        }
+        
+        #script-editor:focus {
+            border-color: var(--accent-scenarist);
+        }
+        
+        .visualization-container {
+            display: none;
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            padding: var(--spacing-md);
+        }
+        
+        .visualization-container.active {
+            display: block;
+        }
+        
+        .graph-container {
+            background-color: var(--background-tertiary);
+            border: 1px solid var(--border-primary);
+            border-radius: var(--border-radius);
+            width: 100%;
+            height: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+        }
+        
+        .graph-placeholder {
+            text-align: center;
+            color: var(--text-secondary);
+        }
+        
+        /* Правая панель */
+        .right-panel {
+            width: 320px;
+            background-color: var(--background-secondary);
+            border-left: 1px solid var(--border-primary);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        
+        .element-details {
+            padding: var(--spacing-md);
+        }
+        
+        .element-header {
+            display: flex;
+            align-items: center;
+            gap: var(--spacing-sm);
+            margin-bottom: var(--spacing-md);
+        }
+        
+        .element-avatar {
+            width: 60px;
+            height: 60px;
+            border-radius: 50%;
+            background-color: var(--background-tertiary);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1.5rem;
+        }
+        
+        .character-avatar {
+            background-color: rgba(76, 175, 80, 0.1);
+            color: var(--accent-scenarist);
+        }
+        
+        .element-info {
+            flex: 1;
+        }
+        
+        .element-title {
+            font-size: 1.2rem;
+            font-weight: 500;
+            margin-bottom: var(--spacing-xs);
+        }
+        
+        .element-type {
+            font-size: 0.9rem;
+            color: var(--text-secondary);
+        }
+        
+        .element-properties {
+            margin-top: var(--spacing-md);
+        }
+        
+        .property-group {
+            margin-bottom: var(--spacing-md);
+        }
+        
+        .property-title {
+            font-size: 0.9rem;
+            color: var(--text-secondary);
+            margin-bottom: var(--spacing-xs);
+        }
+        
+        .property-value {
+            background-color: var(--background-tertiary);
+            border: 1px solid var(--border-primary);
+            border-radius: var(--border-radius);
+            padding: var(--spacing-sm);
+            min-height: 40px;
+        }
+        
+        .relations-list {
+            display: flex;
+            flex-direction: column;
+            gap: var(--spacing-sm);
+            margin-top: var(--spacing-sm);
+        }
+        
+        .relation-item {
+            display: flex;
+            align-items: center;
+            gap: var(--spacing-sm);
+            padding: var(--spacing-sm);
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+        }
+        
+        .relation-avatar {
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            background-color: var(--background-secondary);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.8rem;
+        }
+        
+        /* Статус бар */
+        .status-bar {
+            background-color: var(--background-secondary);
+            border-top: 1px solid var(--border-primary);
+            padding: var(--spacing-xs) var(--spacing-md);
+            height: 30px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 0.9rem;
+        }
+        
+        .status-item {
+            display: flex;
+            align-items: center;
+            gap: var(--spacing-sm);
+        }
+        
+        /* Кнопки */
+        .btn {
+            padding: 6px 12px;
+            border-radius: var(--border-radius);
+            border: none;
+            font-weight: 500;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: var(--spacing-xs);
+            transition: all 0.2s;
+        }
+        
+        .btn-primary {
+            background-color: var(--accent-scenarist);
+            color: white;
+        }
+        
+        .btn-primary:hover {
+            background-color: #3d8b40;
+        }
+        
+        .btn-secondary {
+            background-color: var(--background-tertiary);
+            color: var(--text-primary);
+            border: 1px solid var(--border-primary);
+        }
+        
+        .btn-secondary:hover {
+            background-color: #3a3a5a;
+        }
+        
+        .btn-icon {
+            padding: 6px;
+            border-radius: var(--border-radius);
+            background: transparent;
+            border: none;
+            color: var(--text-secondary);
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        
+        .btn-icon:hover {
+            color: var(--text-primary);
+            background-color: rgba(255, 255, 255, 0.1);
+        }
+        
+        /* Вспомогательные классы */
+        .hidden {
+            display: none !important;
+        }
+        
+        .mt-sm { margin-top: var(--spacing-sm); }
+        .mt-md { margin-top: var(--spacing-md); }
+        .mt-lg { margin-top: var(--spacing-lg); }
+        
+        .flex { display: flex; }
+        .flex-col { flex-direction: column; }
+        .items-center { align-items: center; }
+        .justify-between { justify-content: space-between; }
+        .gap-sm { gap: var(--spacing-sm); }
+        .gap-md { gap: var(--spacing-md); }
+        .w-full { width: 100%; }
+    </style>
+</head>
+<body>
+    <!-- Основной контейнер приложения -->
+    <div class="app-container">
+        <!-- Шапка приложения -->
+        <header class="app-header">
+            <div class="app-logo">
+                <i class="fas fa-scroll app-logo-icon"></i>
+                <div class="app-title">СЦЕНАРИСТ</div>
+            </div>
+            <div class="app-actions">
+                <button class="btn btn-icon" title="Сохранить">
+                    <i class="fas fa-save"></i>
+                </button>
+                <button class="btn btn-icon" title="Экспорт">
+                    <i class="fas fa-file-export"></i>
+                </button>
+                <button class="btn btn-icon" title="Настройки">
+                    <i class="fas fa-cog"></i>
+                </button>
+            </div>
+        </header>
+        
+        <!-- Главное меню -->
+        <nav class="app-menu">
+            <div class="menu-items">
+                <div class="menu-item active">Файл</div>
+                <div class="menu-item">Правка</div>
+                <div class="menu-item">Вид</div>
+                <div class="menu-item">Элементы</div>
+                <div class="menu-item">Визуализация</div>
+                <div class="menu-item">Экспорт</div>
+                <div class="menu-item">Справка</div>
+            </div>
+        </nav>
+        
+        <!-- Основное содержимое -->
+        <div class="app-content">
+            <!-- Левая панель (Проекты и элементы) -->
+            <div class="left-panel">
+                <div class="panel-header">
+                    <span>Проекты</span>
+                    <button class="btn btn-icon">
+                        <i class="fas fa-plus"></i>
+                    </button>
+                </div>
+                <div class="panel-content">
+                    <div class="project-list">
+                        <div class="project-item active">
+                            <i class="fas fa-book"></i>
+                            <span>Мой первый сценарий</span>
+                        </div>
+                        <div class="project-item">
+                            <i class="fas fa-book"></i>
+                            <span>Фэнтези роман</span>
+                        </div>
+                        <div class="project-item">
+                            <i class="fas fa-book"></i>
+                            <span>Короткометражный фильм</span>
+                        </div>
+                    </div>
+                    
+                    <div class="element-category mt-lg">Персонажи</div>
+                    <div class="element-list">
+                        <div class="element-item">
+                            <div class="element-icon character-icon">
+                                <i class="fas fa-user"></i>
+                            </div>
+                            <span>Иван Петров</span>
+                        </div>
+                        <div class="element-item">
+                            <div class="element-icon character-icon">
+                                <i class="fas fa-user"></i>
+                            </div>
+                            <span>Мария Сидорова</span>
+                        </div>
+                        <div class="element-item">
+                            <div class="element-icon character-icon">
+                                <i class="fas fa-user"></i>
+                            </div>
+                            <span>Алексей Иванов</span>
+                        </div>
+                    </div>
+                    
+                    <div class="element-category mt-md">Локации</div>
+                    <div class="element-list">
+                        <div class="element-item">
+                            <div class="element-icon location-icon">
+                                <i class="fas fa-map-marker-alt"></i>
+                            </div>
+                            <span>Городской парк</span>
+                        </div>
+                        <div class="element-item">
+                            <div class="element-icon location-icon">
+                                <i class="fas fa-map-marker-alt"></i>
+                            </div>
+                            <span>Офисное здание</span>
+                        </div>
+                    </div>
+                    
+                    <div class="element-category mt-md">Организации</div>
+                    <div class="element-list">
+                        <div class="element-item">
+                            <div class="element-icon organization-icon">
+                                <i class="fas fa-building"></i>
+                            </div>
+                            <span>Корпорация "Альфа"</span>
+                        </div>
+                    </div>
+                    
+                    <div class="element-category mt-md">Артефакты</div>
+                    <div class="element-list">
+                        <div class="element-item">
+                            <div class="element-icon artifact-icon">
+                                <i class="fas fa-gem"></i>
+                            </div>
+                            <span>Старинное кольцо</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Центральная область (Редактор и визуализация) -->
+            <div class="center-area">
+                <div class="editor-tabs">
+                    <div class="editor-tab active" data-tab="editor">Редактор</div>
+                    <div class="editor-tab" data-tab="world-graph">World Graph</div>
+                    <div class="editor-tab" data-tab="character-web">Character Web</div>
+                    <div class="editor-tab" data-tab="timeline">Chrono Map</div>
+                </div>
+                
+                <div class="editor-container">
+                    <div class="editor-wrapper">
+                        <textarea id="script-editor" placeholder="Начните писать сценарий...">ИНТ. КВАРТИРА ИВАНА - ДЕНЬ
+
+ИВАН
+(нервно)
+Мария, я должен тебе кое-что сказать...
+
+Мария откладывает книгу и смотрит на него. В ее глазах - смесь любопытства и тревоги.
+
+МАРИЯ
+Говори, Иван. Что случилось?
+
+ИВАН
+Это сложно объяснить... Я нашел кое-что в парке.
+
+Он достает из кармана СТАРИННОЕ КОЛЬЦО. Мария вглядывается в него.
+
+МАРИЯ
+Боже мой! Это же кольцо дедушки! Откуда оно у тебя?</textarea>
+                    </div>
+                    
+                    <div class="visualization-container" id="world-graph">
+                        <div class="graph-container">
+                            <div class="graph-placeholder">
+                                <i class="fas fa-project-diagram" style="font-size: 3rem; margin-bottom: var(--spacing-md);"></i>
+                                <h3>World Graph</h3>
+                                <p>Визуализация связей между элементами мира</p>
+                                <button class="btn btn-primary mt-md">Сгенерировать граф</button>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="visualization-container" id="character-web">
+                        <div class="graph-container">
+                            <div class="graph-placeholder">
+                                <i class="fas fa-users" style="font-size: 3rem; margin-bottom: var(--spacing-md);"></i>
+                                <h3>Character Web</h3>
+                                <p>Диаграмма отношений между персонажами</p>
+                                <button class="btn btn-primary mt-md">Сгенерировать диаграмму</button>
+                            </div>
+                        </div>
+                    </div>
+                    
+                    <div class="visualization-container" id="timeline">
+                        <div class="graph-container">
+                            <div class="graph-placeholder">
+                                <i class="fas fa-timeline" style="font-size: 3rem; margin-bottom: var(--spacing-md);"></i>
+                                <h3>Chrono Map</h3>
+                                <p>Таймлайн сцен и событий</p>
+                                <button class="btn btn-primary mt-md">Сгенерировать таймлайн</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Правая панель (Детали элемента) -->
+            <div class="right-panel">
+                <div class="panel-header justify-between">
+                    <span>Детали элемента</span>
+                    <div class="flex gap-sm">
+                        <button class="btn btn-icon">
+                            <i class="fas fa-edit"></i>
+                        </button>
+                        <button class="btn btn-icon">
+                            <i class="fas fa-link"></i>
+                        </button>
+                    </div>
+                </div>
+                <div class="panel-content">
+                    <div class="element-details">
+                        <div class="element-header">
+                            <div class="element-avatar character-avatar">
+                                <i class="fas fa-user"></i>
+                            </div>
+                            <div class="element-info">
+                                <div class="element-title">Иван Петров</div>
+                                <div class="element-type">Персонаж</div>
+                            </div>
+                        </div>
+                        
+                        <div class="property-group">
+                            <div class="property-title">Описание</div>
+                            <div class="property-value">
+                                Главный герой. 35 лет. Программист. Ищет смысл жизни.
+                            </div>
+                        </div>
+                        
+                        <div class="property-group">
+                            <div class="property-title">Характер</div>
+                            <div class="property-value">
+                                Интроверт, аналитик, склонен к самоанализу, честный.
+                            </div>
+                        </div>
+                        
+                        <div class="property-group">
+                            <div class="property-title">Связи</div>
+                            <div class="relations-list">
+                                <div class="relation-item">
+                                    <div class="relation-avatar character-avatar">
+                                        <i class="fas fa-user"></i>
+                                    </div>
+                                    <span>Мария Сидорова</span>
+                                </div>
+                                <div class="relation-item">
+                                    <div class="relation-avatar location-icon">
+                                        <i class="fas fa-map-marker-alt"></i>
+                                    </div>
+                                    <span>Городской парк</span>
+                                </div>
+                                <div class="relation-item">
+                                    <div class="relation-avatar artifact-icon">
+                                        <i class="fas fa-gem"></i>
+                                    </div>
+                                    <span>Старинное кольцо</span>
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <div class="property-group">
+                            <div class="property-title">Появляется в сценах</div>
+                            <div class="property-value">
+                                Сцена 1, Сцена 3, Сцена 5, Сцена 7
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- Статус бар -->
+        <footer class="status-bar">
+            <div class="status-item">
+                <i class="fas fa-code-branch"></i>
+                <span>main*</span>
+            </div>
+            <div class="status-item">
+                <i class="fas fa-file"></i>
+                <span>Fountain</span>
+            </div>
+            <div class="status-item">
+                <i class="fas fa-sync-alt"></i>
+                <span>Сохранено 12:45:23</span>
+            </div>
+        </footer>
+    </div>
+
+    <script>
+        // Переключение вкладок редактора
+        document.querySelectorAll('.editor-tab').forEach(tab => {
+            tab.addEventListener('click', function() {
+                // Убираем активный класс у всех вкладок
+                document.querySelectorAll('.editor-tab').forEach(t => {
+                    t.classList.remove('active');
+                });
+                
+                // Добавляем активный класс текущей вкладке
+                this.classList.add('active');
+                
+                // Скрываем все контейнеры визуализации
+                document.querySelectorAll('.visualization-container').forEach(container => {
+                    container.classList.remove('active');
+                });
+                
+                // Показываем соответствующий контейнер
+                const tabId = this.getAttribute('data-tab');
+                if (tabId === 'editor') {
+                    document.querySelector('.editor-wrapper').style.display = 'block';
+                } else {
+                    document.querySelector('.editor-wrapper').style.display = 'none';
+                    document.getElementById(tabId).classList.add('active');
+                }
+            });
+        });
+        
+        // Выбор элемента
+        document.querySelectorAll('.element-item').forEach(item => {
+            item.addEventListener('click', function() {
+                // Обновляем детали элемента в правой панели
+                const elementName = this.querySelector('span').textContent;
+                document.querySelector('.element-title').textContent = elementName;
+                
+                // Обновляем тип элемента
+                const isCharacter = this.querySelector('.character-icon');
+                const isLocation = this.querySelector('.location-icon');
+                const isOrganization = this.querySelector('.organization-icon');
+                const isArtifact = this.querySelector('.artifact-icon');
+                
+                let type = 'Элемент';
+                let iconClass = '';
+                
+                if (isCharacter) {
+                    type = 'Персонаж';
+                    iconClass = 'character-avatar';
+                } else if (isLocation) {
+                    type = 'Локация';
+                    iconClass = 'location-avatar';
+                } else if (isOrganization) {
+                    type = 'Организация';
+                    iconClass = 'organization-avatar';
+                } else if (isArtifact) {
+                    type = 'Артефакт';
+                    iconClass = 'artifact-avatar';
+                }
+                
+                document.querySelector('.element-type').textContent = type;
+                
+                // Обновляем иконку в деталях элемента
+                const avatar = document.querySelector('.element-avatar');
+                avatar.className = 'element-avatar ' + iconClass;
+                avatar.innerHTML = this.querySelector('.element-icon').innerHTML;
+            });
+        });
+        
+        // Выбор проекта
+        document.querySelectorAll('.project-item').forEach(item => {
+            item.addEventListener('click', function() {
+                // Убираем активный класс у всех проектов
+                document.querySelectorAll('.project-item').forEach(p => {
+                    p.classList.remove('active');
+                });
+                
+                // Добавляем активный класс текущему проекту
+                this.classList.add('active');
+                
+                // Обновляем статус бар
+                const projectName = this.querySelector('span').textContent;
+                document.querySelector('.status-bar').lastElementChild.innerHTML = 
+                    `<i class="fas fa-sync-alt"></i> <span>Проект "${projectName}" загружен</span>`;
+            });
+        });
+        
+        // Подсветка элементов в редакторе
+        const scriptEditor = document.getElementById('script-editor');
+        scriptEditor.addEventListener('input', function() {
+            const text = this.value;
+            
+            // Простая подсветка имен персонажей (в реальном приложении будет более сложная логика)
+            const characterNames = ['Иван', 'Мария', 'Алексей'];
+            let highlightedText = text;
+            
+            characterNames.forEach(name => {
+                const regex = new RegExp(`(${name})`, 'g');
+                highlightedText = highlightedText.replace(regex, `<span style="color: ${getColorForElement('character')}">$1</span>`);
+            });
+            
+            // Подсветка локаций
+            const locations = ['парк', 'офис', 'квартира'];
+            locations.forEach(location => {
+                const regex = new RegExp(`(${location})`, 'gi');
+                highlightedText = highlightedText.replace(regex, `<span style="color: ${getColorForElement('location')}">$1</span>`);
+            });
+            
+            // Обновляем содержимое редактора с подсветкой
+            if (text !== highlightedText) {
+                this.value = highlightedText;
+                
+                // Сохраняем позицию курсора
+                const start = this.selectionStart;
+                const end = this.selectionEnd;
+                
+                // Перемещаем курсор в конец
+                this.setSelectionRange(start, end);
+            }
+        });
+        
+        // Функция для получения цвета по типу элемента
+        function getColorForElement(type) {
+            switch(type) {
+                case 'character': return '#4CAF50';
+                case 'location': return '#2196F3';
+                case 'organization': return '#9C27B0';
+                case 'artifact': return '#FF9800';
+                default: return '#e0e0e0';
+            }
+        }
+        
+        // Имитация сохранения проекта
+        let saveTimer;
+        scriptEditor.addEventListener('keydown', function() {
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(() => {
+                const now = new Date();
+                const time = now.toLocaleTimeString();
+                document.querySelector('.status-bar').lastElementChild.innerHTML = 
+                    `<i class="fas fa-sync-alt"></i> <span>Сохранено ${time}</span>`;
+            }, 2000);
+        });
+        
+        // Имитация создания нового элемента через контекстное меню
+        scriptEditor.addEventListener('contextmenu', function(e) {
+            e.preventDefault();
+            
+            // Получаем выделенный текст
+            const selectedText = window.getSelection().toString();
+            if (!selectedText) return;
+            
+            // Создаем контекстное меню
+            const menu = document.createElement('div');
+            menu.style.position = 'absolute';
+            menu.style.left = `${e.pageX}px`;
+            menu.style.top = `${e.pageY}px`;
+            menu.style.background = 'var(--background-tertiary)';
+            menu.style.border = '1px solid var(--border-primary)';
+            menu.style.borderRadius = 'var(--border-radius)';
+            menu.style.padding = 'var(--spacing-sm)';
+            menu.style.zIndex = '1000';
+            menu.style.boxShadow = 'var(--shadow-md)';
+            
+            menu.innerHTML = `
+                <div style="font-size: 0.9rem; margin-bottom: var(--spacing-sm); color: var(--text-secondary);">
+                    Создать элемент из: "${selectedText}"
+                </div>
+                <div class="flex flex-col gap-sm">
+                    <button class="btn btn-secondary" data-type="character">
+                        <i class="fas fa-user"></i> Персонаж
+                    </button>
+                    <button class="btn btn-secondary" data-type="location">
+                        <i class="fas fa-map-marker-alt"></i> Локация
+                    </button>
+                    <button class="btn btn-secondary" data-type="organization">
+                        <i class="fas fa-building"></i> Организация
+                    </button>
+                    <button class="btn btn-secondary" data-type="artifact">
+                        <i class="fas fa-gem"></i> Артефакт
+                    </button>
+                </div>
+            `;
+            
+            document.body.appendChild(menu);
+            
+            // Обработка выбора в меню
+            menu.querySelectorAll('button').forEach(button => {
+                button.addEventListener('click', function() {
+                    const type = this.getAttribute('data-type');
+                    createNewElement(selectedText, type);
+                    document.body.removeChild(menu);
+                });
+            });
+            
+            // Удаление меню при клике вне его
+            setTimeout(() => {
+                const closeMenu = (event) => {
+                    if (!menu.contains(event.target)) {
+                        document.body.removeChild(menu);
+                        document.removeEventListener('click', closeMenu);
+                    }
+                };
+                document.addEventListener('click', closeMenu);
+            }, 10);
+        });
+        
+        // Функция создания нового элемента
+        function createNewElement(name, type) {
+            // Добавляем элемент в левую панель
+            const elementList = document.querySelector('.element-list');
+            
+            // Создаем HTML для нового элемента
+            const elementHtml = `
+                <div class="element-item">
+                    <div class="element-icon ${type}-icon">
+                        <i class="${getIconForType(type)}"></i>
+                    </div>
+                    <span>${name}</span>
+                </div>
+            `;
+            
+            // Вставляем в соответствующую категорию
+            let category = document.querySelector(`.element-category:contains('${getCategoryForType(type)}')`);
+            if (!category) {
+                // Если категории нет, создаем ее
+                category = document.createElement('div');
+                category.className = 'element-category mt-lg';
+                category.textContent = getCategoryForType(type);
+                elementList.appendChild(category);
+            }
+            
+            // Добавляем после заголовка категории
+            category.insertAdjacentHTML('afterend', elementHtml);
+            
+            // Выводим сообщение
+            alert(`Создан новый элемент: ${name} (${getTypeName(type)})`);
+        }
+        
+        // Вспомогательные функции для создания элементов
+        function getIconForType(type) {
+            switch(type) {
+                case 'character': return 'fas fa-user';
+                case 'location': return 'fas fa-map-marker-alt';
+                case 'organization': return 'fas fa-building';
+                case 'artifact': return 'fas fa-gem';
+                default: return 'fas fa-question';
+            }
+        }
+        
+        function getCategoryForType(type) {
+            switch(type) {
+                case 'character': return 'Персонажи';
+                case 'location': return 'Локации';
+                case 'organization': return 'Организации';
+                case 'artifact': return 'Артефакты';
+                default: return 'Элементы';
+            }
+        }
+        
+        function getTypeName(type) {
+            switch(type) {
+                case 'character': return 'Персонаж';
+                case 'location': return 'Локация';
+                case 'organization': return 'Организация';
+                case 'artifact': return 'Артефакт';
+                default: return 'Элемент';
+            }
+        }
+        
+        // Упрощенный аналог jQuery :contains
+        Element.prototype.containsText = function(text) {
+            return this.textContent.includes(text);
+        };
+    </script>
+</body>
+</html>

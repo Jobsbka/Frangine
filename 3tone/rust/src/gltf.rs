@@ -44,10 +44,20 @@
 //!   primitive kind; `TRIANGLE_STRIP` (5) and `TRIANGLE_FAN` (6) are converted to
 //!   triangle lists (strip winding alternates for odd triangles); all other modes
 //!   fail with [`GltfError::UnsupportedPrimitiveMode`]. Attributes `POSITION`
-//!   (`VEC3` `FLOAT`, required), `NORMAL` (`VEC3` `FLOAT`, optional) and
+//!   (`VEC3` `FLOAT`, required), `NORMAL` (`VEC3` `FLOAT`, optional),
 //!   `TEXCOORD_0` (`VEC2` `FLOAT`, or normalized `UNSIGNED_BYTE`/`UNSIGNED_SHORT`;
-//!   optional, zero when absent) are imported; other attributes are validated as
-//!   accessor references but ignored. Indices may be `UNSIGNED_BYTE`,
+//!   optional, zero when absent), `COLOR_0` (`VEC3`/`VEC4`, `FLOAT` or
+//!   normalized `UNSIGNED_BYTE`/`UNSIGNED_SHORT`; optional, `None` when absent;
+//!   `VEC3` expands to alpha `1.0`, every component must lie in `[0, 1]`;
+//!   integer component types require `normalized: true`) and `TANGENT`
+//!   (`VEC4` `FLOAT` without `normalized`; optional, `None` when absent; `xyz`
+//!   must be non-zero and `w` must be exactly `1.0` or `-1.0`) are imported;
+//!   other attributes are validated as accessor references but ignored.
+//!   `COLOR_0`/`TANGENT` support interleaved views and sparse accessors through
+//!   the shared accessor reader. If any primitive of a mesh carries `COLOR_0`
+//!   (respectively `TANGENT`), every primitive of that mesh must carry it too;
+//!   a mixed presence is rejected with [`GltfError::InvalidGltf`] rather than
+//!   inventing default values. Indices may be `UNSIGNED_BYTE`,
 //!   `UNSIGNED_SHORT`, or `UNSIGNED_INT`; without indices sequential indices are
 //!   used. Morph targets (`primitive.targets`) are imported as
 //!   [`GltfMorphTarget`] deltas: `POSITION` (`VEC3` `FLOAT`, required),
@@ -104,18 +114,42 @@
 //!   samplers are ignored per glTF extensibility, while the type and range of
 //!   every known property is validated strictly (documented contract).
 //! * Nodes/scenes: `nodes` are imported as [`GltfNode`] entries (name, parent,
-//!   children, optional local transform). A node may specify either `matrix`
+//!   children, optional local transform, optional `mesh`/`skin` links). A node
+//!   may specify either `matrix`
 //!   (column-major glTF array, converted to a row-major `[row][col]` matrix
 //!   whose bottom row must be `[0, 0, 0, 1]`) or TRS
 //!   (`translation`/`rotation` (x, y, z, w)/`scale`, defaulting to
 //!   identity); specifying both `matrix` and any TRS property is rejected.
-//!   Children/duplicate-parent/cycle validation uses DFS from root nodes;
-//!   nesting depth is bounded by [`GltfLimits::max_node_depth`] (root depth 0).
-//!   [`GltfAsset::node_world_transforms`] returns deterministic row-major world
-//!   matrices indexed by node (computed in DFS parent-before-child order, in
-//!   `f64` with checked `f32` conversion). Scene roots are validated as
-//!   duplicate-free references to parentless nodes; `node_count`, `scene_count`
-//!   and `default_scene` summarize the document.
+//!   Node `mesh`, `skin`, and `camera` indices are validated against `meshes`,
+//!   `skins`, and `cameras`; per the glTF 2.0 schema a node with `skin` must
+//!   also define `mesh` (`skin` without `mesh` is rejected with
+//!   [`GltfError::InvalidGltf`]). A node may carry both `mesh` and `camera`
+//!   (the glTF 2.0 schema does not exclude that combination); no node may
+//!   reference an unknown camera. Unknown node properties are ignored.
+//!   Children/duplicate-parent/cycle validation uses DFS from root
+//!   nodes; nesting depth is bounded by [`GltfLimits::max_node_depth`] (root
+//!   depth 0). [`GltfAsset::node_world_transforms`] returns deterministic
+//!   row-major world matrices indexed by node (computed in DFS
+//!   parent-before-child order, in `f64` with checked `f32` conversion).
+//!   `scenes` are imported as [`GltfScene`] entries (optional name and root
+//!   node indices in declared order); root lists are bounded by
+//!   [`GltfLimits::max_nodes`] per scene, must reference existing parentless
+//!   nodes, and are duplicate-free. Scene count is bounded by
+//!   [`GltfLimits::max_scenes`]; `node_count`, `scene_count` (equal to
+//!   `scenes.len()`) and `default_scene` (validated against `scenes`) summarize
+//!   the document.
+//! * Cameras: `cameras` entries are imported as [`GltfCamera`] (optional
+//!   `name` bounded by [`GltfLimits::max_string_bytes`], `type` either
+//!   `perspective` or `orthographic`, and the matching projection object).
+//!   Unknown `type` strings fail with [`GltfError::UnsupportedCameraType`];
+//!   missing/wrong fields and out-of-range values fail with
+//!   [`GltfError::InvalidCamera`]; non-finite or `f32`-overflowing values fail
+//!   with [`GltfError::NonFinite`]. Perspective requires `yfov` in `(0, PI]`
+//!   and `znear > 0`, with optional `aspectRatio > 0` and optional `zfar >
+//!   znear`. Orthographic requires `xmag > 0`, `ymag > 0`, `znear >= 0`
+//!   (per the glTF 2.0 schema), and `zfar > znear` (all finite). `cameras`
+//!   is bounded by [`GltfLimits::max_cameras`]; `node.camera` is validated
+//!   against the imported camera table.
 //! * Skins: `skins` entries are imported as [`GltfSkin`] (name, joint node
 //!   indices, optional skeleton node, inverse bind matrices). `joints` is
 //!   required, non-empty, duplicate-free, bounded by
@@ -163,20 +197,40 @@
 //! * Every [`GltfPrimitiveRange`] becomes one glTF primitive with tightly packed
 //!   `POSITION` (`VEC3` `FLOAT`, required `min`/`max`), optional `NORMAL` when the
 //!   source mesh carries normals, `TEXCOORD_0` (`VEC2` `FLOAT` — every
-//!   [`Vertex3`] has UV coordinates), and triangle-list indices (`UNSIGNED_SHORT`
-//!   when the primitive has at most 65 536 vertices, otherwise `UNSIGNED_INT`).
+//!   [`Vertex3`] has UV coordinates), optional `COLOR_0` (`VEC4` `FLOAT`, emitted
+//!   only when [`MeshAsset::colors`] is present), optional `TANGENT` (`VEC4`
+//!   `FLOAT`, emitted only when [`MeshAsset::tangents`] is present), and
+//!   triangle-list indices (`UNSIGNED_SHORT` when the primitive has at most
+//!   65 536 vertices, otherwise `UNSIGNED_INT`). Attribute keys are emitted in
+//!   the fixed order `POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`, `TANGENT`;
+//!   meshes without colors/tangents produce exactly the legacy document shape.
+//!   Export validates color components as finite in `[0, 1]` and tangents as
+//!   finite with non-zero `xyz` and `w == ±1`.
 //!   Materials preserve name, `baseColorFactor`, `doubleSided`, and `alphaMode`.
 //! * Nodes/scenes: when [`GltfAsset::nodes`] is non-empty it is exported as
-//!   authored (name, `children`, optional TRS or column-major `matrix`), after
-//!   validating hierarchy consistency, cycles, node depth, finite transforms,
-//!   affine matrices, and non-degenerate quaternions. The single exported
-//!   scene references all parentless nodes in ascending index order with
-//!   `scene: 0`; `node_count`, `scene_count`, and `default_scene` are
-//!   normalized to `nodes.len()`, `1`, and `Some(0)`. When `nodes` is empty
-//!   the legacy behavior is kept: one node per mesh, one scene referencing all
-//!   of them, and the summary fields normalized to `meshes.len()`, `1`,
-//!   `Some(0)`. Authored nodes do not carry a mesh link because
-//!   [`GltfNode`] does not model one.
+//!   authored (name, `children`, optional `mesh`/`skin`/`camera` links,
+//!   optional TRS or column-major `matrix`), after validating hierarchy
+//!   consistency, cycles, node depth, finite transforms, affine matrices,
+//!   non-degenerate quaternions, and `mesh`/`skin`/`camera` indices (a node
+//!   `skin` requires `mesh`).
+//!   When [`GltfAsset::scenes`] is non-empty all scenes are exported with their
+//!   optional `name` and root `nodes` (omitted when empty), roots are validated
+//!   as duplicate-free parentless node references, scene count is bounded by
+//!   [`GltfLimits::max_scenes`], and the document `scene` property is emitted
+//!   from [`GltfAsset::default_scene`] when present (validated against
+//!   `scenes.len()`; omitted when `None`). When `scenes` is empty the legacy
+//!   behavior is kept: one scene references all parentless nodes (or all mesh
+//!   nodes) in ascending index order with `scene: 0`; `node_count`,
+//!   `scene_count`, and `default_scene` are normalized to the exported values.
+//!   When `nodes` is empty the legacy behavior is kept: one node per mesh with
+//!   a `mesh` link, one scene referencing all of them, and the summary fields
+//!   normalized to `meshes.len()`, `1`, and `Some(0)`.
+//! * Cameras: [`GltfAsset::cameras`] are exported as `cameras` (omitted when
+//!   empty) with optional `name`, `type`, and the projection object; optional
+//!   perspective `aspectRatio`/`zfar` are omitted when `None`. Names and
+//!   projection fields are validated with the same rules as import, the
+//!   camera count is bounded by [`GltfLimits::max_cameras`], and authored
+//!   `node.camera` references are validated against the camera table.
 //! * Skins: [`GltfAsset::skins`] are exported with name (when non-empty),
 //!   `joints`, optional `skeleton`, and `inverseBindMatrices` as a `MAT4`
 //!   `FLOAT` accessor in the shared buffer (column-major, one matrix per
@@ -230,7 +284,8 @@
 //!   emitted only when their tables are non-empty. Images without textures are
 //!   allowed; a texture whose `source` index is out of range is rejected.
 //! * [`GltfAsset::from_mesh`] builds a single-mesh exportable asset from a
-//!   [`MeshAsset`]. [`NativeAsset`](crate::native_asset::NativeAsset) is not
+//!   [`MeshAsset`] with one node linked to mesh 0 and one scene rooted at that
+//!   node. [`NativeAsset`](crate::native_asset::NativeAsset) is not
 //!   converted directly because its skeleton, skin, animation, and submesh
 //!   model is outside this triangle-mesh interchange subset.
 
@@ -242,7 +297,7 @@ use std::path::{Path, PathBuf};
 
 use crate::animation::{AnimationClip, Interpolation, MotorKey, Track, MAX_KEYS_PER_TRACK};
 use crate::assets::{MeshAsset, TextureAsset, Vertex3};
-use crate::ga::Motor;
+use crate::ga::{Motor, EPSILON as GA_EPSILON};
 use crate::image::{self, ImageError};
 use crate::json::{self, JsonError, Value as Json};
 use crate::math::Quaternion;
@@ -340,6 +395,8 @@ pub struct GltfLimits {
     pub max_nodes: usize,
     /// Maximum scene count.
     pub max_scenes: usize,
+    /// Maximum number of entries in `cameras`.
+    pub max_cameras: usize,
     /// Maximum node hierarchy depth (a root node has depth 0).
     pub max_node_depth: usize,
     /// Maximum number of entries in `skins`.
@@ -396,6 +453,7 @@ impl Default for GltfLimits {
             max_tex_coord: 15,
             max_nodes: 65_536,
             max_scenes: 1_024,
+            max_cameras: 1_024,
             max_node_depth: 256,
             max_skins: 1_024,
             max_skin_joints: MAX_JOINTS,
@@ -574,7 +632,63 @@ pub enum GltfNodeTransform {
     Matrix([[f32; 4]; 4]),
 }
 
-/// Imported glTF node (hierarchy entry and optional local transform).
+/// Projection parameters of an imported glTF camera.
+///
+/// Perspective parameters follow the glTF 2.0 contract: `yfov` in `(0, PI]`
+/// radians, `znear > 0`, optional `aspect_ratio > 0`, and optional `zfar`
+/// strictly greater than `znear`. Orthographic parameters require positive
+/// `xmag`/`ymag`, `znear >= 0`, and `zfar > znear`; all values are finite.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GltfCameraKind {
+    /// Perspective projection (`type: "perspective"`).
+    Perspective {
+        /// Vertical field of view in radians (`yfov`), in `(0, PI]`.
+        yfov: f32,
+        /// Optional aspect ratio (`aspectRatio`), strictly positive.
+        aspect_ratio: Option<f32>,
+        /// Distance to the near clipping plane (`znear`), strictly positive.
+        znear: f32,
+        /// Optional distance to the far clipping plane (`zfar`), `> znear`.
+        zfar: Option<f32>,
+    },
+    /// Orthographic projection (`type: "orthographic"`).
+    Orthographic {
+        /// Half-width of the view volume (`xmag`), strictly positive.
+        xmag: f32,
+        /// Half-height of the view volume (`ymag`), strictly positive.
+        ymag: f32,
+        /// Distance to the near clipping plane (`znear`), `>= 0`.
+        znear: f32,
+        /// Distance to the far clipping plane (`zfar`), `> znear`.
+        zfar: f32,
+    },
+}
+
+/// Alias for [`GltfCameraKind`] (projection type of a glTF camera).
+pub type GltfCameraType = GltfCameraKind;
+
+/// Imported glTF camera entry (`cameras[]`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfCamera {
+    /// Optional camera name (`name`), `None` when absent.
+    pub name: Option<String>,
+    /// Projection type and parameters (`perspective`/`orthographic`).
+    pub kind: GltfCameraKind,
+}
+
+/// Imported glTF scene entry (optional name and root node indices).
+///
+/// `roots` preserves the declared order of `scene.nodes` and is validated on
+/// import/export as duplicate-free references to parentless existing nodes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GltfScene {
+    /// Optional scene name (`name`), `None` when absent.
+    pub name: Option<String>,
+    /// Root node indices in declared order (may be empty).
+    pub roots: Vec<usize>,
+}
+
+/// Imported glTF node (hierarchy entry, mesh/skin/camera links, optional transform).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GltfNode {
     /// Node name (empty when absent).
@@ -583,6 +697,21 @@ pub struct GltfNode {
     pub children: Vec<usize>,
     /// Parent node index, filled by the importer; `None` for root nodes.
     pub parent: Option<usize>,
+    /// Mesh index (`mesh`) referencing [`GltfAsset::meshes`], if any.
+    ///
+    /// Validated against `meshes.len()` on import and export.
+    pub mesh: Option<usize>,
+    /// Skin index (`skin`) referencing [`GltfAsset::skins`], if any.
+    ///
+    /// Per the glTF 2.0 schema a node with a skin must also define `mesh`;
+    /// import and export reject a node with `skin` but no `mesh`.
+    /// Index is validated against `skins.len()` on import and export.
+    pub skin: Option<usize>,
+    /// Camera index (`camera`) referencing [`GltfAsset::cameras`], if any.
+    ///
+    /// Validated against `cameras.len()` on import and export. A node may
+    /// carry both a mesh and a camera (the glTF 2.0 schema does not forbid it).
+    pub camera: Option<usize>,
     /// Explicit local transform, or `None` for the identity transform.
     pub transform: Option<GltfNodeTransform>,
 }
@@ -1037,8 +1166,8 @@ fn build_motor_track(
     Ok(Track::Motor { joint, keys })
 }
 
-/// Parsed glTF 2.0 asset with geometry, materials, nodes, skins, animations,
-/// and document summary.
+/// Parsed glTF 2.0 asset with geometry, materials, nodes, scenes, cameras,
+/// skins, animations, and document summary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GltfAsset {
     /// `asset.version` string of the imported document (always `"2.0"`).
@@ -1068,13 +1197,18 @@ pub struct GltfAsset {
     pub samplers: Vec<GltfSampler>,
     /// Imported node hierarchy in document order.
     pub nodes: Vec<GltfNode>,
+    /// Imported camera table in document order (`cameras[]`).
+    pub cameras: Vec<GltfCamera>,
+    /// Imported scenes in document order (`scene.name`/`scene.nodes`).
+    pub scenes: Vec<GltfScene>,
     /// Imported skins in document order.
     pub skins: Vec<GltfSkin>,
     /// Imported animations in document order.
     pub animations: Vec<GltfAnimation>,
     /// Number of entries in `nodes` (always equal to `nodes.len()` on import).
     pub node_count: usize,
-    /// Number of entries in `scenes` (summary only).
+    /// Number of entries in `scenes` (equal to `scenes.len()` on import;
+    /// normalized on export).
     pub scene_count: usize,
     /// Index of the default scene from `scene`, validated against `scenes`.
     pub default_scene: Option<usize>,
@@ -1137,6 +1271,10 @@ pub enum GltfError {
     InvalidAnimation(String),
     /// Morph target metadata, deltas, or weights are invalid.
     InvalidMorphTarget(String),
+    /// Camera metadata or projection parameters are invalid.
+    InvalidCamera(String),
+    /// Camera `type` string is not `perspective` or `orthographic`.
+    UnsupportedCameraType(String),
     /// Animation sampler `interpolation` string is not supported.
     UnsupportedAnimationInterpolation(String),
     /// Animation feature is not supported by clip conversion.
@@ -1214,6 +1352,10 @@ impl fmt::Display for GltfError {
             Self::InvalidAnimation(message) => write!(f, "некорректная анимация glTF: {message}"),
             Self::InvalidMorphTarget(message) => {
                 write!(f, "некорректный morph target glTF: {message}")
+            }
+            Self::InvalidCamera(message) => write!(f, "некорректная камера glTF: {message}"),
+            Self::UnsupportedCameraType(name) => {
+                write!(f, "тип камеры glTF {name:?} не поддерживается")
             }
             Self::UnsupportedAnimationInterpolation(name) => {
                 write!(f, "интерполяция анимации glTF {name:?} не поддерживается")
@@ -1606,6 +1748,7 @@ fn parse_document(
     let images = parse_images(root, &buffers, &views, limits, &mut loader)?;
     let textures = parse_textures(root, images.len(), samplers.len(), limits)?;
     let materials = parse_materials(root, limits, textures.len())?;
+    let cameras = parse_cameras(root, limits)?;
     let context = GltfContext {
         buffers: &buffers,
         views: &views,
@@ -1614,10 +1757,12 @@ fn parse_document(
     };
     let (meshes, mesh_names, primitive_ranges, morph_targets, morph_weights) =
         parse_meshes(root, &context, materials.len())?;
-    let nodes = parse_nodes(root, meshes.len(), limits)?;
+    let nodes = parse_nodes(root, meshes.len(), cameras.len(), limits)?;
     let node_count = nodes.len();
-    let (scene_count, default_scene) = parse_scenes(root, &nodes, limits)?;
+    let (scenes, default_scene) = parse_scenes(root, &nodes, limits)?;
+    let scene_count = scenes.len();
     let skins = parse_skins(root, &context, node_count, limits)?;
+    validate_node_skin_references(&nodes, skins.len())?;
     let animations = parse_animations(root, &context, node_count, limits)?;
     Ok(GltfAsset {
         version,
@@ -1632,6 +1777,8 @@ fn parse_document(
         textures,
         samplers,
         nodes,
+        cameras,
+        scenes,
         skins,
         animations,
         node_count,
@@ -3577,6 +3724,8 @@ fn parse_texture_ref(
 struct PrimitiveOutput {
     vertices: Vec<Vertex3>,
     normals: Vec<[f32; 3]>,
+    colors: Option<Vec<[f32; 4]>>,
+    tangents: Option<Vec<[f32; 4]>>,
     indices: Vec<u32>,
     material: Option<usize>,
     morph_targets: Vec<GltfMorphTarget>,
@@ -3601,6 +3750,8 @@ struct ParsedMesh {
 struct MeshMergeState {
     vertices: Vec<Vertex3>,
     normals: Vec<[f32; 3]>,
+    colors: Option<Vec<[f32; 4]>>,
+    tangents: Option<Vec<[f32; 4]>>,
     indices: Vec<u32>,
     ranges: Vec<GltfPrimitiveRange>,
     morph_targets: Vec<GltfMorphTarget>,
@@ -3690,6 +3841,8 @@ fn parse_one_mesh(
     let mut state = MeshMergeState {
         vertices: Vec::new(),
         normals: Vec::new(),
+        colors: None,
+        tangents: None,
         indices: Vec::new(),
         ranges: Vec::new(),
         morph_targets: Vec::new(),
@@ -3709,9 +3862,19 @@ fn parse_one_mesh(
         )?;
     }
     let weights = parse_morph_weights(object, &path, state.morph_targets.len())?;
-    let mesh = MeshAsset::new(state.vertices, state.indices)
+    let mut mesh = MeshAsset::new(state.vertices, state.indices)
         .and_then(|mesh| mesh.with_normals(state.normals))
         .map_err(|error| GltfError::InvalidGltf(format!("{path}: недопустимый меш: {error}")))?;
+    if let Some(colors) = state.colors {
+        mesh = mesh.with_colors(colors).map_err(|error| {
+            GltfError::InvalidGltf(format!("{path}: недопустимые цвета меша: {error}"))
+        })?;
+    }
+    if let Some(tangents) = state.tangents {
+        mesh = mesh.with_tangents(tangents).map_err(|error| {
+            GltfError::InvalidGltf(format!("{path}: недопустимые тангенты меша: {error}"))
+        })?;
+    }
     Ok(ParsedMesh {
         mesh,
         name,
@@ -3770,6 +3933,7 @@ fn parse_morph_weights(
     Ok(weights)
 }
 
+#[allow(clippy::too_many_lines)] // Exhaustive schema/GL command dispatch kept linear with strict validation order.
 fn merge_primitive(
     state: &mut MeshMergeState,
     output: PrimitiveOutput,
@@ -3815,8 +3979,14 @@ fn merge_primitive(
         limits.max_indices_per_mesh,
         "indices per mesh",
     )?;
-    // Validate morph target compatibility with previously merged primitives and
-    // count delta values before mutating any merge state.
+    // Validate vertex-attribute compatibility with previously merged primitives
+    // and morph target compatibility before mutating any merge state.
+    validate_primitive_vertex_attributes(
+        state,
+        output.colors.as_deref(),
+        output.tangents.as_deref(),
+        path,
+    )?;
     validate_primitive_morph_targets(state, &output.morph_targets, primitive_vertex_count, path)?;
     let morph_value_count = primitive_morph_value_count(&output.morph_targets, path)?;
     *total_morph_values = accumulate_limit(
@@ -3835,9 +4005,37 @@ fn merge_primitive(
             "{path}: недостаточно памяти для объединения примитивов"
         )));
     }
+    if let (Some(existing), Some(incoming)) = (&mut state.colors, output.colors.as_ref()) {
+        if existing.try_reserve(incoming.len()).is_err() {
+            return Err(GltfError::TooLarge(format!(
+                "{path}: недостаточно памяти для объединения COLOR_0"
+            )));
+        }
+    }
+    if let (Some(existing), Some(incoming)) = (&mut state.tangents, output.tangents.as_ref()) {
+        if existing.try_reserve(incoming.len()).is_err() {
+            return Err(GltfError::TooLarge(format!(
+                "{path}: недостаточно памяти для объединения TANGENT"
+            )));
+        }
+    }
     merge_primitive_morph_targets(state, output.morph_targets, path)?;
     state.vertices.extend(output.vertices);
     state.normals.extend(output.normals);
+    if let Some(incoming) = output.colors {
+        if let Some(existing) = state.colors.as_mut() {
+            existing.extend(incoming);
+        } else {
+            state.colors = Some(incoming);
+        }
+    }
+    if let Some(incoming) = output.tangents {
+        if let Some(existing) = state.tangents.as_mut() {
+            existing.extend(incoming);
+        } else {
+            state.tangents = Some(incoming);
+        }
+    }
     for index in output.indices {
         state.indices.push(index.checked_add(offset).ok_or_else(|| {
             GltfError::TooLarge(format!("{path}: переполнение глобального индекса"))
@@ -3850,6 +4048,28 @@ fn merge_primitive(
         index_start,
         index_count: primitive_index_count,
     });
+    Ok(())
+}
+
+fn validate_primitive_vertex_attributes(
+    state: &MeshMergeState,
+    colors: Option<&[[f32; 4]]>,
+    tangents: Option<&[[f32; 4]]>,
+    path: &str,
+) -> Result<(), GltfError> {
+    if state.ranges.is_empty() {
+        return Ok(());
+    }
+    if state.colors.is_some() != colors.is_some() {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: COLOR_0 присутствует не у всех примитивов меша"
+        )));
+    }
+    if state.tangents.is_some() != tangents.is_some() {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: TANGENT присутствует не у всех примитивов меша"
+        )));
+    }
     Ok(())
 }
 
@@ -4084,6 +4304,8 @@ fn parse_primitive(
     let positions = read_vec3_attribute(context, position_index, vertex_count, path)?;
     let uvs = read_uv_attribute(attributes, context, vertex_count, path)?;
     let provided_normals = read_normal_attribute(attributes, context, vertex_count, path)?;
+    let colors = read_color_attribute(attributes, context, vertex_count, path)?;
+    let tangents = read_tangent_attribute(attributes, context, vertex_count, path)?;
     let indices = build_primitive_indices(object, path, context, mode, vertex_count)?;
     let morph_targets = parse_morph_targets(object, path, context, vertex_count)?;
     let normals = match provided_normals {
@@ -4097,6 +4319,8 @@ fn parse_primitive(
     Ok(PrimitiveOutput {
         vertices,
         normals,
+        colors,
+        tangents,
         indices,
         material,
         morph_targets,
@@ -4400,6 +4624,150 @@ fn read_uv_attribute(
     Ok(result)
 }
 
+fn read_color_attribute(
+    attributes: &[(String, Json)],
+    context: &GltfContext<'_>,
+    vertex_count: usize,
+    path: &str,
+) -> Result<Option<Vec<[f32; 4]>>, GltfError> {
+    let Some(value) = json_field(attributes, "COLOR_0") else {
+        return Ok(None);
+    };
+    let accessor_index = accessor_ref(
+        value,
+        &format!("{path}.attributes.COLOR_0"),
+        context.accessors.len(),
+    )?;
+    let accessor = context.accessor(accessor_index)?;
+    let shape = match accessor.shape {
+        AccessorShape::Vec3 | AccessorShape::Vec4 => accessor.shape,
+        _ => {
+            return Err(GltfError::InvalidAccessor(format!(
+                "{path}: COLOR_0 должен быть VEC3 или VEC4"
+            )))
+        }
+    };
+    let supported_component = accessor.component == ComponentKind::Float
+        || (accessor.normalized
+            && matches!(
+                accessor.component,
+                ComponentKind::UnsignedByte | ComponentKind::UnsignedShort
+            ));
+    if !supported_component {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: COLOR_0 должен быть FLOAT или normalized UNSIGNED_BYTE/UNSIGNED_SHORT"
+        )));
+    }
+    if accessor.count != vertex_count {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: число COLOR_0 {} не совпадает с числом вершин {vertex_count}",
+            accessor.count
+        )));
+    }
+    let components = if shape == AccessorShape::Vec3 { 3 } else { 4 };
+    let flat = context.read_floats(accessor_index, shape)?;
+    let mut result = try_vec_capacity(vertex_count, "цвета примитива")?;
+    for (color_index, chunk) in flat.chunks_exact(components).enumerate() {
+        let color = if components == 3 {
+            [chunk[0], chunk[1], chunk[2], 1.0]
+        } else {
+            [chunk[0], chunk[1], chunk[2], chunk[3]]
+        };
+        for (component_index, component) in color.iter().enumerate() {
+            if !component.is_finite() {
+                return Err(GltfError::NonFinite(format!(
+                    "{path}: COLOR_0[{color_index}][{component_index}]"
+                )));
+            }
+            if !(0.0..=1.0).contains(component) {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}: COLOR_0[{color_index}][{component_index}]={component} вне диапазона [0, 1]"
+                )));
+            }
+        }
+        result.push(color);
+    }
+    if result.len() != vertex_count {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: число цветов {} не совпадает с числом вершин {vertex_count}",
+            result.len()
+        )));
+    }
+    Ok(Some(result))
+}
+
+fn read_tangent_attribute(
+    attributes: &[(String, Json)],
+    context: &GltfContext<'_>,
+    vertex_count: usize,
+    path: &str,
+) -> Result<Option<Vec<[f32; 4]>>, GltfError> {
+    let Some(value) = json_field(attributes, "TANGENT") else {
+        return Ok(None);
+    };
+    let accessor_index = accessor_ref(
+        value,
+        &format!("{path}.attributes.TANGENT"),
+        context.accessors.len(),
+    )?;
+    let accessor = context.accessor(accessor_index)?;
+    if accessor.shape != AccessorShape::Vec4
+        || accessor.component != ComponentKind::Float
+        || accessor.normalized
+    {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: TANGENT должен быть VEC4 FLOAT без normalized"
+        )));
+    }
+    if accessor.count != vertex_count {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: число TANGENT {} не совпадает с числом вершин {vertex_count}",
+            accessor.count
+        )));
+    }
+    let flat = context.read_floats(accessor_index, AccessorShape::Vec4)?;
+    let mut result = try_vec_capacity(vertex_count, "тангенты примитива")?;
+    for (tangent_index, chunk) in flat.chunks_exact(4).enumerate() {
+        let tangent = [chunk[0], chunk[1], chunk[2], chunk[3]];
+        validate_gltf_tangent(&tangent, path, tangent_index)?;
+        result.push(tangent);
+    }
+    if result.len() != vertex_count {
+        return Err(GltfError::InvalidAccessor(format!(
+            "{path}: число тангентов {} не совпадает с числом вершин {vertex_count}",
+            result.len()
+        )));
+    }
+    Ok(Some(result))
+}
+
+fn validate_gltf_tangent(
+    tangent: &[f32; 4],
+    path: &str,
+    tangent_index: usize,
+) -> Result<(), GltfError> {
+    if tangent.iter().any(|component| !component.is_finite()) {
+        return Err(GltfError::NonFinite(format!(
+            "{path}: TANGENT[{tangent_index}]"
+        )));
+    }
+    let [x, y, z, w] = *tangent;
+    if w != 1.0 && w != -1.0 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: TANGENT[{tangent_index}].w={w} должен быть 1.0 или -1.0"
+        )));
+    }
+    let length_squared =
+        f64::from(x) * f64::from(x) + f64::from(y) * f64::from(y) + f64::from(z) * f64::from(z);
+    let length = length_squared.sqrt();
+    if !length.is_finite() || length <= f64::from(GA_EPSILON) {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: TANGENT[{tangent_index}] имеет нулевой xyz"
+        )));
+    }
+    Ok(())
+}
+
 fn build_primitive_indices(
     object: &[(String, Json)],
     path: &str,
@@ -4560,12 +4928,219 @@ fn compute_smooth_normals(
 }
 
 // ---------------------------------------------------------------------------
+// Cameras
+// ---------------------------------------------------------------------------
+
+fn camera_field<'a>(
+    object: &'a [(String, Json)],
+    key: &str,
+    path: &str,
+) -> Result<&'a Json, GltfError> {
+    json_field(object, key)
+        .ok_or_else(|| GltfError::InvalidCamera(format!("{path}: отсутствует поле {key}")))
+}
+
+fn camera_number(object: &[(String, Json)], key: &str, path: &str) -> Result<f32, GltfError> {
+    let value = camera_field(object, key, path)?;
+    let field_path = format!("{path}.{key}");
+    let number = match value {
+        Json::Number(number) if number.is_finite() => *number,
+        Json::Number(_) => return Err(GltfError::NonFinite(field_path)),
+        _ => {
+            return Err(GltfError::InvalidCamera(format!(
+                "{field_path}: ожидается число"
+            )))
+        }
+    };
+    let converted = number as f32;
+    if !converted.is_finite() {
+        return Err(GltfError::NonFinite(format!(
+            "{field_path}: значение {number} вне диапазона f32"
+        )));
+    }
+    Ok(converted)
+}
+
+fn camera_optional_number(
+    object: &[(String, Json)],
+    key: &str,
+    path: &str,
+) -> Result<Option<f32>, GltfError> {
+    if json_field(object, key).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(camera_number(object, key, path)?))
+}
+
+fn parse_cameras(
+    root: &[(String, Json)],
+    limits: &GltfLimits,
+) -> Result<Vec<GltfCamera>, GltfError> {
+    let entries = optional_array(root, "cameras", "корень")?;
+    ensure_count(entries.len(), limits.max_cameras, "cameras")?;
+    let mut cameras = try_vec_capacity(entries.len(), "cameras")?;
+    for (index, entry) in entries.iter().enumerate() {
+        let path = format!("cameras[{index}]");
+        let object = json_object(entry, &path)?;
+        let name = match json_field(object, "name") {
+            None => None,
+            Some(value) => {
+                let text = match value {
+                    Json::String(text) => text.as_str(),
+                    _ => {
+                        return Err(GltfError::InvalidCamera(format!(
+                            "{path}.name: ожидается строка"
+                        )))
+                    }
+                };
+                ensure_string_len(text, "camera name", limits)?;
+                Some(text.to_owned())
+            }
+        };
+        let type_value = match json_field(object, "type") {
+            None => {
+                return Err(GltfError::InvalidCamera(format!(
+                    "{path}: отсутствует поле type"
+                )))
+            }
+            Some(Json::String(text)) => text.as_str(),
+            Some(_) => {
+                return Err(GltfError::InvalidCamera(format!(
+                    "{path}.type: ожидается строка"
+                )))
+            }
+        };
+        let has_perspective = json_field(object, "perspective").is_some();
+        let has_orthographic = json_field(object, "orthographic").is_some();
+        if has_perspective && has_orthographic {
+            return Err(GltfError::InvalidCamera(format!(
+                "{path}: нельзя одновременно задавать perspective и orthographic"
+            )));
+        }
+        let kind = match type_value {
+            "perspective" => {
+                if !has_perspective {
+                    return Err(GltfError::InvalidCamera(format!(
+                        "{path}: отсутствует объект perspective"
+                    )));
+                }
+                parse_perspective_camera(object, &path)?
+            }
+            "orthographic" => {
+                if !has_orthographic {
+                    return Err(GltfError::InvalidCamera(format!(
+                        "{path}: отсутствует объект orthographic"
+                    )));
+                }
+                parse_orthographic_camera(object, &path)?
+            }
+            other => return Err(GltfError::UnsupportedCameraType(other.to_owned())),
+        };
+        cameras.push(GltfCamera { name, kind });
+    }
+    Ok(cameras)
+}
+
+fn camera_kind_object<'a>(
+    object: &'a [(String, Json)],
+    key: &str,
+    path: &str,
+) -> Result<&'a [(String, Json)], GltfError> {
+    let kind_path = format!("{path}.{key}");
+    let value = camera_field(object, key, path)?;
+    value
+        .as_object()
+        .ok_or_else(|| GltfError::InvalidCamera(format!("{kind_path}: ожидается JSON-объект")))
+}
+
+fn parse_perspective_camera(
+    object: &[(String, Json)],
+    path: &str,
+) -> Result<GltfCameraKind, GltfError> {
+    let perspective_path = format!("{path}.perspective");
+    let perspective = camera_kind_object(object, "perspective", path)?;
+    let yfov = camera_number(perspective, "yfov", &perspective_path)?;
+    if yfov <= 0.0 || yfov > std::f32::consts::PI {
+        return Err(GltfError::InvalidCamera(format!(
+            "{perspective_path}.yfov={yfov} должен быть в диапазоне (0, PI]"
+        )));
+    }
+    let znear = camera_number(perspective, "znear", &perspective_path)?;
+    if znear <= 0.0 {
+        return Err(GltfError::InvalidCamera(format!(
+            "{perspective_path}.znear={znear} должен быть положительным"
+        )));
+    }
+    let aspect_ratio = camera_optional_number(perspective, "aspectRatio", &perspective_path)?;
+    if let Some(aspect) = aspect_ratio {
+        if aspect <= 0.0 {
+            return Err(GltfError::InvalidCamera(format!(
+                "{perspective_path}.aspectRatio={aspect} должен быть положительным"
+            )));
+        }
+    }
+    let zfar = camera_optional_number(perspective, "zfar", &perspective_path)?;
+    if let Some(far) = zfar {
+        if far <= znear {
+            return Err(GltfError::InvalidCamera(format!(
+                "{perspective_path}.zfar={far} должен быть больше znear={znear}"
+            )));
+        }
+    }
+    Ok(GltfCameraKind::Perspective {
+        yfov,
+        aspect_ratio,
+        znear,
+        zfar,
+    })
+}
+
+fn parse_orthographic_camera(
+    object: &[(String, Json)],
+    path: &str,
+) -> Result<GltfCameraKind, GltfError> {
+    let orthographic_path = format!("{path}.orthographic");
+    let orthographic = camera_kind_object(object, "orthographic", path)?;
+    let xmag = camera_number(orthographic, "xmag", &orthographic_path)?;
+    if xmag <= 0.0 {
+        return Err(GltfError::InvalidCamera(format!(
+            "{orthographic_path}.xmag={xmag} должен быть положительным"
+        )));
+    }
+    let ymag = camera_number(orthographic, "ymag", &orthographic_path)?;
+    if ymag <= 0.0 {
+        return Err(GltfError::InvalidCamera(format!(
+            "{orthographic_path}.ymag={ymag} должен быть положительным"
+        )));
+    }
+    let znear = camera_number(orthographic, "znear", &orthographic_path)?;
+    if znear < 0.0 {
+        return Err(GltfError::InvalidCamera(format!(
+            "{orthographic_path}.znear={znear} должен быть неотрицательным"
+        )));
+    }
+    let zfar = camera_number(orthographic, "zfar", &orthographic_path)?;
+    if zfar <= znear {
+        return Err(GltfError::InvalidCamera(format!(
+            "{orthographic_path}.zfar={zfar} должен быть больше znear={znear}"
+        )));
+    }
+    Ok(GltfCameraKind::Orthographic {
+        xmag,
+        ymag,
+        znear,
+        zfar,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Nodes and scenes summary
 // ---------------------------------------------------------------------------
 
 fn parse_nodes(
     root: &[(String, Json)],
     mesh_count: usize,
+    camera_count: usize,
     limits: &GltfLimits,
 ) -> Result<Vec<GltfNode>, GltfError> {
     let entries = optional_array(root, "nodes", "корень")?;
@@ -4583,16 +5158,48 @@ fn parse_nodes(
                 text.to_owned()
             }
         };
-        if let Some(mesh_value) = json_field(object, "mesh") {
-            let raw = json_u64(mesh_value, &format!("{path}.mesh"))?;
-            let mesh_index = usize::try_from(raw)
-                .map_err(|_| GltfError::InvalidGltf(format!("{path}.mesh вне диапазона")))?;
-            if mesh_index >= mesh_count {
-                return Err(GltfError::InvalidGltf(format!(
-                    "{path}.mesh {mesh_index} вне диапазона мешей {mesh_count}"
-                )));
+        let mesh = match json_field(object, "mesh") {
+            None => None,
+            Some(mesh_value) => {
+                let raw = json_u64(mesh_value, &format!("{path}.mesh"))?;
+                let mesh_index = usize::try_from(raw)
+                    .map_err(|_| GltfError::InvalidGltf(format!("{path}.mesh вне диапазона")))?;
+                if mesh_index >= mesh_count {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.mesh {mesh_index} вне диапазона мешей {mesh_count}"
+                    )));
+                }
+                Some(mesh_index)
             }
-        }
+        };
+        let skin = match json_field(object, "skin") {
+            None => None,
+            Some(skin_value) => {
+                let raw = json_u64(skin_value, &format!("{path}.skin"))?;
+                let skin_index = usize::try_from(raw)
+                    .map_err(|_| GltfError::InvalidGltf(format!("{path}.skin вне диапазона")))?;
+                if mesh.is_none() {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.skin: по спецификации glTF skin требует mesh у того же узла"
+                    )));
+                }
+                Some(skin_index)
+            }
+        };
+        let camera = match json_field(object, "camera") {
+            None => None,
+            Some(camera_value) => {
+                let raw = json_u64(camera_value, &format!("{path}.camera"))?;
+                let camera_index = usize::try_from(raw)
+                    .map_err(|_| GltfError::InvalidGltf(format!("{path}.camera вне диапазона")))?;
+                if camera_index >= camera_count {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.camera {camera_index} вне диапазона камер {camera_count}"
+                    )));
+                }
+                Some(camera_index)
+            }
+        };
         let mut children = Vec::new();
         if let Some(children_value) = json_field(object, "children") {
             let child_entries = children_value.as_array().ok_or_else(|| {
@@ -4618,11 +5225,32 @@ fn parse_nodes(
             name,
             children,
             parent: None,
+            mesh,
+            skin,
+            camera,
             transform,
         });
     }
     link_and_validate_nodes(&mut nodes, limits)?;
     Ok(nodes)
+}
+
+fn validate_node_skin_references(nodes: &[GltfNode], skin_count: usize) -> Result<(), GltfError> {
+    for (index, node) in nodes.iter().enumerate() {
+        if let Some(skin) = node.skin {
+            if node.mesh.is_none() {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{index}].skin: по спецификации glTF skin требует mesh у того же узла"
+                )));
+            }
+            if skin >= skin_count {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{index}].skin {skin} вне диапазона скинов {skin_count}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn link_and_validate_nodes(nodes: &mut [GltfNode], limits: &GltfLimits) -> Result<(), GltfError> {
@@ -4802,20 +5430,29 @@ fn parse_scenes(
     root: &[(String, Json)],
     nodes: &[GltfNode],
     limits: &GltfLimits,
-) -> Result<(usize, Option<usize>), GltfError> {
+) -> Result<(Vec<GltfScene>, Option<usize>), GltfError> {
     let entries = optional_array(root, "scenes", "корень")?;
     ensure_count(entries.len(), limits.max_scenes, "scenes")?;
-    let scene_count = entries.len();
     let node_count = nodes.len();
+    let mut scenes = try_vec_capacity(entries.len(), "scenes")?;
     for (index, entry) in entries.iter().enumerate() {
         let path = format!("scenes[{index}]");
         let object = json_object(entry, &path)?;
+        let name = match json_field(object, "name") {
+            None => None,
+            Some(value) => {
+                let text = json_string(value, &format!("{path}.name"))?;
+                ensure_string_len(text, "scene name", limits)?;
+                Some(text.to_owned())
+            }
+        };
+        let mut roots = Vec::new();
         if let Some(nodes_value) = json_field(object, "nodes") {
             let scene_nodes = nodes_value
                 .as_array()
                 .ok_or_else(|| GltfError::InvalidGltf(format!("{path}.nodes: ожидается массив")))?;
             ensure_count(scene_nodes.len(), limits.max_nodes, "scene nodes")?;
-            let mut roots = try_vec_capacity(scene_nodes.len(), "scene roots")?;
+            roots = try_vec_capacity(scene_nodes.len(), "scene roots")?;
             for (position, node) in scene_nodes.iter().enumerate() {
                 let raw = json_u64(node, &format!("{path}.nodes[{position}]"))?;
                 let node_index = usize::try_from(raw).map_err(|_| {
@@ -4833,14 +5470,18 @@ fn parse_scenes(
                 }
                 roots.push(node_index);
             }
-            roots.sort_unstable();
-            if roots.windows(2).any(|pair| pair[0] == pair[1]) {
+            let mut sorted = try_vec_capacity(roots.len(), "scene root flags")?;
+            sorted.extend_from_slice(&roots);
+            sorted.sort_unstable();
+            if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
                 return Err(GltfError::InvalidGltf(format!(
                     "{path}.nodes: повторяющийся корневой узел"
                 )));
             }
         }
+        scenes.push(GltfScene { name, roots });
     }
+    let scene_count = scenes.len();
     let default_scene = match json_field(root, "scene") {
         None => None,
         Some(value) => {
@@ -4855,7 +5496,7 @@ fn parse_scenes(
             Some(index)
         }
     };
-    Ok((scene_count, default_scene))
+    Ok((scenes, default_scene))
 }
 
 fn parse_skins(
@@ -6167,11 +6808,12 @@ impl GltfAsset {
     /// Build a single-mesh exportable asset from a [`MeshAsset`] and a mesh name.
     ///
     /// The mesh becomes one primitive without material assignment. Validation
-    /// uses default [`GltfLimits`] (finite coordinates/normals, in-range indices,
-    /// non-empty triangle list whose length is a multiple of three, name length);
-    /// invalid or unrepresentable geometry returns a typed [`GltfError`]. Callers
-    /// that need larger limits can construct [`GltfAsset`] directly and use the
-    /// `*_with_limits` exporters.
+    /// uses default [`GltfLimits`] (finite coordinates/normals/colors/tangents,
+    /// in-range indices, non-empty triangle list whose length is a multiple of
+    /// three, name length); colors/tangents are preserved when present and omitted
+    /// when absent. Invalid or unrepresentable geometry returns a typed
+    /// [`GltfError`]. Callers that need larger limits can construct [`GltfAsset`]
+    /// directly and use the `*_with_limits` exporters.
     pub fn from_mesh(mesh: &MeshAsset, name: &str) -> Result<Self, GltfError> {
         let limits = GltfLimits::default();
         ensure_string_len(name, "mesh name", &limits)?;
@@ -6190,7 +6832,15 @@ impl GltfAsset {
         let mut primitive_ranges = try_vec_capacity(1, "primitive ranges")?;
         primitive_ranges.push(ranges);
         let mut nodes = try_vec_capacity(1, "nodes")?;
-        nodes.push(GltfNode::default());
+        nodes.push(GltfNode {
+            mesh: Some(0),
+            ..GltfNode::default()
+        });
+        let mut scenes = try_vec_capacity(1, "scenes")?;
+        scenes.push(GltfScene {
+            name: None,
+            roots: vec![0],
+        });
         let asset = Self {
             version: GLTF_VERSION_2_0.to_owned(),
             generator: Some("3tone".to_owned()),
@@ -6212,6 +6862,8 @@ impl GltfAsset {
             textures: Vec::new(),
             samplers: Vec::new(),
             nodes,
+            cameras: Vec::new(),
+            scenes,
             skins: Vec::new(),
             animations: Vec::new(),
             node_count: 1,
@@ -6420,6 +7072,30 @@ fn encode_uvs(
     )
 }
 
+fn encode_vec4_attribute(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Json>,
+    accessors: &mut Vec<Json>,
+    values: &[[f32; 4]],
+    what: &'static str,
+    limits: &GltfLimits,
+) -> Result<usize, GltfError> {
+    align_buffer_to_four(buffer, limits)?;
+    let start = buffer.len();
+    let bytes = values
+        .len()
+        .checked_mul(16)
+        .ok_or_else(|| GltfError::TooLarge(format!("переполнение размера {what}")))?;
+    reserve_buffer(buffer, bytes, limits)?;
+    for value in values {
+        for component in *value {
+            buffer.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    let view = finish_view(buffer, views, start, TARGET_ARRAY_BUFFER)?;
+    push_accessor(accessors, view, COMPONENT_FLOAT, values.len(), "VEC4", None)
+}
+
 fn encode_indices(
     buffer: &mut Vec<u8>,
     views: &mut Vec<Json>,
@@ -6498,6 +7174,61 @@ fn encode_morph_vec4(
     )
 }
 
+struct GltfExportCtx<'a> {
+    buffer: &'a mut Vec<u8>,
+    views: &'a mut Vec<Json>,
+    accessors: &'a mut Vec<Json>,
+    limits: &'a GltfLimits,
+}
+
+fn encode_vertex_color_tangent_attributes(
+    mesh: &MeshAsset,
+    range: &GltfPrimitiveRange,
+    vertex_end: usize,
+    attributes: &mut Json,
+    ctx: &mut GltfExportCtx<'_>,
+) -> Result<(), GltfError> {
+    if let Some(colors) = mesh.colors() {
+        let color_slice = colors.get(range.vertex_start..vertex_end).ok_or_else(|| {
+            GltfError::InvalidGltf("диапазон цветов вне меша при экспорте".into())
+        })?;
+        let color_accessor = encode_vec4_attribute(
+            ctx.buffer,
+            ctx.views,
+            ctx.accessors,
+            color_slice,
+            "COLOR_0",
+            ctx.limits,
+        )?;
+        insert_json(
+            attributes,
+            "COLOR_0",
+            json_usize(color_accessor, "COLOR_0 accessor")?,
+        )?;
+    }
+    if let Some(tangents) = mesh.tangents() {
+        let tangent_slice = tangents
+            .get(range.vertex_start..vertex_end)
+            .ok_or_else(|| {
+                GltfError::InvalidGltf("диапазон тангентов вне меша при экспорте".into())
+            })?;
+        let tangent_accessor = encode_vec4_attribute(
+            ctx.buffer,
+            ctx.views,
+            ctx.accessors,
+            tangent_slice,
+            "TANGENT",
+            ctx.limits,
+        )?;
+        insert_json(
+            attributes,
+            "TANGENT",
+            json_usize(tangent_accessor, "TANGENT accessor")?,
+        )?;
+    }
+    Ok(())
+}
+
 fn encode_primitive(
     mesh: &MeshAsset,
     range: &GltfPrimitiveRange,
@@ -6551,6 +7282,18 @@ fn encode_primitive(
         &mut attributes,
         "TEXCOORD_0",
         json_usize(uv, "TEXCOORD_0 accessor")?,
+    )?;
+    encode_vertex_color_tangent_attributes(
+        mesh,
+        range,
+        vertex_end,
+        &mut attributes,
+        &mut GltfExportCtx {
+            buffer,
+            views,
+            accessors,
+            limits,
+        },
     )?;
     let indices_accessor = encode_indices(
         buffer,
@@ -6722,7 +7465,9 @@ fn build_buffer_entry(buffer: &[u8], embed_uri: bool) -> Result<Json, GltfError>
 struct ExportParts {
     meshes: Vec<Json>,
     nodes: Vec<Json>,
-    scene_roots: Vec<Json>,
+    cameras: Vec<Json>,
+    scenes: Vec<Json>,
+    default_scene: Option<usize>,
     skins: Vec<Json>,
     animations: Vec<Json>,
     materials: Vec<Json>,
@@ -6735,11 +7480,6 @@ struct ExportParts {
 }
 
 fn build_root_document(asset: &GltfAsset, parts: ExportParts) -> Result<Json, GltfError> {
-    let mut scene = Json::object();
-    insert_json(&mut scene, "nodes", Json::Array(parts.scene_roots))?;
-    let mut scenes_json = try_vec_capacity(1, "scenes JSON")?;
-    scenes_json.push(scene);
-
     let mut asset_info = Json::object();
     insert_json(&mut asset_info, "version", Json::string(GLTF_VERSION_2_0))?;
     if let Some(generator) = &asset.generator {
@@ -6752,9 +7492,14 @@ fn build_root_document(asset: &GltfAsset, parts: ExportParts) -> Result<Json, Gl
 
     let mut root = Json::object();
     insert_json(&mut root, "asset", asset_info)?;
-    insert_json(&mut root, "scene", json_uint(0, "scene")?)?;
-    insert_json(&mut root, "scenes", Json::Array(scenes_json))?;
+    if let Some(default_scene) = parts.default_scene {
+        insert_json(&mut root, "scene", json_usize(default_scene, "scene")?)?;
+    }
+    insert_json(&mut root, "scenes", Json::Array(parts.scenes))?;
     insert_json(&mut root, "nodes", Json::Array(parts.nodes))?;
+    if !parts.cameras.is_empty() {
+        insert_json(&mut root, "cameras", Json::Array(parts.cameras))?;
+    }
     if !parts.skins.is_empty() {
         insert_json(&mut root, "skins", Json::Array(parts.skins))?;
     }
@@ -6802,7 +7547,7 @@ fn build_export(
         )?);
     }
 
-    let (nodes, scene_roots) = if asset.nodes.is_empty() {
+    let (nodes, legacy_scene_roots) = if asset.nodes.is_empty() {
         let mut nodes = try_vec_capacity(asset.meshes.len(), "nodes JSON")?;
         let mut scene_roots = try_vec_capacity(asset.meshes.len(), "scene nodes JSON")?;
         for mesh_index in 0..asset.meshes.len() {
@@ -6815,7 +7560,32 @@ fn build_export(
     } else {
         encode_export_nodes(asset)?
     };
+    let (scenes, default_scene) = if asset.scenes.is_empty() {
+        let mut scene = Json::object();
+        insert_json(&mut scene, "nodes", Json::Array(legacy_scene_roots))?;
+        let mut scenes = try_vec_capacity(1, "scenes JSON")?;
+        scenes.push(scene);
+        (scenes, Some(0usize))
+    } else {
+        let mut scenes = try_vec_capacity(asset.scenes.len(), "scenes JSON")?;
+        for scene in &asset.scenes {
+            let mut object = Json::object();
+            if let Some(name) = &scene.name {
+                insert_json(&mut object, "name", Json::string(name.clone()))?;
+            }
+            if !scene.roots.is_empty() {
+                let mut roots = try_vec_capacity(scene.roots.len(), "scene roots JSON")?;
+                for &root in &scene.roots {
+                    roots.push(json_usize(root, "scene root node")?);
+                }
+                insert_json(&mut object, "nodes", Json::Array(roots))?;
+            }
+            scenes.push(object);
+        }
+        (scenes, asset.default_scene)
+    };
 
+    let cameras_json = encode_export_cameras(asset)?;
     let images_json = encode_export_images(asset, limits, embed_uri, &mut buffer, &mut views)?;
     let skins_json = encode_export_skins(asset, &mut buffer, &mut views, &mut accessors, limits)?;
     let animations_json =
@@ -6841,7 +7611,9 @@ fn build_export(
         ExportParts {
             meshes,
             nodes,
-            scene_roots,
+            cameras: cameras_json,
+            scenes,
+            default_scene,
             skins: skins_json,
             animations: animations_json,
             materials,
@@ -6971,6 +7743,84 @@ fn encode_export_samplers(asset: &GltfAsset) -> Result<Vec<Json>, GltfError> {
     Ok(samplers_json)
 }
 
+fn encode_export_cameras(asset: &GltfAsset) -> Result<Vec<Json>, GltfError> {
+    let mut cameras_json = try_vec_capacity(asset.cameras.len(), "cameras JSON")?;
+    for camera in &asset.cameras {
+        let mut entry = Json::object();
+        if let Some(name) = &camera.name {
+            insert_json(&mut entry, "name", Json::string(name.clone()))?;
+        }
+        match &camera.kind {
+            GltfCameraKind::Perspective {
+                yfov,
+                aspect_ratio,
+                znear,
+                zfar,
+            } => {
+                insert_json(&mut entry, "type", Json::string("perspective"))?;
+                let mut projection = Json::object();
+                insert_json(
+                    &mut projection,
+                    "yfov",
+                    Json::number(f64::from(*yfov)).map_err(GltfError::Json)?,
+                )?;
+                if let Some(aspect) = aspect_ratio {
+                    insert_json(
+                        &mut projection,
+                        "aspectRatio",
+                        Json::number(f64::from(*aspect)).map_err(GltfError::Json)?,
+                    )?;
+                }
+                insert_json(
+                    &mut projection,
+                    "znear",
+                    Json::number(f64::from(*znear)).map_err(GltfError::Json)?,
+                )?;
+                if let Some(far) = zfar {
+                    insert_json(
+                        &mut projection,
+                        "zfar",
+                        Json::number(f64::from(*far)).map_err(GltfError::Json)?,
+                    )?;
+                }
+                insert_json(&mut entry, "perspective", projection)?;
+            }
+            GltfCameraKind::Orthographic {
+                xmag,
+                ymag,
+                znear,
+                zfar,
+            } => {
+                insert_json(&mut entry, "type", Json::string("orthographic"))?;
+                let mut projection = Json::object();
+                insert_json(
+                    &mut projection,
+                    "xmag",
+                    Json::number(f64::from(*xmag)).map_err(GltfError::Json)?,
+                )?;
+                insert_json(
+                    &mut projection,
+                    "ymag",
+                    Json::number(f64::from(*ymag)).map_err(GltfError::Json)?,
+                )?;
+                insert_json(
+                    &mut projection,
+                    "znear",
+                    Json::number(f64::from(*znear)).map_err(GltfError::Json)?,
+                )?;
+                insert_json(
+                    &mut projection,
+                    "zfar",
+                    Json::number(f64::from(*zfar)).map_err(GltfError::Json)?,
+                )?;
+                insert_json(&mut entry, "orthographic", projection)?;
+            }
+        }
+        cameras_json.push(entry);
+    }
+    Ok(cameras_json)
+}
+
 fn encode_export_nodes(asset: &GltfAsset) -> Result<(Vec<Json>, Vec<Json>), GltfError> {
     let mut nodes = try_vec_capacity(asset.nodes.len(), "nodes JSON")?;
     let mut scene_roots = try_vec_capacity(asset.nodes.len(), "scene nodes JSON")?;
@@ -6985,6 +7835,15 @@ fn encode_export_nodes(asset: &GltfAsset) -> Result<(Vec<Json>, Vec<Json>), Gltf
                 children.push(json_usize(child, "node child")?);
             }
             insert_json(&mut object, "children", Json::Array(children))?;
+        }
+        if let Some(mesh) = node.mesh {
+            insert_json(&mut object, "mesh", json_usize(mesh, "node mesh")?)?;
+        }
+        if let Some(skin) = node.skin {
+            insert_json(&mut object, "skin", json_usize(skin, "node skin")?)?;
+        }
+        if let Some(camera) = node.camera {
+            insert_json(&mut object, "camera", json_usize(camera, "node camera")?)?;
         }
         match &node.transform {
             None => {}
@@ -7264,6 +8123,10 @@ fn validate_export_tables(asset: &GltfAsset, limits: &GltfLimits) -> Result<(), 
     ensure_count(asset.images.len(), limits.max_images, "images")?;
     ensure_count(asset.textures.len(), limits.max_textures, "textures")?;
     ensure_count(asset.samplers.len(), limits.max_samplers, "samplers")?;
+    ensure_count(asset.cameras.len(), limits.max_cameras, "cameras")?;
+    for (camera_index, camera) in asset.cameras.iter().enumerate() {
+        validate_export_camera(camera, camera_index, limits)?;
+    }
     for (image_index, image) in asset.images.iter().enumerate() {
         ensure_string_len(&image.name, "image name", limits)?;
         ensure_image_pixels(&image.texture, limits, &format!("images[{image_index}]"))?;
@@ -7291,6 +8154,104 @@ fn validate_export_tables(asset: &GltfAsset, limits: &GltfLimits) -> Result<(), 
     }
     for (material_index, material) in asset.materials.iter().enumerate() {
         validate_export_material(material, material_index, limits, asset.textures.len())?;
+    }
+    Ok(())
+}
+
+fn validate_export_camera(
+    camera: &GltfCamera,
+    index: usize,
+    limits: &GltfLimits,
+) -> Result<(), GltfError> {
+    let path = format!("cameras[{index}]");
+    if let Some(name) = &camera.name {
+        ensure_string_len(name, "camera name", limits)?;
+    }
+    match &camera.kind {
+        GltfCameraKind::Perspective {
+            yfov,
+            aspect_ratio,
+            znear,
+            zfar,
+        } => {
+            let projection = format!("{path}.perspective");
+            if !yfov.is_finite() {
+                return Err(GltfError::NonFinite(format!("{projection}.yfov")));
+            }
+            if *yfov <= 0.0 || *yfov > std::f32::consts::PI {
+                return Err(GltfError::InvalidCamera(format!(
+                    "{projection}.yfov={yfov} должен быть в диапазоне (0, PI]"
+                )));
+            }
+            if !znear.is_finite() {
+                return Err(GltfError::NonFinite(format!("{projection}.znear")));
+            }
+            if *znear <= 0.0 {
+                return Err(GltfError::InvalidCamera(format!(
+                    "{projection}.znear={znear} должен быть положительным"
+                )));
+            }
+            if let Some(aspect) = aspect_ratio {
+                if !aspect.is_finite() {
+                    return Err(GltfError::NonFinite(format!("{projection}.aspectRatio")));
+                }
+                if *aspect <= 0.0 {
+                    return Err(GltfError::InvalidCamera(format!(
+                        "{projection}.aspectRatio={aspect} должен быть положительным"
+                    )));
+                }
+            }
+            if let Some(far) = zfar {
+                if !far.is_finite() {
+                    return Err(GltfError::NonFinite(format!("{projection}.zfar")));
+                }
+                if *far <= *znear {
+                    return Err(GltfError::InvalidCamera(format!(
+                        "{projection}.zfar={far} должен быть больше znear={znear}"
+                    )));
+                }
+            }
+        }
+        GltfCameraKind::Orthographic {
+            xmag,
+            ymag,
+            znear,
+            zfar,
+        } => {
+            let projection = format!("{path}.orthographic");
+            if !xmag.is_finite() {
+                return Err(GltfError::NonFinite(format!("{projection}.xmag")));
+            }
+            if *xmag <= 0.0 {
+                return Err(GltfError::InvalidCamera(format!(
+                    "{projection}.xmag={xmag} должен быть положительным"
+                )));
+            }
+            if !ymag.is_finite() {
+                return Err(GltfError::NonFinite(format!("{projection}.ymag")));
+            }
+            if *ymag <= 0.0 {
+                return Err(GltfError::InvalidCamera(format!(
+                    "{projection}.ymag={ymag} должен быть положительным"
+                )));
+            }
+            if !znear.is_finite() {
+                return Err(GltfError::NonFinite(format!("{projection}.znear")));
+            }
+            if *znear < 0.0 {
+                return Err(GltfError::InvalidCamera(format!(
+                    "{projection}.znear={znear} должен быть неотрицательным"
+                )));
+            }
+            if !zfar.is_finite() {
+                return Err(GltfError::NonFinite(format!("{projection}.zfar")));
+            }
+            if *zfar <= *znear {
+                return Err(GltfError::InvalidCamera(format!(
+                    "{projection}.zfar={zfar} должен быть больше znear={znear}"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -7373,6 +8334,41 @@ fn validate_mesh_geometry(mesh: &MeshAsset, mesh_path: &str) -> Result<(), GltfE
                     "{mesh_path}.normals[{normal_index}]"
                 )));
             }
+        }
+    }
+    if let Some(colors) = mesh.colors() {
+        if colors.len() != mesh.vertices.len() {
+            return Err(GltfError::InvalidGltf(format!(
+                "{mesh_path}: число цветов {} не совпадает с числом вершин {}",
+                colors.len(),
+                mesh.vertices.len()
+            )));
+        }
+        for (color_index, color) in colors.iter().enumerate() {
+            for (component_index, component) in color.iter().enumerate() {
+                if !component.is_finite() {
+                    return Err(GltfError::NonFinite(format!(
+                        "{mesh_path}.colors[{color_index}][{component_index}]"
+                    )));
+                }
+                if !(0.0..=1.0).contains(component) {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{mesh_path}.colors[{color_index}][{component_index}]={component} вне диапазона [0, 1]"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(tangents) = mesh.tangents() {
+        if tangents.len() != mesh.vertices.len() {
+            return Err(GltfError::InvalidGltf(format!(
+                "{mesh_path}: число тангентов {} не совпадает с числом вершин {}",
+                tangents.len(),
+                mesh.vertices.len()
+            )));
+        }
+        for (tangent_index, tangent) in tangents.iter().enumerate() {
+            validate_gltf_tangent(tangent, mesh_path, tangent_index)?;
         }
     }
     for (index_position, &index) in mesh.indices.iter().enumerate() {
@@ -7558,21 +8554,120 @@ fn validate_export_node_transform(
     Ok(())
 }
 
+fn validate_export_scenes(
+    asset: &GltfAsset,
+    node_count: usize,
+    authored_nodes: bool,
+    limits: &GltfLimits,
+) -> Result<(), GltfError> {
+    if asset.scenes.is_empty() {
+        return Ok(());
+    }
+    for (scene_index, scene) in asset.scenes.iter().enumerate() {
+        let path = format!("scenes[{scene_index}]");
+        if let Some(name) = &scene.name {
+            ensure_string_len(name, "scene name", limits)?;
+        }
+        ensure_count(scene.roots.len(), limits.max_nodes, "scene nodes")?;
+        let mut seen = try_vec_capacity(node_count, "scene root flags")?;
+        seen.resize(node_count, false);
+        for (position, &root) in scene.roots.iter().enumerate() {
+            if root >= node_count {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.nodes[{position}] {root} вне диапазона узлов {node_count}"
+                )));
+            }
+            if authored_nodes {
+                let node = asset.nodes.get(root).ok_or_else(|| {
+                    GltfError::InvalidGltf(format!("{path}.nodes[{position}] недоступен"))
+                })?;
+                if node.parent.is_some() {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.nodes[{position}]: узел {root} не является корневым"
+                    )));
+                }
+            }
+            let slot = seen.get_mut(root).ok_or_else(|| {
+                GltfError::InvalidGltf(format!("{path}.nodes[{position}] вне диапазона"))
+            })?;
+            if *slot {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.nodes: повторяющийся корневой узел {root}"
+                )));
+            }
+            *slot = true;
+        }
+    }
+    if let Some(default_scene) = asset.default_scene {
+        if default_scene >= asset.scenes.len() {
+            return Err(GltfError::InvalidGltf(format!(
+                "scene {default_scene} вне диапазона сцен {}",
+                asset.scenes.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_export_node_camera(
+    node: &GltfNode,
+    camera_count: usize,
+    path: &str,
+) -> Result<(), GltfError> {
+    if let Some(camera) = node.camera {
+        if camera >= camera_count {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}.camera {camera} вне диапазона камер {camera_count}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_export_nodes(asset: &GltfAsset, limits: &GltfLimits) -> Result<(), GltfError> {
-    let node_count = if asset.nodes.is_empty() {
-        asset.meshes.len()
-    } else {
+    let authored_nodes = !asset.nodes.is_empty();
+    let node_count = if authored_nodes {
         asset.nodes.len()
+    } else {
+        asset.meshes.len()
     };
     ensure_count(node_count, limits.max_nodes, "nodes")?;
-    ensure_count(1, limits.max_scenes, "scenes")?;
-    if asset.nodes.is_empty() {
+    let scene_count = if asset.scenes.is_empty() {
+        1
+    } else {
+        asset.scenes.len()
+    };
+    ensure_count(scene_count, limits.max_scenes, "scenes")?;
+    validate_export_scenes(asset, node_count, authored_nodes, limits)?;
+    if !authored_nodes {
         return Ok(());
     }
     validate_asset_node_hierarchy(&asset.nodes)?;
     for (node_index, node) in asset.nodes.iter().enumerate() {
         let path = format!("nodes[{node_index}]");
         ensure_string_len(&node.name, "node name", limits)?;
+        if let Some(mesh) = node.mesh {
+            if mesh >= asset.meshes.len() {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.mesh {mesh} вне диапазона мешей {}",
+                    asset.meshes.len()
+                )));
+            }
+        }
+        if let Some(skin) = node.skin {
+            if node.mesh.is_none() {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.skin: по спецификации glTF skin требует mesh у того же узла"
+                )));
+            }
+            if skin >= asset.skins.len() {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.skin {skin} вне диапазона скинов {}",
+                    asset.skins.len()
+                )));
+            }
+        }
+        validate_export_node_camera(node, asset.cameras.len(), &path)?;
         if let Some(transform) = &node.transform {
             validate_export_node_transform(transform, &path)?;
         }
@@ -7816,6 +8911,7 @@ fn validate_export_animations(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // Exhaustive schema/GL command dispatch kept linear with strict validation order.
 fn validate_export_mesh(
     asset: &GltfAsset,
     mesh_index: usize,
@@ -7881,7 +8977,16 @@ fn validate_export_mesh(
             limits.max_indices_per_mesh,
             "indices per mesh",
         )?;
-        let base_accessor_count: usize = if mesh.normals().is_some() { 4 } else { 3 };
+        let mut base_accessor_count: usize = 3;
+        if mesh.normals().is_some() {
+            base_accessor_count += 1;
+        }
+        if mesh.colors().is_some() {
+            base_accessor_count += 1;
+        }
+        if mesh.tangents().is_some() {
+            base_accessor_count += 1;
+        }
         let accessor_count = base_accessor_count
             .checked_add(morph_accessors_per_primitive)
             .ok_or_else(|| {
@@ -9773,6 +10878,18 @@ mod tests {
         )
         .expect("mesh");
         let asset = GltfAsset::from_mesh(&mesh, "Плоский треугольник").expect("from_mesh");
+        assert_eq!(asset.nodes.len(), 1);
+        assert_eq!(asset.nodes[0].mesh, Some(0));
+        assert_eq!(asset.nodes[0].skin, None);
+        assert_eq!(asset.nodes[0].camera, None);
+        assert!(asset.cameras.is_empty());
+        assert_eq!(
+            asset.scenes,
+            vec![GltfScene {
+                name: None,
+                roots: vec![0],
+            }]
+        );
         let text = export_gltf_json(&asset).expect("export");
         let value = json::parse(&text).expect("json");
         let attributes = value
@@ -9905,6 +11022,11 @@ mod tests {
             textures: Vec::new(),
             samplers: Vec::new(),
             nodes: vec![GltfNode::default()],
+            cameras: Vec::new(),
+            scenes: vec![GltfScene {
+                name: None,
+                roots: vec![0],
+            }],
             skins: Vec::new(),
             animations: Vec::new(),
             node_count: 1,
@@ -9941,6 +11063,8 @@ mod tests {
             textures: Vec::new(),
             samplers: Vec::new(),
             nodes: Vec::new(),
+            cameras: Vec::new(),
+            scenes: Vec::new(),
             skins: Vec::new(),
             animations: Vec::new(),
             node_count: 7,
@@ -11051,6 +12175,892 @@ mod tests {
             inconsistent.node_world_transforms(),
             Err(GltfError::InvalidGltf(_))
         ));
+    }
+
+    #[test]
+    fn imports_node_mesh_and_skin_links_and_round_trips() {
+        let doc = TestDoc::new();
+        let text = doc.finish(
+            r#""nodes":[{"name":"rig","children":[1]},{"name":"mesh_node","mesh":0,"skin":0}],"skins":[{"name":"skin","joints":[0]}],"scenes":[{"name":"main","nodes":[0]}],"scene":0"#,
+        );
+        let asset = parse_gltf_json(&text).expect("node links");
+        assert_eq!(asset.nodes[0].mesh, None);
+        assert_eq!(asset.nodes[0].skin, None);
+        assert_eq!(asset.nodes[1].mesh, Some(0));
+        assert_eq!(asset.nodes[1].skin, Some(0));
+
+        let exported = export_gltf_json(&asset).expect("export node links");
+        let value = json::parse(&exported).expect("exported json");
+        let nodes = value.get("nodes").and_then(Json::as_array).expect("nodes");
+        assert!(nodes[0].get("mesh").is_none());
+        assert!(nodes[0].get("skin").is_none());
+        assert_eq!(nodes[1].get("mesh").and_then(Json::as_u64), Some(0));
+        assert_eq!(nodes[1].get("skin").and_then(Json::as_u64), Some(0));
+        assert_eq!(parse_gltf_json(&exported).expect("reparse"), asset);
+        let glb = export_glb(&asset).expect("export glb");
+        assert_eq!(
+            load_gltf_bytes(&glb, Path::new(".")).expect("load glb"),
+            asset
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_node_mesh_and_skin_links() {
+        let doc = TestDoc::new();
+        let cases = [
+            (r#""nodes":[{"mesh":1}]"#, "mesh range"),
+            (
+                r#""nodes":[{"skin":0}],"skins":[{"joints":[0]}]"#,
+                "skin without mesh",
+            ),
+            (
+                r#""nodes":[{"mesh":0,"skin":1}],"skins":[{"joints":[0]}]"#,
+                "skin range",
+            ),
+            (r#""nodes":[{"mesh":0,"skin":0}]"#, "skin table missing"),
+            (r#""nodes":[{"mesh":-1}]"#, "negative mesh"),
+            (r#""nodes":[{"mesh":0,"skin":"zero"}]"#, "skin type"),
+        ];
+        for (extra, label) in cases {
+            let text = doc.finish(extra);
+            assert!(
+                matches!(
+                    parse_gltf_json(&text).expect_err(label),
+                    GltfError::InvalidGltf(_)
+                ),
+                "case {label}"
+            );
+        }
+
+        let base = sample_export_asset();
+        let mut out_of_range_mesh = base.clone();
+        out_of_range_mesh.nodes[0].mesh = Some(1);
+        expect_export_json_error(&out_of_range_mesh, |error| {
+            matches!(error, GltfError::InvalidGltf(_))
+        });
+        let mut out_of_range_skin = base.clone();
+        out_of_range_skin.nodes[0].mesh = Some(0);
+        out_of_range_skin.nodes[0].skin = Some(0);
+        expect_export_json_error(&out_of_range_skin, |error| {
+            matches!(error, GltfError::InvalidGltf(_))
+        });
+        let mut skin_without_mesh = base.clone();
+        skin_without_mesh.nodes[0].mesh = None;
+        skin_without_mesh.nodes[0].skin = Some(0);
+        skin_without_mesh.skins.push(valid_export_skin());
+        expect_export_json_error(&skin_without_mesh, |error| {
+            matches!(error, GltfError::InvalidGltf(_))
+        });
+    }
+
+    #[test]
+    fn imports_multiple_scenes_and_round_trips() {
+        let doc = TestDoc::new();
+        let text = doc.finish(
+            r#""nodes":[{"name":"a","children":[2]},{"name":"b"},{"name":"c"}],"scenes":[{"name":"First","nodes":[1,0]},{"name":"Second","nodes":[1]},{"nodes":[]}],"scene":1"#,
+        );
+        let asset = parse_gltf_json(&text).expect("multi scenes");
+        assert_eq!(asset.scenes.len(), 3);
+        assert_eq!(asset.scene_count, 3);
+        assert_eq!(asset.default_scene, Some(1));
+        assert_eq!(
+            asset.scenes[0],
+            GltfScene {
+                name: Some("First".to_owned()),
+                roots: vec![1, 0],
+            }
+        );
+        assert_eq!(
+            asset.scenes[1],
+            GltfScene {
+                name: Some("Second".to_owned()),
+                roots: vec![1],
+            }
+        );
+        assert_eq!(
+            asset.scenes[2],
+            GltfScene {
+                name: None,
+                roots: Vec::new(),
+            }
+        );
+
+        let exported = export_gltf_json(&asset).expect("export multi scenes");
+        let value = json::parse(&exported).expect("exported json");
+        assert_eq!(value.get("scene").and_then(Json::as_u64), Some(1));
+        let scenes = value
+            .get("scenes")
+            .and_then(Json::as_array)
+            .expect("scenes");
+        assert_eq!(scenes.len(), 3);
+        assert_eq!(scenes[0].get("name").and_then(Json::as_str), Some("First"));
+        assert_eq!(
+            json_numbers(
+                scenes[0]
+                    .get("nodes")
+                    .and_then(Json::as_array)
+                    .expect("scene 0 nodes")
+            ),
+            vec![1.0, 0.0]
+        );
+        assert_eq!(scenes[1].get("name").and_then(Json::as_str), Some("Second"));
+        assert_eq!(
+            json_numbers(
+                scenes[1]
+                    .get("nodes")
+                    .and_then(Json::as_array)
+                    .expect("scene 1 nodes")
+            ),
+            vec![1.0]
+        );
+        assert!(scenes[2].get("name").is_none());
+        assert!(scenes[2].get("nodes").is_none());
+
+        let reparsed = parse_gltf_json(&exported).expect("reparse multi scenes");
+        assert_eq!(reparsed, asset);
+        assert_eq!(
+            export_gltf_json(&reparsed).expect("re-export multi scenes"),
+            exported
+        );
+        let glb = export_glb(&asset).expect("export multi scenes glb");
+        assert_eq!(
+            load_gltf_bytes(&glb, Path::new(".")).expect("load multi scenes glb"),
+            asset
+        );
+    }
+
+    #[test]
+    fn omits_default_scene_property_when_none_and_keeps_legacy_scene() {
+        let doc = TestDoc::new();
+        let text = doc.finish(r#""nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}]"#);
+        let asset = parse_gltf_json(&text).expect("no default scene");
+        assert_eq!(asset.default_scene, None);
+        let exported = export_gltf_json(&asset).expect("export no default scene");
+        let value = json::parse(&exported).expect("exported json");
+        assert!(value.get("scene").is_none());
+        assert_eq!(parse_gltf_json(&exported).expect("reparse"), asset);
+
+        let legacy = doc.finish(r#""nodes":[{"mesh":0}]"#);
+        let legacy_asset = parse_gltf_json(&legacy).expect("legacy no scenes");
+        assert!(legacy_asset.scenes.is_empty());
+        assert_eq!(legacy_asset.scene_count, 0);
+        let legacy_export = export_gltf_json(&legacy_asset).expect("legacy export");
+        let legacy_value = json::parse(&legacy_export).expect("legacy json");
+        assert_eq!(legacy_value.get("scene").and_then(Json::as_u64), Some(0));
+        let legacy_scenes = legacy_value
+            .get("scenes")
+            .and_then(Json::as_array)
+            .expect("legacy scenes");
+        assert_eq!(legacy_scenes.len(), 1);
+        assert_eq!(
+            json_numbers(
+                legacy_scenes[0]
+                    .get("nodes")
+                    .and_then(Json::as_array)
+                    .expect("legacy roots")
+            ),
+            vec![0.0]
+        );
+        let legacy_reparsed = parse_gltf_json(&legacy_export).expect("legacy reparse");
+        assert_eq!(legacy_reparsed.scene_count, 1);
+        assert_eq!(legacy_reparsed.default_scene, Some(0));
+        assert_eq!(
+            legacy_reparsed.scenes,
+            vec![GltfScene {
+                name: None,
+                roots: vec![0],
+            }]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn rejects_invalid_scenes_and_enforces_scene_limits() {
+        let doc = TestDoc::new();
+        let cases = [
+            (r#""nodes":[{}],"scenes":[{"nodes":[1]}]"#, "root range"),
+            (
+                r#""nodes":[{"children":[1]},{}],"scenes":[{"nodes":[1]}]"#,
+                "non-root",
+            ),
+            (
+                r#""nodes":[{}],"scenes":[{"nodes":[0,0]}]"#,
+                "duplicate root",
+            ),
+            (r#""scenes":[{"nodes":[0]}]"#, "no nodes"),
+            (r#""nodes":[{}],"scenes":[{"name":1}]"#, "name type"),
+            (r#""nodes":[{}],"scenes":[{"nodes":0}]"#, "nodes type"),
+            (r#""nodes":[{}],"scenes":[{}],"scene":1"#, "default range"),
+            (r#""nodes":[{}],"scenes":[{}],"scene":-1"#, "default type"),
+        ];
+        for (extra, label) in cases {
+            let text = doc.finish(extra);
+            assert!(
+                matches!(
+                    parse_gltf_json(&text).expect_err(label),
+                    GltfError::InvalidGltf(_)
+                ),
+                "case {label}"
+            );
+        }
+
+        let long_name = "с".repeat(GltfLimits::default().max_string_bytes + 1);
+        let too_long = doc.finish(&format!(
+            r#""nodes":[{{}}],"scenes":[{{"name":"{long_name}"}}]"#
+        ));
+        assert!(matches!(
+            parse_gltf_json(&too_long).expect_err("scene name limit"),
+            GltfError::LimitExceeded {
+                what: "scene name",
+                ..
+            }
+        ));
+        let two_scenes =
+            doc.finish(r#""nodes":[{}],"scenes":[{"nodes":[0]},{"nodes":[0]}],"scene":0"#);
+        let limits = GltfLimits {
+            max_scenes: 1,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            parse_gltf_json_with_limits(&two_scenes, &limits, None).expect_err("scene limit"),
+            GltfError::LimitExceeded {
+                what: "scenes",
+                value: 2,
+                limit: 1,
+            }
+        );
+        let too_many_roots = doc.finish(r#""nodes":[{}],"scenes":[{"nodes":[0,0,0]}]"#);
+        let limits = GltfLimits {
+            max_nodes: 1,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            parse_gltf_json_with_limits(&too_many_roots, &limits, None).expect_err("scene roots"),
+            GltfError::LimitExceeded {
+                what: "scene nodes",
+                value: 3,
+                limit: 1,
+            }
+        );
+
+        let base = sample_export_asset();
+        let mut root_out_of_range = base.clone();
+        root_out_of_range.scenes[0].roots = vec![2];
+        expect_export_json_error(&root_out_of_range, |error| {
+            matches!(error, GltfError::InvalidGltf(_))
+        });
+        let mut duplicate_root = base.clone();
+        duplicate_root.scenes[0].roots = vec![0, 0];
+        expect_export_json_error(&duplicate_root, |error| {
+            matches!(error, GltfError::InvalidGltf(_))
+        });
+        let mut non_root = base.clone();
+        non_root.nodes = vec![
+            GltfNode {
+                children: vec![1],
+                ..GltfNode::default()
+            },
+            GltfNode {
+                parent: Some(0),
+                mesh: Some(0),
+                ..GltfNode::default()
+            },
+        ];
+        non_root.scenes[0].roots = vec![1];
+        expect_export_json_error(&non_root, |error| {
+            matches!(error, GltfError::InvalidGltf(_))
+        });
+        let mut bad_default = base.clone();
+        bad_default.scenes.push(GltfScene {
+            name: None,
+            roots: vec![0],
+        });
+        bad_default.default_scene = Some(2);
+        expect_export_json_error(&bad_default, |error| {
+            matches!(error, GltfError::InvalidGltf(_))
+        });
+        let mut long_scene_name = base.clone();
+        long_scene_name.scenes[0].name = Some(long_name);
+        expect_export_json_error(&long_scene_name, |error| {
+            matches!(
+                error,
+                GltfError::LimitExceeded {
+                    what: "scene name",
+                    ..
+                }
+            )
+        });
+        let mut two = base.clone();
+        two.scenes.push(GltfScene {
+            name: Some("Second".to_owned()),
+            roots: vec![0],
+        });
+        let limits = GltfLimits {
+            max_scenes: 1,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            export_gltf_json_with_limits(&two, &limits).expect_err("export scene limit"),
+            GltfError::LimitExceeded {
+                what: "scenes",
+                value: 2,
+                limit: 1,
+            }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn imports_and_round_trips_cameras() {
+        let doc = TestDoc::new();
+        let text = doc.finish(
+            r#""nodes":[{"name":"camera_node","camera":0},{"name":"mesh_camera","mesh":0,"camera":1},{"name":"ortho_camera","children":[3],"camera":2},{"name":"child"}],"cameras":[{"name":"Main","type":"perspective","perspective":{"yfov":0.8,"aspectRatio":1.5,"znear":0.1,"zfar":100.0}},{"type":"perspective","perspective":{"yfov":1.2,"znear":0.01}},{"name":"Top","type":"orthographic","orthographic":{"xmag":2.0,"ymag":1.5,"znear":0.0,"zfar":50.0}}],"scenes":[{"name":"main","nodes":[0,2]}],"scene":0"#,
+        );
+        let asset = parse_gltf_json(&text).expect("cameras");
+        assert_eq!(asset.cameras.len(), 3);
+        assert_eq!(asset.cameras[0].name.as_deref(), Some("Main"));
+        match &asset.cameras[0].kind {
+            GltfCameraKind::Perspective {
+                yfov,
+                aspect_ratio,
+                znear,
+                zfar,
+            } => {
+                assert!(approx(*yfov, 0.8));
+                assert!(approx(aspect_ratio.expect("aspect"), 1.5));
+                assert!(approx(*znear, 0.1));
+                assert!(approx(zfar.expect("zfar"), 100.0));
+            }
+            other @ GltfCameraKind::Orthographic { .. } => {
+                panic!("expected perspective, got {other:?}")
+            }
+        }
+        assert_eq!(asset.cameras[1].name, None);
+        match &asset.cameras[1].kind {
+            GltfCameraKind::Perspective {
+                yfov,
+                aspect_ratio,
+                znear,
+                zfar,
+            } => {
+                assert!(approx(*yfov, 1.2));
+                assert_eq!(*aspect_ratio, None);
+                assert!(approx(*znear, 0.01));
+                assert_eq!(*zfar, None);
+            }
+            other @ GltfCameraKind::Orthographic { .. } => {
+                panic!("expected perspective, got {other:?}")
+            }
+        }
+        assert_eq!(asset.cameras[2].name.as_deref(), Some("Top"));
+        match &asset.cameras[2].kind {
+            GltfCameraKind::Orthographic {
+                xmag,
+                ymag,
+                znear,
+                zfar,
+            } => {
+                assert!(approx(*xmag, 2.0));
+                assert!(approx(*ymag, 1.5));
+                assert_eq!(*znear, 0.0);
+                assert!(approx(*zfar, 50.0));
+            }
+            other @ GltfCameraKind::Perspective { .. } => {
+                panic!("expected orthographic, got {other:?}")
+            }
+        }
+        assert_eq!(asset.nodes[0].camera, Some(0));
+        assert_eq!(asset.nodes[0].mesh, None);
+        assert_eq!(asset.nodes[1].camera, Some(1));
+        assert_eq!(asset.nodes[1].mesh, Some(0));
+        assert_eq!(asset.nodes[2].camera, Some(2));
+        assert_eq!(asset.nodes[3].camera, None);
+        let kind_alias: GltfCameraType = asset.cameras[0].kind.clone();
+        assert!(matches!(kind_alias, GltfCameraKind::Perspective { .. }));
+
+        let exported = export_gltf_json(&asset).expect("export cameras");
+        assert_eq!(export_gltf_json(&asset).expect("again"), exported);
+        let value = json::parse(&exported).expect("exported json");
+        let cameras = value
+            .get("cameras")
+            .and_then(Json::as_array)
+            .expect("cameras");
+        assert_eq!(cameras.len(), 3);
+        assert_eq!(cameras[0].get("name").and_then(Json::as_str), Some("Main"));
+        assert_eq!(
+            cameras[0].get("type").and_then(Json::as_str),
+            Some("perspective")
+        );
+        let perspective = cameras[0].get("perspective").expect("camera 0 perspective");
+        assert!(perspective.get("aspectRatio").is_some());
+        assert!(perspective.get("zfar").is_some());
+        assert!(matches!(
+            perspective.get("znear"),
+            Some(Json::Number(number)) if approx(*number as f32, 0.1)
+        ));
+        assert!(cameras[1].get("name").is_none());
+        let perspective1 = cameras[1].get("perspective").expect("camera 1 perspective");
+        assert!(perspective1.get("aspectRatio").is_none());
+        assert!(perspective1.get("zfar").is_none());
+        assert_eq!(
+            cameras[2].get("type").and_then(Json::as_str),
+            Some("orthographic")
+        );
+        let orthographic = cameras[2]
+            .get("orthographic")
+            .expect("camera 2 orthographic");
+        assert!(matches!(
+            orthographic.get("xmag"),
+            Some(Json::Number(number)) if approx(*number as f32, 2.0)
+        ));
+        assert!(matches!(
+            orthographic.get("znear"),
+            Some(Json::Number(number)) if *number == 0.0
+        ));
+        let nodes = value.get("nodes").and_then(Json::as_array).expect("nodes");
+        assert_eq!(nodes[0].get("camera").and_then(Json::as_u64), Some(0));
+        assert!(nodes[0].get("mesh").is_none());
+        assert_eq!(nodes[1].get("camera").and_then(Json::as_u64), Some(1));
+        assert_eq!(nodes[1].get("mesh").and_then(Json::as_u64), Some(0));
+        assert_eq!(nodes[2].get("camera").and_then(Json::as_u64), Some(2));
+        assert!(nodes[3].get("camera").is_none());
+
+        let reparsed = parse_gltf_json(&exported).expect("reparse cameras");
+        assert_eq!(reparsed, asset);
+        assert_eq!(export_gltf_json(&reparsed).expect("re-export"), exported);
+        let glb = export_glb(&asset).expect("export glb cameras");
+        assert_eq!(export_glb(&asset).expect("again glb"), glb);
+        assert_eq!(
+            load_gltf_bytes(&glb, Path::new(".")).expect("load glb cameras"),
+            asset
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn rejects_invalid_cameras() {
+        let doc = TestDoc::new();
+        let unknown_type =
+            doc.finish(r#""cameras":[{"type":"fisheye","perspective":{"yfov":1.0,"znear":0.1}}]"#);
+        assert_eq!(
+            parse_gltf_json(&unknown_type).expect_err("unknown camera type"),
+            GltfError::UnsupportedCameraType("fisheye".into())
+        );
+
+        let invalid_cases = [
+            (
+                r#""cameras":[{"perspective":{"yfov":1.0,"znear":0.1}}]"#,
+                "missing type",
+            ),
+            (
+                r#""cameras":[{"type":0,"perspective":{"yfov":1.0,"znear":0.1}}]"#,
+                "type not string",
+            ),
+            (
+                r#""cameras":[{"type":"perspective"}]"#,
+                "missing perspective",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic"}]"#,
+                "missing orthographic",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":1.0}}]"#,
+                "missing znear",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"znear":0.1}}]"#,
+                "missing yfov",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":1.0,"ymag":1.0,"znear":0.0,"zfar":1.0},"perspective":{"yfov":1.0,"znear":0.1}}]"#,
+                "both projections",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":0.0,"znear":0.1}}]"#,
+                "yfov zero",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":-0.5,"znear":0.1}}]"#,
+                "yfov negative",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":3.2,"znear":0.1}}]"#,
+                "yfov above PI",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":0.0}}]"#,
+                "perspective znear zero",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":-0.1}}]"#,
+                "perspective znear negative",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":0.1,"aspectRatio":0.0}}]"#,
+                "aspect zero",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":0.1,"aspectRatio":-2.0}}]"#,
+                "aspect negative",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":0.1,"zfar":0.1}}]"#,
+                "zfar equals znear",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":0.1,"zfar":0.05}}]"#,
+                "zfar below znear",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":"wide","znear":0.1}}]"#,
+                "yfov not number",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":[]}]"#,
+                "perspective not object",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"ymag":1.0,"znear":0.0,"zfar":1.0}}]"#,
+                "missing xmag",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":1.0,"znear":0.0,"zfar":1.0}}]"#,
+                "missing ymag",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":1.0,"ymag":1.0,"zfar":1.0}}]"#,
+                "missing ortho znear",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":1.0,"ymag":1.0,"znear":0.0}}]"#,
+                "missing zfar",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":0.0,"ymag":1.0,"znear":0.0,"zfar":1.0}}]"#,
+                "xmag zero",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":1.0,"ymag":-1.0,"znear":0.0,"zfar":1.0}}]"#,
+                "ymag negative",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":1.0,"ymag":1.0,"znear":-0.1,"zfar":1.0}}]"#,
+                "ortho znear negative",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":1.0,"ymag":1.0,"znear":1.0,"zfar":1.0}}]"#,
+                "ortho zfar equals znear",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":1.0,"ymag":1.0,"znear":1.0,"zfar":0.5}}]"#,
+                "ortho zfar below znear",
+            ),
+            (
+                r#""cameras":[{"name":1,"type":"perspective","perspective":{"yfov":1.0,"znear":0.1}}]"#,
+                "name not string",
+            ),
+        ];
+        for (extra, label) in invalid_cases {
+            let text = doc.finish(extra);
+            assert!(
+                matches!(
+                    parse_gltf_json(&text).expect_err(label),
+                    GltfError::InvalidCamera(_)
+                ),
+                "case {label}"
+            );
+        }
+
+        let non_finite_cases = [
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":1e39,"znear":0.1}}]"#,
+                "yfov overflow",
+            ),
+            (
+                r#""cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":1e39}}]"#,
+                "znear overflow",
+            ),
+            (
+                r#""cameras":[{"type":"orthographic","orthographic":{"xmag":1e39,"ymag":1.0,"znear":0.0,"zfar":1.0}}]"#,
+                "xmag overflow",
+            ),
+        ];
+        for (extra, label) in non_finite_cases {
+            let text = doc.finish(extra);
+            assert!(
+                matches!(
+                    parse_gltf_json(&text).expect_err(label),
+                    GltfError::NonFinite(_)
+                ),
+                "case {label}"
+            );
+        }
+        let json_overflow = doc.finish(
+            r#""cameras":[{"type":"perspective","perspective":{"yfov":1e400,"znear":0.1}}]"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&json_overflow).expect_err("json number overflow"),
+            GltfError::Json(JsonError::NonFinite)
+        ));
+
+        let boundary = doc.finish(
+            r#""cameras":[{"type":"perspective","perspective":{"yfov":3.1415927,"znear":1.0,"zfar":2.0}}]"#,
+        );
+        let boundary_asset = parse_gltf_json(&boundary).expect("yfov PI boundary");
+        match &boundary_asset.cameras[0].kind {
+            GltfCameraKind::Perspective { yfov, .. } => {
+                assert!(approx(*yfov, std::f32::consts::PI));
+            }
+            other @ GltfCameraKind::Orthographic { .. } => {
+                panic!("expected perspective, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn camera_limits_node_refs_and_export_validation() {
+        let doc = TestDoc::new();
+        let two_cameras = doc.finish(
+            r#""cameras":[{"type":"perspective","perspective":{"yfov":1.0,"znear":0.1}},{"type":"orthographic","orthographic":{"xmag":1.0,"ymag":1.0,"znear":0.0,"zfar":1.0}}]"#,
+        );
+        let limits = GltfLimits {
+            max_cameras: 1,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            parse_gltf_json_with_limits(&two_cameras, &limits, None).expect_err("cameras limit"),
+            GltfError::LimitExceeded {
+                what: "cameras",
+                value: 2,
+                limit: 1
+            }
+        );
+        let long_name = "к".repeat(GltfLimits::default().max_string_bytes + 1);
+        let too_long_name = doc.finish(&format!(
+            r#""cameras":[{{"name":"{long_name}","type":"perspective","perspective":{{"yfov":1.0,"znear":0.1}}}}]"#
+        ));
+        assert!(matches!(
+            parse_gltf_json(&too_long_name).expect_err("camera name limit"),
+            GltfError::LimitExceeded {
+                what: "camera name",
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(r#""cameras":[1]"#)).expect_err("camera entry type"),
+            GltfError::InvalidGltf(_)
+        ));
+
+        let valid_camera = r#"{"type":"perspective","perspective":{"yfov":1.0,"znear":0.1}}"#;
+        let node_cases = [
+            (
+                format!(r#""cameras":[{valid_camera}],"nodes":[{{"camera":1}}]"#),
+                "camera range",
+            ),
+            (
+                r#""nodes":[{"camera":0}]"#.to_owned(),
+                "camera table missing",
+            ),
+            (
+                format!(r#""cameras":[{valid_camera}],"nodes":[{{"camera":-1}}]"#),
+                "camera negative",
+            ),
+            (
+                format!(r#""cameras":[{valid_camera}],"nodes":[{{"camera":"0"}}]"#),
+                "camera type",
+            ),
+        ];
+        for (extra, label) in node_cases {
+            let text = doc.finish(&extra);
+            assert!(
+                matches!(
+                    parse_gltf_json(&text).expect_err(label),
+                    GltfError::InvalidGltf(_)
+                ),
+                "case {label}"
+            );
+        }
+
+        let base = sample_export_asset();
+        let mut one_camera = base.clone();
+        one_camera.cameras.push(GltfCamera {
+            name: None,
+            kind: GltfCameraKind::Perspective {
+                yfov: 1.0,
+                aspect_ratio: None,
+                znear: 0.1,
+                zfar: None,
+            },
+        });
+        let limits = GltfLimits {
+            max_cameras: 0,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            export_gltf_json_with_limits(&one_camera, &limits).expect_err("export camera limit"),
+            GltfError::LimitExceeded {
+                what: "cameras",
+                value: 1,
+                limit: 0
+            }
+        );
+        let mut long_export_name = one_camera.clone();
+        long_export_name.cameras[0].name =
+            Some("к".repeat(GltfLimits::default().max_string_bytes + 1));
+        expect_export_json_error(&long_export_name, |error| {
+            matches!(
+                error,
+                GltfError::LimitExceeded {
+                    what: "camera name",
+                    ..
+                }
+            )
+        });
+        let mut node_camera_out_of_range = base.clone();
+        node_camera_out_of_range.nodes[0].camera = Some(0);
+        expect_export_json_error(&node_camera_out_of_range, |error| {
+            matches!(error, GltfError::InvalidGltf(_))
+        });
+
+        let check_export = |camera: GltfCamera, check: fn(&GltfError) -> bool, label: &str| {
+            let mut asset = base.clone();
+            asset.cameras.push(camera);
+            let error = export_gltf_json(&asset).expect_err(label);
+            assert!(check(&error), "case {label}: {error:?}");
+        };
+        let perspective =
+            |yfov: f32, aspect_ratio: Option<f32>, znear: f32, zfar: Option<f32>| GltfCamera {
+                name: None,
+                kind: GltfCameraKind::Perspective {
+                    yfov,
+                    aspect_ratio,
+                    znear,
+                    zfar,
+                },
+            };
+        let orthographic = |xmag: f32, ymag: f32, znear: f32, zfar: f32| GltfCamera {
+            name: None,
+            kind: GltfCameraKind::Orthographic {
+                xmag,
+                ymag,
+                znear,
+                zfar,
+            },
+        };
+        let is_invalid = |error: &GltfError| matches!(error, GltfError::InvalidCamera(_));
+        let is_non_finite = |error: &GltfError| matches!(error, GltfError::NonFinite(_));
+        check_export(
+            perspective(f32::NAN, None, 0.1, None),
+            is_non_finite,
+            "yfov NaN",
+        );
+        check_export(
+            perspective(f32::INFINITY, None, 0.1, None),
+            is_non_finite,
+            "yfov Inf",
+        );
+        check_export(perspective(0.0, None, 0.1, None), is_invalid, "yfov zero");
+        check_export(
+            perspective(std::f32::consts::PI + 0.1, None, 0.1, None),
+            is_invalid,
+            "yfov above PI",
+        );
+        check_export(perspective(1.0, None, 0.0, None), is_invalid, "znear zero");
+        check_export(
+            perspective(1.0, None, -1.0, None),
+            is_invalid,
+            "znear negative",
+        );
+        check_export(
+            perspective(1.0, None, f32::NAN, None),
+            is_non_finite,
+            "znear NaN",
+        );
+        check_export(
+            perspective(1.0, Some(0.0), 0.1, None),
+            is_invalid,
+            "aspect zero",
+        );
+        check_export(
+            perspective(1.0, Some(-1.0), 0.1, None),
+            is_invalid,
+            "aspect negative",
+        );
+        check_export(
+            perspective(1.0, Some(f32::NAN), 0.1, None),
+            is_non_finite,
+            "aspect NaN",
+        );
+        check_export(
+            perspective(1.0, None, 0.1, Some(0.1)),
+            is_invalid,
+            "zfar equals znear",
+        );
+        check_export(
+            perspective(1.0, None, 0.1, Some(0.05)),
+            is_invalid,
+            "zfar below znear",
+        );
+        check_export(
+            perspective(1.0, None, 0.1, Some(f32::NAN)),
+            is_non_finite,
+            "zfar NaN",
+        );
+        check_export(orthographic(0.0, 1.0, 0.0, 1.0), is_invalid, "xmag zero");
+        check_export(
+            orthographic(f32::NAN, 1.0, 0.0, 1.0),
+            is_non_finite,
+            "xmag NaN",
+        );
+        check_export(
+            orthographic(1.0, -1.0, 0.0, 1.0),
+            is_invalid,
+            "ymag negative",
+        );
+        check_export(
+            orthographic(1.0, f32::INFINITY, 0.0, 1.0),
+            is_non_finite,
+            "ymag Inf",
+        );
+        check_export(
+            orthographic(1.0, 1.0, -0.01, 1.0),
+            is_invalid,
+            "ortho znear negative",
+        );
+        check_export(
+            orthographic(1.0, 1.0, f32::NAN, 1.0),
+            is_non_finite,
+            "ortho znear NaN",
+        );
+        check_export(
+            orthographic(1.0, 1.0, 1.0, 1.0),
+            is_invalid,
+            "ortho zfar equals znear",
+        );
+        check_export(
+            orthographic(1.0, 1.0, 1.0, f32::NAN),
+            is_non_finite,
+            "ortho zfar NaN",
+        );
+
+        let mut bad_glb = base.clone();
+        bad_glb.cameras.push(perspective(f32::NAN, None, 0.1, None));
+        assert!(matches!(export_glb(&bad_glb), Err(GltfError::NonFinite(_))));
+    }
+
+    #[test]
+    fn absence_of_cameras_keeps_prior_document_shape() {
+        let original = sample_export_asset();
+        assert!(original.cameras.is_empty());
+        assert!(original.nodes.iter().all(|node| node.camera.is_none()));
+        let text = export_gltf_json(&original).expect("export without cameras");
+        let value = json::parse(&text).expect("json");
+        assert!(value.get("cameras").is_none());
+        let nodes = value.get("nodes").and_then(Json::as_array).expect("nodes");
+        assert!(nodes.iter().all(|node| node.get("camera").is_none()));
+        assert_eq!(parse_gltf_json(&text).expect("reparse"), original);
     }
 
     #[test]
@@ -13449,5 +15459,498 @@ mod tests {
             ..GltfLimits::default()
         };
         export_gltf_json_with_limits(&original, &limits).expect("exact morph limit");
+    }
+
+    fn assert_vec4_approx(actual: [f32; 4], expected: [f32; 4]) {
+        for (a, e) in actual.into_iter().zip(expected) {
+            assert!(approx(a, e), "expected {expected:?}, got {actual:?}");
+        }
+    }
+
+    fn extra_attribute_doc(attribute_name: &str, accessor_template: &str, raw: &[u8]) -> String {
+        let mut doc = TestDoc::new();
+        let view = doc.add_view(raw);
+        let accessor_json = accessor_template.replace("{VIEW}", &view.to_string());
+        let accessor = doc.add_accessor(accessor_json);
+        doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"{attribute_name}":{accessor}}},"indices":3}}]}}"#
+            ),
+            "",
+        )
+    }
+
+    #[test]
+    fn imports_color0_vec3_vec4_float_and_tangent() {
+        let mut doc = TestDoc::new();
+        let colors3 =
+            doc.add_f32_accessor("VEC3", &[1.0, 0.0, 0.5, 0.25, 0.5, 0.75, 0.0, 0.0, 0.0]);
+        let tangents = doc.add_f32_accessor(
+            "VEC4",
+            &[1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0],
+        );
+        let text = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":{colors3},"TANGENT":{tangents}}},"indices":3}}]}}"#
+            ),
+            "",
+        );
+        let asset = parse_gltf_json(&text).expect("color/tangent vec3");
+        let mesh = &asset.meshes[0];
+        let colors = mesh.colors().expect("colors");
+        assert_eq!(colors.len(), 3);
+        assert_vec4_approx(colors[0], [1.0, 0.0, 0.5, 1.0]);
+        assert_vec4_approx(colors[1], [0.25, 0.5, 0.75, 1.0]);
+        assert_vec4_approx(colors[2], [0.0, 0.0, 0.0, 1.0]);
+        let tangent_slice = mesh.tangents().expect("tangents");
+        assert_eq!(tangent_slice.len(), 3);
+        assert_vec4_approx(tangent_slice[0], [1.0, 0.0, 0.0, 1.0]);
+        assert_vec4_approx(tangent_slice[1], [0.0, 1.0, 0.0, -1.0]);
+        assert_vec4_approx(tangent_slice[2], [0.0, 0.0, 1.0, 1.0]);
+
+        let mut doc = TestDoc::new();
+        let colors4 = doc.add_f32_accessor(
+            "VEC4",
+            &[0.1, 0.2, 0.3, 0.4, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        );
+        let text = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":{colors4}}},"indices":3}}]}}"#
+            ),
+            "",
+        );
+        let asset = parse_gltf_json(&text).expect("color vec4");
+        let mesh = &asset.meshes[0];
+        let colors = mesh.colors().expect("colors");
+        assert_vec4_approx(colors[0], [0.1, 0.2, 0.3, 0.4]);
+        assert_vec4_approx(colors[1], [1.0, 1.0, 1.0, 1.0]);
+        assert_vec4_approx(colors[2], [0.0, 0.0, 0.0, 0.0]);
+        assert!(mesh.tangents().is_none());
+    }
+
+    #[test]
+    fn imports_normalized_ubyte_and_ushort_color0() {
+        let ubyte_view = TestDoc::new();
+        let mut doc = ubyte_view;
+        let raw = [0_u8, 51, 128, 255, 255, 0, 255, 51, 10, 20, 30, 40];
+        let view = doc.add_view(&raw);
+        let accessor = doc.add_accessor(format!(
+            r#"{{"bufferView":{view},"componentType":5121,"normalized":true,"count":3,"type":"VEC4"}}"#
+        ));
+        let text = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":{accessor}}},"indices":3}}]}}"#
+            ),
+            "",
+        );
+        let asset = parse_gltf_json(&text).expect("ubyte colors");
+        let colors = asset.meshes[0].colors().expect("colors");
+        assert_vec4_approx(colors[0], [0.0, 51.0 / 255.0, 128.0 / 255.0, 1.0]);
+        assert_vec4_approx(colors[1], [1.0, 0.0, 1.0, 51.0 / 255.0]);
+        assert_vec4_approx(
+            colors[2],
+            [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0],
+        );
+
+        let mut doc = TestDoc::new();
+        let mut raw = Vec::new();
+        push_u16(&mut raw, &[0, 32_768, 65_535, 65_535, 0, 16_384, 1, 2, 3]);
+        let view = doc.add_view(&raw);
+        let accessor = doc.add_accessor(format!(
+            r#"{{"bufferView":{view},"componentType":5123,"normalized":true,"count":3,"type":"VEC3"}}"#
+        ));
+        let text = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":{accessor}}},"indices":3}}]}}"#
+            ),
+            "",
+        );
+        let asset = parse_gltf_json(&text).expect("ushort colors");
+        let colors = asset.meshes[0].colors().expect("colors");
+        assert_vec4_approx(colors[0], [0.0, 32_768.0 / 65_535.0, 1.0, 1.0]);
+        assert_vec4_approx(colors[1], [1.0, 0.0, 16_384.0 / 65_535.0, 1.0]);
+        assert_vec4_approx(
+            colors[2],
+            [1.0 / 65_535.0, 2.0 / 65_535.0, 3.0 / 65_535.0, 1.0],
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_color0_and_tangent_attributes() {
+        let mut raw_f32 = Vec::new();
+        push_f32(&mut raw_f32, &[1.0; 12]);
+        let vec4_float = r#"{"bufferView":{VIEW},"componentType":5126,"count":3,"type":"VEC4"}"#;
+        let vec3_float = r#"{"bufferView":{VIEW},"componentType":5126,"count":3,"type":"VEC3"}"#;
+        let vec2_float = r#"{"bufferView":{VIEW},"componentType":5126,"count":3,"type":"VEC2"}"#;
+
+        // COLOR_0 must be VEC3/VEC4 and FLOAT or normalized UNSIGNED_BYTE/SHORT.
+        let mut raw_vec2 = Vec::new();
+        push_f32(&mut raw_vec2, &[0.0; 6]);
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc("COLOR_0", vec2_float, &raw_vec2))
+                .expect_err("vec2 color"),
+            GltfError::InvalidAccessor(_)
+        ));
+        let ubyte_raw = [0_u8; 12];
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc(
+                "COLOR_0",
+                r#"{"bufferView":{VIEW},"componentType":5121,"count":3,"type":"VEC4"}"#,
+                &ubyte_raw
+            ))
+            .expect_err("unnormalized ubyte"),
+            GltfError::InvalidAccessor(_)
+        ));
+        let uint_raw = [0_u8; 48];
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc(
+                "COLOR_0",
+                r#"{"bufferView":{VIEW},"componentType":5125,"normalized":true,"count":3,"type":"VEC4"}"#,
+                &uint_raw
+            ))
+            .expect_err("uint color"),
+            GltfError::InvalidAccessor(_)
+        ));
+        let mut raw_count = Vec::new();
+        push_f32(&mut raw_count, &[1.0; 8]);
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc(
+                "COLOR_0",
+                r#"{"bufferView":{VIEW},"componentType":5126,"count":2,"type":"VEC4"}"#,
+                &raw_count
+            ))
+            .expect_err("color count"),
+            GltfError::InvalidAccessor(_)
+        ));
+
+        // Out-of-range and non-finite color values are rejected.
+        let mut raw_range = Vec::new();
+        push_f32(
+            &mut raw_range,
+            &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.5, 1.0, 0.0, 0.0, 0.0, 0.0],
+        );
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc("COLOR_0", vec4_float, &raw_range))
+                .expect_err("color range"),
+            GltfError::InvalidGltf(_)
+        ));
+        let mut raw_negative = raw_range.clone();
+        raw_negative[24..28].copy_from_slice(&(-0.1_f32).to_le_bytes());
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc("COLOR_0", vec4_float, &raw_negative))
+                .expect_err("color negative"),
+            GltfError::InvalidGltf(_)
+        ));
+        let mut raw_nan = raw_f32.clone();
+        raw_nan[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc("COLOR_0", vec4_float, &raw_nan))
+                .expect_err("color nan"),
+            GltfError::NonFinite(_)
+        ));
+
+        // TANGENT must be VEC4 FLOAT, non-zero xyz, and w == ±1.
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc("TANGENT", vec3_float, &raw_f32))
+                .expect_err("tangent vec3"),
+            GltfError::InvalidAccessor(_)
+        ));
+        let mut raw_tangent = Vec::new();
+        push_f32(
+            &mut raw_tangent,
+            &[1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 1.0, 1.0],
+        );
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc("TANGENT", vec4_float, &raw_tangent))
+                .expect_err("tangent w"),
+            GltfError::InvalidGltf(_)
+        ));
+        let mut raw_zero = raw_f32.clone();
+        raw_zero[16..28].copy_from_slice(&[0_u8; 12]);
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc("TANGENT", vec4_float, &raw_zero))
+                .expect_err("tangent zero xyz"),
+            GltfError::InvalidGltf(_)
+        ));
+        let mut raw_count_tangent = Vec::new();
+        push_f32(&mut raw_count_tangent, &[1.0; 8]);
+        assert!(matches!(
+            parse_gltf_json(&extra_attribute_doc(
+                "TANGENT",
+                r#"{"bufferView":{VIEW},"componentType":5126,"count":2,"type":"VEC4"}"#,
+                &raw_count_tangent
+            ))
+            .expect_err("tangent count"),
+            GltfError::InvalidAccessor(_)
+        ));
+    }
+
+    #[test]
+    fn supports_sparse_color0_and_tangent_accessors() {
+        let mut doc = TestDoc::new();
+        let color_indices_view = doc.add_view(&[1_u8]);
+        let mut color_patch = Vec::new();
+        push_f32(&mut color_patch, &[0.25, 0.5, 0.75, 1.0]);
+        let color_values_view = doc.add_view(&color_patch);
+        let sparse_color = doc.add_accessor(format!(
+            r#"{{"componentType":5126,"count":3,"type":"VEC4","sparse":{{"count":1,{}}}}}"#,
+            sparse_refs(color_indices_view, color_values_view)
+        ));
+        let tangent_indices_view = doc.add_view(&[0_u8, 1, 2]);
+        let mut tangent_patch = Vec::new();
+        push_f32(
+            &mut tangent_patch,
+            &[1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0],
+        );
+        let tangent_values_view = doc.add_view(&tangent_patch);
+        let sparse_tangent = doc.add_accessor(format!(
+            r#"{{"componentType":5126,"count":3,"type":"VEC4","sparse":{{"count":3,{}}}}}"#,
+            sparse_refs(tangent_indices_view, tangent_values_view)
+        ));
+        let text = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":{sparse_color},"TANGENT":{sparse_tangent}}},"indices":3}}]}}"#
+            ),
+            "",
+        );
+        let asset = parse_gltf_json(&text).expect("sparse color/tangent");
+        let mesh = &asset.meshes[0];
+        let colors = mesh.colors().expect("colors");
+        assert_vec4_approx(colors[0], [0.0, 0.0, 0.0, 0.0]);
+        assert_vec4_approx(colors[1], [0.25, 0.5, 0.75, 1.0]);
+        assert_vec4_approx(colors[2], [0.0, 0.0, 0.0, 0.0]);
+        let tangents = mesh.tangents().expect("tangents");
+        assert_vec4_approx(tangents[0], [1.0, 0.0, 0.0, 1.0]);
+        assert_vec4_approx(tangents[1], [0.0, 1.0, 0.0, -1.0]);
+        assert_vec4_approx(tangents[2], [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn merges_color0_and_tangent_across_primitives_and_rejects_mixed_presence() {
+        let mut doc = TestDoc::new();
+        let colors_view = doc.add_view(&{
+            let mut raw = Vec::new();
+            push_f32(
+                &mut raw,
+                &[1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0],
+            );
+            raw
+        });
+        let color_accessor = doc.add_accessor(format!(
+            r#"{{"bufferView":{colors_view},"componentType":5126,"count":3,"type":"VEC4"}}"#
+        ));
+        let tangents_view = doc.add_view(&{
+            let mut raw = Vec::new();
+            push_f32(
+                &mut raw,
+                &[1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0],
+            );
+            raw
+        });
+        let tangent_accessor = doc.add_accessor(format!(
+            r#"{{"bufferView":{tangents_view},"componentType":5126,"count":3,"type":"VEC4"}}"#
+        ));
+        let both = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":{color_accessor},"TANGENT":{tangent_accessor}}},"indices":3}},{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":{color_accessor},"TANGENT":{tangent_accessor}}},"indices":3}}]}}"#
+            ),
+            "",
+        );
+        let asset = parse_gltf_json(&both).expect("merged attributes");
+        let mesh = &asset.meshes[0];
+        assert_eq!(mesh.vertices.len(), 6);
+        assert_eq!(mesh.colors().expect("colors").len(), 6);
+        assert_eq!(mesh.tangents().expect("tangents").len(), 6);
+        assert_vec4_approx(mesh.colors().expect("colors")[3], [1.0, 0.0, 0.0, 1.0]);
+        assert_vec4_approx(mesh.tangents().expect("tangents")[4], [0.0, 1.0, 0.0, -1.0]);
+        assert_eq!(asset.primitive_ranges[0].len(), 2);
+        assert_eq!(asset.primitive_ranges[0][1].vertex_start, 3);
+
+        // COLOR_0 present on only one primitive is an explicit inconsistency error.
+        let mixed_colors = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"COLOR_0":{color_accessor}}},"indices":3}},{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3}}]}}"#
+            ),
+            "",
+        );
+        assert!(matches!(
+            parse_gltf_json(&mixed_colors).expect_err("mixed colors"),
+            GltfError::InvalidGltf(message) if message.contains("COLOR_0")
+        ));
+        let mixed_tangents = doc.finish_with_mesh(
+            &format!(
+                r#"{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TANGENT":{tangent_accessor}}},"indices":3}},{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3}}]}}"#
+            ),
+            "",
+        );
+        assert!(matches!(
+            parse_gltf_json(&mixed_tangents).expect_err("mixed tangents"),
+            GltfError::InvalidGltf(message) if message.contains("TANGENT")
+        ));
+    }
+
+    fn colored_triangle_mesh() -> MeshAsset {
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        MeshAsset::new(
+            vec![
+                Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                Vertex3::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                Vertex3::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+        )
+        .expect("mesh")
+        .with_normals(vec![[0.0, 0.0, 1.0]; 3])
+        .expect("normals")
+        .with_colors(vec![
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.5],
+            [0.0, 0.0, 1.0, 0.0],
+        ])
+        .expect("colors")
+        .with_tangents(vec![
+            [d, d, 0.0, 1.0],
+            [0.0, 1.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0, 1.0],
+        ])
+        .expect("tangents")
+    }
+
+    #[test]
+    fn export_round_trips_colors_and_tangents_gltf_and_glb() {
+        let mesh = colored_triangle_mesh();
+        let asset = GltfAsset::from_mesh(&mesh, "Цветной треугольник").expect("from_mesh");
+        let text = export_gltf_json(&asset).expect("export gltf");
+        let value = json::parse(&text).expect("json");
+        let primitives = value
+            .get("meshes")
+            .and_then(Json::as_array)
+            .and_then(|meshes| meshes.first())
+            .and_then(|mesh| mesh.get("primitives"))
+            .and_then(Json::as_array)
+            .expect("primitives");
+        let attributes = primitives[0].get("attributes").expect("attributes");
+        let accessors = value
+            .get("accessors")
+            .and_then(Json::as_array)
+            .expect("accessors");
+        for name in ["COLOR_0", "TANGENT"] {
+            let index = attributes
+                .get(name)
+                .and_then(Json::as_u64)
+                .expect("attribute index") as usize;
+            let accessor = &accessors[index];
+            assert_eq!(accessor.get("type").and_then(Json::as_str), Some("VEC4"));
+            assert_eq!(
+                accessor.get("componentType").and_then(Json::as_u64),
+                Some(u64::from(COMPONENT_FLOAT))
+            );
+            assert_eq!(accessor.get("count").and_then(Json::as_u64), Some(3));
+            assert!(accessor.get("normalized").is_none());
+        }
+        let reparsed = parse_gltf_json(&text).expect("reparse gltf");
+        let out = &reparsed.meshes[0];
+        assert_eq!(out.vertices, mesh.vertices);
+        assert_eq!(out.normals(), mesh.normals());
+        assert_eq!(out.colors(), mesh.colors());
+        assert_eq!(out.tangents(), mesh.tangents());
+
+        let glb = export_glb(&asset).expect("export glb");
+        let from_glb = load_gltf_bytes(&glb, Path::new(".")).expect("load glb");
+        assert_eq!(from_glb, reparsed);
+        let glb_mesh = &from_glb.meshes[0];
+        assert_eq!(glb_mesh.colors(), mesh.colors());
+        assert_eq!(glb_mesh.tangents(), mesh.tangents());
+        // Re-export is deterministic and byte-stable.
+        assert_eq!(export_gltf_json(&reparsed).expect("re-export"), text);
+    }
+
+    #[test]
+    fn export_without_colors_and_tangents_keeps_legacy_attributes() {
+        let original = sample_export_asset();
+        let text = export_gltf_json(&original).expect("export");
+        let value = json::parse(&text).expect("json");
+        let attributes = value
+            .get("meshes")
+            .and_then(Json::as_array)
+            .and_then(|meshes| meshes.first())
+            .and_then(|mesh| mesh.get("primitives"))
+            .and_then(Json::as_array)
+            .and_then(|primitives| primitives.first())
+            .and_then(|primitive| primitive.get("attributes"))
+            .expect("attributes");
+        assert!(attributes.get("COLOR_0").is_none());
+        assert!(attributes.get("TANGENT").is_none());
+        assert_eq!(
+            value
+                .get("accessors")
+                .and_then(Json::as_array)
+                .map_or(0, <[_]>::len),
+            4
+        );
+
+        let plain = MeshAsset::new(
+            vec![
+                Vertex3::new([0.0, 0.0, 0.0], [0.0, 0.0]),
+                Vertex3::new([1.0, 0.0, 0.0], [1.0, 0.0]),
+                Vertex3::new([0.0, 1.0, 0.0], [0.0, 1.0]),
+            ],
+            vec![0, 1, 2],
+        )
+        .expect("plain mesh");
+        let asset = GltfAsset::from_mesh(&plain, "plain").expect("from_mesh plain");
+        let text = export_gltf_json(&asset).expect("export plain");
+        let value = json::parse(&text).expect("plain json");
+        let attributes = value
+            .get("meshes")
+            .and_then(Json::as_array)
+            .and_then(|meshes| meshes.first())
+            .and_then(|mesh| mesh.get("primitives"))
+            .and_then(Json::as_array)
+            .and_then(|primitives| primitives.first())
+            .and_then(|primitive| primitive.get("attributes"))
+            .expect("plain attributes");
+        assert!(attributes.get("COLOR_0").is_none());
+        assert!(attributes.get("TANGENT").is_none());
+        assert!(attributes.get("NORMAL").is_none());
+        assert!(attributes.get("POSITION").is_some());
+        assert!(attributes.get("TEXCOORD_0").is_some());
+    }
+
+    #[test]
+    fn export_counts_color_and_tangent_accessors_against_limits() {
+        let mesh = colored_triangle_mesh();
+        let asset = GltfAsset::from_mesh(&mesh, "attr").expect("from_mesh");
+        // POSITION, NORMAL, TEXCOORD_0, COLOR_0, TANGENT, indices = 6 accessors.
+        let limits = GltfLimits {
+            max_accessors: 5,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&asset, &limits).expect_err("accessor limit"),
+            GltfError::LimitExceeded {
+                what: "accessors",
+                value: 6,
+                limit: 5
+            }
+        ));
+        let limits = GltfLimits {
+            max_buffer_views: 5,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            export_gltf_json_with_limits(&asset, &limits).expect_err("view limit"),
+            GltfError::LimitExceeded {
+                what: "bufferViews",
+                value: 6,
+                limit: 5
+            }
+        ));
+        let limits = GltfLimits {
+            max_accessors: 6,
+            max_buffer_views: 6,
+            ..GltfLimits::default()
+        };
+        export_gltf_json_with_limits(&asset, &limits).expect("exact accessor limit");
     }
 }

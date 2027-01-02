@@ -121,6 +121,8 @@ pub enum AiValue {
     Vec3([f32; 3]),
     /// A 2D path as a list of waypoints.
     Path(Vec<[f32; 2]>),
+    /// Perception stimuli list (validated, bounded).
+    Stimuli(Vec<Stimulus>),
 }
 
 impl AiValue {
@@ -134,6 +136,7 @@ impl AiValue {
             Self::Vec2(_) => "vec2",
             Self::Vec3(_) => "vec3",
             Self::Path(_) => "path",
+            Self::Stimuli(_) => "stimuli",
         }
     }
 
@@ -153,6 +156,19 @@ impl AiValue {
                 }
                 for point in points {
                     validate_finite_vec2(*point, "blackboard path point")?;
+                }
+                Ok(())
+            }
+            Self::Stimuli(stimuli) => {
+                if stimuli.len() > MAX_PERCEPTION_STIMULI {
+                    return Err(AiError::LimitExceeded(format!(
+                        "stimulus count {} exceeds MAX_PERCEPTION_STIMULI {}",
+                        stimuli.len(),
+                        MAX_PERCEPTION_STIMULI
+                    )));
+                }
+                for stimulus in stimuli {
+                    stimulus.validate()?;
                 }
                 Ok(())
             }
@@ -277,6 +293,23 @@ impl Blackboard {
         self.set(key, AiValue::Path(path))
     }
 
+    /// Returns a stimuli list or a typed error.
+    pub fn get_stimuli(&self, key: &str) -> Result<&[Stimulus], AiError> {
+        match self.get_checked(key)? {
+            AiValue::Stimuli(v) => Ok(v.as_slice()),
+            other => Err(type_mismatch(key, "stimuli", other.type_name())),
+        }
+    }
+
+    /// Inserts or replaces a stimuli list after validation.
+    pub fn set_stimuli(
+        &mut self,
+        key: impl Into<String>,
+        stimuli: Vec<Stimulus>,
+    ) -> Result<(), AiError> {
+        self.set(key, AiValue::Stimuli(stimuli))
+    }
+
     fn get_checked(&self, key: &str) -> Result<&AiValue, AiError> {
         self.values
             .get(key)
@@ -340,6 +373,12 @@ impl CompareCondition {
                     "ordered comparison is not supported for path".to_owned(),
                 ))
             }
+            (
+                CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
+                AiValue::Stimuli(_),
+            ) => Err(AiError::InvalidParameter(
+                "ordered comparison is not supported for stimuli".to_owned(),
+            )),
             _ => Ok(()),
         }
     }
@@ -356,6 +395,24 @@ fn paths_equal_by_bits(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
     }
     for (pa, pb) in a.iter().zip(b.iter()) {
         if pa[0].to_bits() != pb[0].to_bits() || pa[1].to_bits() != pb[1].to_bits() {
+            return false;
+        }
+    }
+    true
+}
+
+fn stimuli_equal_by_bits(a: &[Stimulus], b: &[Stimulus]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for (sa, sb) in a.iter().zip(b.iter()) {
+        if sa.id != sb.id
+            || sa.kind != sb.kind
+            || sa.position[0].to_bits() != sb.position[0].to_bits()
+            || sa.position[1].to_bits() != sb.position[1].to_bits()
+            || sa.strength.to_bits() != sb.strength.to_bits()
+            || sa.radius.to_bits() != sb.radius.to_bits()
+        {
             return false;
         }
     }
@@ -435,6 +492,15 @@ fn compare_values(
                 ))
             }
         }),
+        (AiValue::Stimuli(a), AiValue::Stimuli(b)) => Ok(match op {
+            CompareOp::Eq => stimuli_equal_by_bits(a, b),
+            CompareOp::NotEq => !stimuli_equal_by_bits(a, b),
+            CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
+                return Err(AiError::InvalidParameter(
+                    "ordered comparison is not supported for stimuli".to_owned(),
+                ))
+            }
+        }),
         _ => Err(AiError::TypeMismatch {
             key: key.to_owned(),
             expected: expected.type_name(),
@@ -447,6 +513,15 @@ fn compare_values(
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActionRuntime {
     pub elapsed: f32,
+}
+
+/// Fallback status for [`BtNode::UtilitySelect`] when no action can be selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UtilitySelectFallback {
+    /// Return [`BtStatus::Failure`] when selection is unavailable.
+    Failure,
+    /// Return [`BtStatus::Success`] when selection is unavailable.
+    Success,
 }
 
 impl Default for ActionRuntime {
@@ -682,6 +757,35 @@ pub enum BtNode {
         waypoint_radius: f32,
         waypoint_index: usize,
     },
+    /// Selects a utility action from [`UtilityBrain`] and writes the selected
+    /// action index and optional score to the blackboard.
+    ///
+    /// Writes `selected_action_key` as `AiValue::Int(action_index)` and, when
+    /// configured, `selected_score_key` as `AiValue::Float(score)`.
+    /// Returns `Success` on selection. Runtime key/type errors return typed
+    /// [`AiError`]. Defensive empty-brain selection uses `fallback`.
+    UtilitySelect {
+        brain: UtilityBrain,
+        selected_action_key: String,
+        selected_score_key: Option<String>,
+        fallback: UtilitySelectFallback,
+    },
+    /// Perceives stimuli from blackboard and writes perception result.
+    ///
+    /// Reads observer position/facing (`Vec2`) and stimuli (`Stimuli`) from the
+    /// blackboard, evaluates range/FOV using [`Perception`] (no nav-grid LOS),
+    /// then writes `output_count_key` as `AiValue::Int(visible_count)`.
+    /// When a visible target exists, optionally writes closest target id/position.
+    /// Returns `Success` when at least one target is visible, otherwise `Failure`.
+    PerceiveAny {
+        config: PerceptionConfig,
+        observer_position_key: String,
+        observer_facing_key: String,
+        stimuli_key: String,
+        output_count_key: String,
+        output_target_id_key: Option<String>,
+        output_target_position_key: Option<String>,
+    },
 }
 
 impl BtNode {
@@ -788,6 +892,44 @@ impl BtNode {
         }
     }
 
+    /// Creates a utility-selection leaf node.
+    #[must_use]
+    pub fn utility_select(
+        brain: UtilityBrain,
+        selected_action_key: impl Into<String>,
+        selected_score_key: Option<String>,
+        fallback: UtilitySelectFallback,
+    ) -> Self {
+        Self::UtilitySelect {
+            brain,
+            selected_action_key: selected_action_key.into(),
+            selected_score_key,
+            fallback,
+        }
+    }
+
+    /// Creates a perception leaf node that reads observer/stimuli from blackboard.
+    #[must_use]
+    pub fn perceive_any(
+        config: PerceptionConfig,
+        observer_position_key: impl Into<String>,
+        observer_facing_key: impl Into<String>,
+        stimuli_key: impl Into<String>,
+        output_count_key: impl Into<String>,
+        output_target_id_key: Option<String>,
+        output_target_position_key: Option<String>,
+    ) -> Self {
+        Self::PerceiveAny {
+            config,
+            observer_position_key: observer_position_key.into(),
+            observer_facing_key: observer_facing_key.into(),
+            stimuli_key: stimuli_key.into(),
+            output_count_key: output_count_key.into(),
+            output_target_id_key,
+            output_target_position_key,
+        }
+    }
+
     /// Resets runtime state recursively.
     pub fn reset(&mut self) {
         match self {
@@ -818,11 +960,11 @@ impl BtNode {
                 *ready = true;
                 child.reset();
             }
-            Self::Condition { .. } => {}
             Self::Action { runtime, .. } => runtime.reset(),
             Self::FollowPath { waypoint_index, .. } => {
                 *waypoint_index = 0;
             }
+            Self::Condition { .. } | Self::UtilitySelect { .. } | Self::PerceiveAny { .. } => {}
         }
     }
 
@@ -836,27 +978,7 @@ impl BtNode {
         let mut count: usize = 1;
         match self {
             Self::Sequence { children, .. } | Self::Selector { children, .. } => {
-                if children.is_empty() {
-                    return Err(AiError::InvalidTree(
-                        "composite node must have at least one child".to_owned(),
-                    ));
-                }
-                if children.len() > MAX_BT_CHILDREN {
-                    return Err(AiError::InvalidTree(format!(
-                        "composite node child count {} exceeds MAX_BT_CHILDREN {}",
-                        children.len(),
-                        MAX_BT_CHILDREN
-                    )));
-                }
-                for child in children {
-                    count = count.saturating_add(child.validate(depth + 1)?);
-                    if count > MAX_BT_NODES {
-                        return Err(AiError::TooManyNodes {
-                            count,
-                            limit: MAX_BT_NODES,
-                        });
-                    }
-                }
+                Self::validate_composite(children, depth, &mut count)?;
             }
             Self::Invert { child } | Self::Succeed { child } | Self::Fail { child } => {
                 count = count.saturating_add(child.validate(depth + 1)?);
@@ -882,12 +1004,8 @@ impl BtNode {
                 }
                 count = count.saturating_add(child.validate(depth + 1)?);
             }
-            Self::Condition { condition } => {
-                condition.validate()?;
-            }
-            Self::Action { action, .. } => {
-                action.validate()?;
-            }
+            Self::Condition { condition } => condition.validate()?,
+            Self::Action { action, .. } => action.validate()?,
             Self::FollowPath {
                 path_key,
                 position_key,
@@ -896,29 +1014,41 @@ impl BtNode {
                 arrival_radius,
                 waypoint_radius,
                 ..
-            } => {
-                validate_key(path_key)?;
-                validate_key(position_key)?;
-                validate_key(velocity_key)?;
-                validate_finite_f32(*max_speed, "follow_path.max_speed")?;
-                if *max_speed <= 0.0 {
-                    return Err(AiError::InvalidTree(
-                        "follow_path.max_speed must be > 0".to_owned(),
-                    ));
-                }
-                validate_finite_f32(*arrival_radius, "follow_path.arrival_radius")?;
-                if *arrival_radius < 0.0 {
-                    return Err(AiError::InvalidTree(
-                        "follow_path.arrival_radius must be >= 0".to_owned(),
-                    ));
-                }
-                validate_finite_f32(*waypoint_radius, "follow_path.waypoint_radius")?;
-                if *waypoint_radius <= 0.0 {
-                    return Err(AiError::InvalidTree(
-                        "follow_path.waypoint_radius must be > 0".to_owned(),
-                    ));
-                }
-            }
+            } => Self::validate_follow_path(
+                path_key,
+                position_key,
+                velocity_key,
+                *max_speed,
+                *arrival_radius,
+                *waypoint_radius,
+            )?,
+            Self::UtilitySelect {
+                brain,
+                selected_action_key,
+                selected_score_key,
+                ..
+            } => Self::validate_utility_select(
+                brain,
+                selected_action_key,
+                selected_score_key.as_ref(),
+            )?,
+            Self::PerceiveAny {
+                config,
+                observer_position_key,
+                observer_facing_key,
+                stimuli_key,
+                output_count_key,
+                output_target_id_key,
+                output_target_position_key,
+            } => Self::validate_perceive_any(
+                config,
+                observer_position_key,
+                observer_facing_key,
+                stimuli_key,
+                output_count_key,
+                output_target_id_key.as_deref(),
+                output_target_position_key.as_deref(),
+            )?,
         }
         if count > MAX_BT_NODES {
             return Err(AiError::TooManyNodes {
@@ -927,6 +1057,126 @@ impl BtNode {
             });
         }
         Ok(count)
+    }
+
+    fn validate_composite(
+        children: &[Self],
+        depth: usize,
+        count: &mut usize,
+    ) -> Result<(), AiError> {
+        if children.is_empty() {
+            return Err(AiError::InvalidTree(
+                "composite node must have at least one child".to_owned(),
+            ));
+        }
+        if children.len() > MAX_BT_CHILDREN {
+            return Err(AiError::InvalidTree(format!(
+                "composite node child count {} exceeds MAX_BT_CHILDREN {}",
+                children.len(),
+                MAX_BT_CHILDREN
+            )));
+        }
+        for child in children {
+            *count = count.saturating_add(child.validate(depth + 1)?);
+            if *count > MAX_BT_NODES {
+                return Err(AiError::TooManyNodes {
+                    count: *count,
+                    limit: MAX_BT_NODES,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_follow_path(
+        path_key: &str,
+        position_key: &str,
+        velocity_key: &str,
+        max_speed: f32,
+        arrival_radius: f32,
+        waypoint_radius: f32,
+    ) -> Result<(), AiError> {
+        validate_key(path_key)?;
+        validate_key(position_key)?;
+        validate_key(velocity_key)?;
+        validate_finite_f32(max_speed, "follow_path.max_speed")?;
+        if max_speed <= 0.0 {
+            return Err(AiError::InvalidTree(
+                "follow_path.max_speed must be > 0".to_owned(),
+            ));
+        }
+        validate_finite_f32(arrival_radius, "follow_path.arrival_radius")?;
+        if arrival_radius < 0.0 {
+            return Err(AiError::InvalidTree(
+                "follow_path.arrival_radius must be >= 0".to_owned(),
+            ));
+        }
+        validate_finite_f32(waypoint_radius, "follow_path.waypoint_radius")?;
+        if waypoint_radius <= 0.0 {
+            return Err(AiError::InvalidTree(
+                "follow_path.waypoint_radius must be > 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_utility_select(
+        brain: &UtilityBrain,
+        selected_action_key: &str,
+        selected_score_key: Option<&String>,
+    ) -> Result<(), AiError> {
+        brain.validate()?;
+        validate_key(selected_action_key)?;
+        if let Some(score_key) = selected_score_key {
+            validate_key(score_key)?;
+            if score_key == selected_action_key {
+                return Err(AiError::InvalidTree(
+                    "utility_select selected_score_key must differ from selected_action_key"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_perceive_any(
+        config: &PerceptionConfig,
+        observer_position_key: &str,
+        observer_facing_key: &str,
+        stimuli_key: &str,
+        output_count_key: &str,
+        output_target_id_key: Option<&str>,
+        output_target_position_key: Option<&str>,
+    ) -> Result<(), AiError> {
+        config.validate()?;
+        validate_key(observer_position_key)?;
+        validate_key(observer_facing_key)?;
+        validate_key(stimuli_key)?;
+        validate_key(output_count_key)?;
+
+        let mut keys: Vec<&str> = Vec::with_capacity(7);
+        keys.push(observer_position_key);
+        keys.push(observer_facing_key);
+        keys.push(stimuli_key);
+        keys.push(output_count_key);
+        if let Some(id_key) = output_target_id_key {
+            validate_key(id_key)?;
+            keys.push(id_key);
+        }
+        if let Some(pos_key) = output_target_position_key {
+            validate_key(pos_key)?;
+            keys.push(pos_key);
+        }
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                if keys[i] == keys[j] {
+                    return Err(AiError::InvalidTree(
+                        "perceive_any keys must be unique".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn tick(&mut self, bb: &mut Blackboard, dt: f32) -> Result<BtStatus, AiError> {
@@ -973,6 +1223,38 @@ impl BtNode {
                     waypoint_radius: *waypoint_radius,
                     waypoint_index,
                     dt,
+                },
+                bb,
+            ),
+            Self::UtilitySelect {
+                brain,
+                selected_action_key,
+                selected_score_key,
+                fallback,
+            } => tick_utility_select(
+                brain,
+                selected_action_key,
+                selected_score_key.as_deref(),
+                *fallback,
+                bb,
+            ),
+            Self::PerceiveAny {
+                config,
+                observer_position_key,
+                observer_facing_key,
+                stimuli_key,
+                output_count_key,
+                output_target_id_key,
+                output_target_position_key,
+            } => tick_perceive_any(
+                PerceiveAnyTick {
+                    config: *config,
+                    observer_position_key,
+                    observer_facing_key,
+                    stimuli_key,
+                    output_count_key,
+                    output_target_id_key: output_target_id_key.as_deref(),
+                    output_target_position_key: output_target_position_key.as_deref(),
                 },
                 bb,
             ),
@@ -1298,6 +1580,141 @@ fn tick_follow_path(params: FollowPathTick<'_>, bb: &mut Blackboard) -> Result<B
     bb.set(position_key.to_owned(), AiValue::Vec2(result.position))?;
     bb.set(velocity_key.to_owned(), AiValue::Vec2([vx, vy]))?;
     Ok(BtStatus::Running)
+}
+
+fn utility_fallback_status(fallback: UtilitySelectFallback) -> BtStatus {
+    match fallback {
+        UtilitySelectFallback::Failure => BtStatus::Failure,
+        UtilitySelectFallback::Success => BtStatus::Success,
+    }
+}
+
+fn tick_utility_select(
+    brain: &UtilityBrain,
+    selected_action_key: &str,
+    selected_score_key: Option<&str>,
+    fallback: UtilitySelectFallback,
+    bb: &mut Blackboard,
+) -> Result<BtStatus, AiError> {
+    brain.validate()?;
+    validate_key(selected_action_key)?;
+    if let Some(score_key) = selected_score_key {
+        validate_key(score_key)?;
+        if score_key == selected_action_key {
+            return Err(AiError::InvalidParameter(
+                "utility_select selected_score_key must differ from selected_action_key".to_owned(),
+            ));
+        }
+    }
+
+    let selected = match brain.select(bb) {
+        Ok(score) => score,
+        Err(AiError::InvalidParameter(msg))
+            if msg == "utility brain must contain at least one action" =>
+        {
+            return Ok(utility_fallback_status(fallback));
+        }
+        Err(err) => return Err(err),
+    };
+
+    let selected_index = i64::try_from(selected.action_index).map_err(|_| {
+        AiError::LimitExceeded(format!(
+            "utility selected action index {} does not fit into i64",
+            selected.action_index
+        ))
+    })?;
+    validate_finite_f32(selected.score, "utility.selected_score")?;
+
+    ensure_blackboard_can_set(bb, selected_action_key)?;
+    if let Some(score_key) = selected_score_key {
+        ensure_blackboard_can_set(bb, score_key)?;
+    }
+
+    bb.set(selected_action_key.to_owned(), AiValue::Int(selected_index))?;
+    if let Some(score_key) = selected_score_key {
+        bb.set(score_key.to_owned(), AiValue::Float(selected.score))?;
+    }
+    Ok(BtStatus::Success)
+}
+
+struct PerceiveAnyTick<'a> {
+    config: PerceptionConfig,
+    observer_position_key: &'a str,
+    observer_facing_key: &'a str,
+    stimuli_key: &'a str,
+    output_count_key: &'a str,
+    output_target_id_key: Option<&'a str>,
+    output_target_position_key: Option<&'a str>,
+}
+
+fn tick_perceive_any(
+    params: PerceiveAnyTick<'_>,
+    bb: &mut Blackboard,
+) -> Result<BtStatus, AiError> {
+    let PerceiveAnyTick {
+        config,
+        observer_position_key,
+        observer_facing_key,
+        stimuli_key,
+        output_count_key,
+        output_target_id_key,
+        output_target_position_key,
+    } = params;
+    config.validate()?;
+    let observer = Observer {
+        position: bb.get_vec2(observer_position_key)?,
+        facing: bb.get_vec2(observer_facing_key)?,
+    };
+    let stimuli = bb.get_stimuli(stimuli_key)?;
+
+    let perception = Perception::new(config)?;
+    let visible = perception.sense(observer, stimuli)?;
+    let visible_count = visible.len();
+    let visible_count_i64 = i64::try_from(visible_count).map_err(|_| {
+        AiError::LimitExceeded(format!(
+            "perceive_any visible count {visible_count} does not fit into i64"
+        ))
+    })?;
+
+    let first_target = visible.first().copied();
+    let first_target_id = match first_target {
+        Some(target) => Some(i64::try_from(target.id).map_err(|_| {
+            AiError::LimitExceeded(format!(
+                "perceive_any target id {} does not fit into i64",
+                target.id
+            ))
+        })?),
+        None => None,
+    };
+
+    ensure_blackboard_can_set(bb, output_count_key)?;
+    if first_target.is_some() {
+        if let Some(id_key) = output_target_id_key {
+            ensure_blackboard_can_set(bb, id_key)?;
+        }
+        if let Some(pos_key) = output_target_position_key {
+            ensure_blackboard_can_set(bb, pos_key)?;
+        }
+    }
+
+    bb.set(output_count_key.to_owned(), AiValue::Int(visible_count_i64))?;
+    if let Some(target) = first_target {
+        if let Some(id_key) = output_target_id_key {
+            let id_value = first_target_id.ok_or_else(|| {
+                AiError::InvalidParameter("perceive_any target id conversion missing".to_owned())
+            })?;
+            bb.set(id_key.to_owned(), AiValue::Int(id_value))?;
+        }
+        if let Some(pos_key) = output_target_position_key {
+            bb.set(pos_key.to_owned(), AiValue::Vec2(target.position))?;
+        }
+    }
+
+    if visible_count > 0 {
+        Ok(BtStatus::Success)
+    } else {
+        Ok(BtStatus::Failure)
+    }
 }
 
 /// Validated behavior tree wrapper.
@@ -2560,6 +2977,26 @@ impl UtilityBrain {
             action.validate()?;
         }
         Ok(Self { actions })
+    }
+
+    /// Validates brain invariants.
+    pub fn validate(&self) -> Result<(), AiError> {
+        if self.actions.is_empty() {
+            return Err(AiError::InvalidParameter(
+                "utility brain must contain at least one action".to_owned(),
+            ));
+        }
+        if self.actions.len() > MAX_UTILITY_ACTIONS {
+            return Err(AiError::LimitExceeded(format!(
+                "utility action count {} exceeds MAX_UTILITY_ACTIONS {}",
+                self.actions.len(),
+                MAX_UTILITY_ACTIONS
+            )));
+        }
+        for action in &self.actions {
+            action.validate()?;
+        }
+        Ok(())
     }
 
     /// Returns actions.
@@ -3922,5 +4359,366 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(bb.get_int("selected").unwrap(), 1);
         assert!((bb.get_float("selected_score").unwrap() - a.score).abs() < 0.0001);
+    }
+
+    fn make_stimulus(id: u64, position: [f32; 2]) -> Stimulus {
+        Stimulus {
+            id,
+            kind: 0,
+            position,
+            strength: 1.0,
+            radius: 0.0,
+        }
+    }
+
+    fn sample_utility_brain() -> UtilityBrain {
+        let brain = UtilityBrain::new(vec![
+            UtilityAction {
+                name: "heal".to_owned(),
+                base_score: 1.0,
+                considerations: vec![UtilityConsideration {
+                    key: "hp".to_owned(),
+                    curve: vec![[0.0, 1.0], [1.0, 0.0]],
+                    weight: 1.0,
+                    invert: false,
+                }],
+            },
+            UtilityAction {
+                name: "attack".to_owned(),
+                base_score: 1.0,
+                considerations: vec![UtilityConsideration {
+                    key: "enemy_visible".to_owned(),
+                    curve: vec![[0.0, 0.0], [1.0, 1.0]],
+                    weight: 1.0,
+                    invert: false,
+                }],
+            },
+        ]);
+        match brain {
+            Ok(v) => v,
+            Err(err) => panic!("test brain must be valid: {err}"),
+        }
+    }
+
+    #[test]
+    fn blackboard_stimuli_set_get_validate() {
+        let mut b = Blackboard::new();
+        let stimuli = vec![make_stimulus(1, [1.0, 2.0]), make_stimulus(2, [3.0, 4.0])];
+        b.set_stimuli("stim", stimuli.clone()).unwrap();
+        assert_eq!(b.get_stimuli("stim").unwrap(), stimuli.as_slice());
+        assert_eq!(b.get("stim").unwrap().type_name(), "stimuli");
+
+        let err = b.get_stimuli("missing").unwrap_err();
+        assert!(matches!(err, AiError::MissingKey(_)));
+        b.set("not_stim", AiValue::Bool(true)).unwrap();
+        let err = b.get_stimuli("not_stim").unwrap_err();
+        assert!(matches!(
+            err,
+            AiError::TypeMismatch {
+                expected: "stimuli",
+                ..
+            }
+        ));
+
+        let bad = vec![Stimulus {
+            id: 1,
+            kind: 0,
+            position: [f32::NAN, 0.0],
+            strength: 1.0,
+            radius: 0.0,
+        }];
+        let err = b.set_stimuli("bad", bad).unwrap_err();
+        assert!(matches!(err, AiError::NonFinite(_)));
+
+        let too_many = vec![make_stimulus(0, [0.0, 0.0]); MAX_PERCEPTION_STIMULI + 1];
+        let err = b.set_stimuli("too_many", too_many).unwrap_err();
+        assert!(matches!(err, AiError::LimitExceeded(_)));
+    }
+
+    #[test]
+    fn utility_select_node_writes_index_and_score() {
+        let mut bb = Blackboard::new();
+        bb.set("hp", AiValue::Float(0.1)).unwrap();
+        bb.set("enemy_visible", AiValue::Float(0.0)).unwrap();
+        let mut tree = BehaviorTree::new(BtNode::utility_select(
+            sample_utility_brain(),
+            "selected_action",
+            Some("selected_score".to_owned()),
+            UtilitySelectFallback::Failure,
+        ))
+        .unwrap();
+
+        let status = tree.tick(&mut bb, 0.0).unwrap();
+        assert_eq!(status, BtStatus::Success);
+        assert_eq!(bb.get_int("selected_action").unwrap(), 0);
+        let score = bb.get_float("selected_score").unwrap();
+        assert!(score > 0.8);
+
+        bb.set("hp", AiValue::Float(0.9)).unwrap();
+        bb.set("enemy_visible", AiValue::Float(1.0)).unwrap();
+        let status = tree.tick(&mut bb, 0.0).unwrap();
+        assert_eq!(status, BtStatus::Success);
+        assert_eq!(bb.get_int("selected_action").unwrap(), 1);
+    }
+
+    #[test]
+    fn utility_select_runtime_errors_and_fallback() {
+        let brain = sample_utility_brain();
+        let mut bb = Blackboard::new();
+        bb.set("enemy_visible", AiValue::Bool(true)).unwrap();
+        let mut tree = BehaviorTree::new(BtNode::utility_select(
+            brain.clone(),
+            "sel",
+            Some("score".to_owned()),
+            UtilitySelectFallback::Failure,
+        ))
+        .unwrap();
+        let err = tree.tick(&mut bb, 0.0).unwrap_err();
+        assert!(matches!(err, AiError::MissingKey(_)));
+
+        bb.set("hp", AiValue::Vec2([1.0, 0.0])).unwrap();
+        let err = tree.tick(&mut bb, 0.0).unwrap_err();
+        assert!(matches!(err, AiError::TypeMismatch { .. }));
+
+        let err = BehaviorTree::new(BtNode::utility_select(
+            brain,
+            "sel",
+            Some("sel".to_owned()),
+            UtilitySelectFallback::Success,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidTree(_)));
+    }
+
+    #[test]
+    fn perceive_any_detects_target_and_writes_outputs() {
+        let mut bb = Blackboard::new();
+        bb.set("observer_pos", AiValue::Vec2([0.0, 0.0])).unwrap();
+        bb.set("observer_facing", AiValue::Vec2([1.0, 0.0]))
+            .unwrap();
+        bb.set_stimuli(
+            "stimuli",
+            vec![
+                make_stimulus(10, [2.0, 0.0]),
+                make_stimulus(2, [1.0, 0.0]),
+                make_stimulus(99, [-1.0, 0.0]),
+            ],
+        )
+        .unwrap();
+
+        let config = PerceptionConfig {
+            max_range: 5.0,
+            half_fov_deg: 45.0,
+            max_targets: 8,
+        };
+        let mut tree = BehaviorTree::new(BtNode::perceive_any(
+            config,
+            "observer_pos",
+            "observer_facing",
+            "stimuli",
+            "seen_count",
+            Some("seen_id".to_owned()),
+            Some("seen_pos".to_owned()),
+        ))
+        .unwrap();
+
+        let status = tree.tick(&mut bb, 0.0).unwrap();
+        assert_eq!(status, BtStatus::Success);
+        assert_eq!(bb.get_int("seen_count").unwrap(), 2);
+        assert_eq!(bb.get_int("seen_id").unwrap(), 2);
+        assert_eq!(bb.get_vec2("seen_pos").unwrap(), [1.0, 0.0]);
+    }
+
+    #[test]
+    fn perceive_any_fov_and_missing_type_errors() {
+        let mut bb = Blackboard::new();
+        bb.set("observer_pos", AiValue::Vec2([0.0, 0.0])).unwrap();
+        bb.set("observer_facing", AiValue::Vec2([1.0, 0.0]))
+            .unwrap();
+        bb.set_stimuli("stimuli", vec![make_stimulus(1, [-1.0, 0.0])])
+            .unwrap();
+        let config = PerceptionConfig {
+            max_range: 5.0,
+            half_fov_deg: 30.0,
+            max_targets: 4,
+        };
+        let mut tree = BehaviorTree::new(BtNode::perceive_any(
+            config,
+            "observer_pos",
+            "observer_facing",
+            "stimuli",
+            "seen_count",
+            None,
+            None,
+        ))
+        .unwrap();
+        let status = tree.tick(&mut bb, 0.0).unwrap();
+        assert_eq!(status, BtStatus::Failure);
+        assert_eq!(bb.get_int("seen_count").unwrap(), 0);
+
+        let mut bad = Blackboard::new();
+        bad.set("observer_pos", AiValue::Bool(true)).unwrap();
+        bad.set("observer_facing", AiValue::Vec2([1.0, 0.0]))
+            .unwrap();
+        bad.set_stimuli("stimuli", vec![make_stimulus(1, [1.0, 0.0])])
+            .unwrap();
+        let err = tree.tick(&mut bad, 0.0).unwrap_err();
+        assert!(matches!(err, AiError::TypeMismatch { .. }));
+
+        let mut missing = Blackboard::new();
+        missing
+            .set("observer_pos", AiValue::Vec2([0.0, 0.0]))
+            .unwrap();
+        missing
+            .set("observer_facing", AiValue::Vec2([1.0, 0.0]))
+            .unwrap();
+        let err = tree.tick(&mut missing, 0.0).unwrap_err();
+        assert!(matches!(err, AiError::MissingKey(_)));
+    }
+
+    #[test]
+    fn perceive_any_validation_rejects_bad_config_and_duplicate_keys() {
+        let bad_cfg = PerceptionConfig {
+            max_range: -1.0,
+            half_fov_deg: 30.0,
+            max_targets: 1,
+        };
+        let err = BehaviorTree::new(BtNode::perceive_any(
+            bad_cfg, "pos", "facing", "stim", "count", None, None,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidParameter(_)));
+
+        let ok_cfg = PerceptionConfig {
+            max_range: 10.0,
+            half_fov_deg: 45.0,
+            max_targets: 4,
+        };
+        let err = BehaviorTree::new(BtNode::perceive_any(
+            ok_cfg, "pos", "pos", "stim", "count", None, None,
+        ))
+        .unwrap_err();
+        assert!(matches!(err, AiError::InvalidTree(_)));
+    }
+
+    #[test]
+    fn sequence_perceive_utility_follow_path_combination() {
+        let mut bb = Blackboard::new();
+        bb.set("observer_pos", AiValue::Vec2([0.0, 0.0])).unwrap();
+        bb.set("observer_facing", AiValue::Vec2([1.0, 0.0]))
+            .unwrap();
+        bb.set_stimuli("stimuli", vec![make_stimulus(7, [2.0, 0.0])])
+            .unwrap();
+        bb.set("hp", AiValue::Float(1.0)).unwrap();
+        bb.set("enemy_visible", AiValue::Float(0.0)).unwrap();
+        bb.set_path("path", vec![[1.0, 0.0], [2.0, 0.0]]).unwrap();
+        bb.set("pos", AiValue::Vec2([0.0, 0.0])).unwrap();
+
+        let mut tree = BehaviorTree::new(BtNode::sequence(vec![
+            BtNode::perceive_any(
+                PerceptionConfig {
+                    max_range: 5.0,
+                    half_fov_deg: 60.0,
+                    max_targets: 4,
+                },
+                "observer_pos",
+                "observer_facing",
+                "stimuli",
+                "seen_count",
+                Some("seen_id".to_owned()),
+                Some("seen_pos".to_owned()),
+            ),
+            BtNode::action(Action::SetFloat {
+                key: "enemy_visible".to_owned(),
+                value: 1.0,
+            }),
+            BtNode::utility_select(
+                sample_utility_brain(),
+                "selected_action",
+                Some("selected_score".to_owned()),
+                UtilitySelectFallback::Failure,
+            ),
+            BtNode::follow_path_action("path", "pos", "vel", 1.0, 0.05, 0.05),
+        ]))
+        .unwrap();
+
+        let mut status = BtStatus::Running;
+        for _ in 0..20 {
+            status = tree.tick(&mut bb, 0.5).unwrap();
+            if status == BtStatus::Success {
+                break;
+            }
+            assert_eq!(status, BtStatus::Running);
+        }
+        assert_eq!(status, BtStatus::Success);
+        assert_eq!(bb.get_int("seen_count").unwrap(), 1);
+        assert_eq!(bb.get_int("seen_id").unwrap(), 7);
+        assert_eq!(bb.get_int("selected_action").unwrap(), 1);
+        let pos = bb.get_vec2("pos").unwrap();
+        assert!((pos[0] - 2.0).abs() < 0.1);
+        assert!(pos[1].abs() < 0.1);
+        assert_eq!(bb.get_vec2("vel").unwrap(), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn utility_and_perception_determinism() {
+        let build = || {
+            let mut bb = Blackboard::new();
+            bb.set("observer_pos", AiValue::Vec2([0.0, 0.0])).unwrap();
+            bb.set("observer_facing", AiValue::Vec2([1.0, 0.0]))
+                .unwrap();
+            bb.set_stimuli(
+                "stimuli",
+                vec![make_stimulus(3, [2.0, 0.0]), make_stimulus(2, [1.0, 0.0])],
+            )
+            .unwrap();
+            bb.set("hp", AiValue::Float(0.2)).unwrap();
+            bb.set("enemy_visible", AiValue::Float(1.0)).unwrap();
+            let tree = BehaviorTree::new(BtNode::sequence(vec![
+                BtNode::perceive_any(
+                    PerceptionConfig {
+                        max_range: 10.0,
+                        half_fov_deg: 90.0,
+                        max_targets: 8,
+                    },
+                    "observer_pos",
+                    "observer_facing",
+                    "stimuli",
+                    "seen_count",
+                    Some("seen_id".to_owned()),
+                    Some("seen_pos".to_owned()),
+                ),
+                BtNode::utility_select(
+                    sample_utility_brain(),
+                    "selected_action",
+                    Some("selected_score".to_owned()),
+                    UtilitySelectFallback::Failure,
+                ),
+            ]))
+            .unwrap();
+            (bb, tree)
+        };
+
+        let (mut bb1, mut t1) = build();
+        let (mut bb2, mut t2) = build();
+        let s1 = t1.tick(&mut bb1, 0.0).unwrap();
+        let s2 = t2.tick(&mut bb2, 0.0).unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(
+            bb1.get_int("seen_count").unwrap(),
+            bb2.get_int("seen_count").unwrap()
+        );
+        assert_eq!(
+            bb1.get_int("seen_id").unwrap(),
+            bb2.get_int("seen_id").unwrap()
+        );
+        assert_eq!(
+            bb1.get_int("selected_action").unwrap(),
+            bb2.get_int("selected_action").unwrap()
+        );
+        assert_eq!(
+            bb1.get_float("selected_score").unwrap().to_bits(),
+            bb2.get_float("selected_score").unwrap().to_bits()
+        );
     }
 }

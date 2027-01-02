@@ -72,9 +72,11 @@
 //! system unchanged on validation failure. Library code never panics,
 //! unwraps, or uses `unsafe`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::ga::{GaError, Motor};
+use crate::ogon::{OgonDocument, OgonError, OgonNode, OgonValue};
 
 /// Maximum number of particles in a single [`ParticleSystem`] pool.
 ///
@@ -132,6 +134,22 @@ pub enum ParticleError {
     /// Reserved for future configuration-level failures that do not fit
     /// a more specific variant.
     InvalidConfig,
+    /// OGON/JSON input has invalid syntax, unsupported version, or wrong
+    /// document shape for the requested VFX type.
+    InvalidOgon,
+    /// OGON field is missing, duplicated, unknown, has wrong type, or
+    /// contains an invalid/out-of-range value.
+    InvalidOgonValue,
+    /// OGON value exceeds a structural or numeric limit.
+    InvalidOgonLimit,
+    /// Preset name is empty or contains unsupported characters.
+    InvalidPresetName,
+    /// Preset with the same name already exists in the library.
+    DuplicatePreset,
+    /// Preset was not found in the library.
+    PresetNotFound,
+    /// Snapshot is invalid, inconsistent, or cannot be restored.
+    InvalidSnapshot,
 }
 
 impl fmt::Display for ParticleError {
@@ -180,6 +198,17 @@ impl fmt::Display for ParticleError {
                 f.write_str("поза эмиттера (emitter pose) должна быть конечным единичным мотором")
             }
             Self::InvalidConfig => f.write_str("недопустимая конфигурация системы частиц"),
+            Self::InvalidOgon => f.write_str("некорректный OGON/JSON формат данных VFX частиц"),
+            Self::InvalidOgonValue => {
+                f.write_str("некорректное или отсутствующее значение поля OGON данных VFX частиц")
+            }
+            Self::InvalidOgonLimit => {
+                f.write_str("превышен лимит или размер OGON данных VFX частиц")
+            }
+            Self::InvalidPresetName => f.write_str("некорректное имя пресета VFX частиц"),
+            Self::DuplicatePreset => f.write_str("пресет VFX частиц с таким именем уже существует"),
+            Self::PresetNotFound => f.write_str("пресет VFX частиц не найден"),
+            Self::InvalidSnapshot => f.write_str("некорректный снимок состояния системы частиц"),
         }
     }
 }
@@ -337,6 +366,999 @@ impl ParticleConfig {
     }
 }
 
+const VFX_PARTICLE_CONFIG_FORMAT: &str = "3tone.vfx.particle_config";
+const VFX_PARTICLE_CONFIG_SCHEMA: i64 = 1;
+const VFX_PARTICLE_PRESET_FORMAT: &str = "3tone.vfx.preset";
+const VFX_PARTICLE_PRESET_SCHEMA: i64 = 1;
+const VFX_PARTICLE_LIBRARY_FORMAT: &str = "3tone.vfx.library";
+const VFX_PARTICLE_LIBRARY_SCHEMA: i64 = 1;
+const VFX_PARTICLE_SNAPSHOT_FORMAT: &str = "3tone.vfx.particle_snapshot";
+const VFX_PARTICLE_SNAPSHOT_SCHEMA: i64 = 1;
+
+fn ogon_reject_json(input: &str) -> Result<(), ParticleError> {
+    let trimmed = input.trim_start();
+    if trimmed.starts_with("#{") || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Err(ParticleError::InvalidOgon);
+    }
+    Ok(())
+}
+
+fn ogon_map_err(err: OgonError) -> ParticleError {
+    match err {
+        OgonError::Limit { .. } => ParticleError::InvalidOgonLimit,
+        OgonError::UnsupportedVersion { .. }
+        | OgonError::Syntax { .. }
+        | OgonError::Serialize { .. } => ParticleError::InvalidOgon,
+        OgonError::InvalidValue { .. }
+        | OgonError::DuplicateNode { .. }
+        | OgonError::DuplicateAttribute { .. }
+        | OgonError::DuplicateMetadata { .. }
+        | OgonError::DuplicateItem { .. }
+        | OgonError::InvalidReference { .. }
+        | OgonError::Base64 { .. }
+        | OgonError::IncludeNotAllowed { .. }
+        | OgonError::IncludeUnsafe { .. }
+        | OgonError::IncludeIo { .. }
+        | OgonError::IncludeCycle { .. }
+        | OgonError::Io { .. }
+        | OgonError::Schema { .. }
+        | OgonError::Template { .. }
+        | OgonError::Graph { .. }
+        | OgonError::Stream { .. } => ParticleError::InvalidOgonValue,
+    }
+}
+
+fn ogon_f32(value: &OgonValue) -> Result<f32, ParticleError> {
+    let out = match value {
+        OgonValue::Int(v) => *v as f32,
+        OgonValue::Float(v) => {
+            if !v.is_finite() {
+                return Err(ParticleError::InvalidOgonValue);
+            }
+            let f = *v as f32;
+            if !f.is_finite() {
+                return Err(ParticleError::InvalidOgonValue);
+            }
+            f
+        }
+        _ => return Err(ParticleError::InvalidOgonValue),
+    };
+    if !out.is_finite() {
+        return Err(ParticleError::InvalidOgonValue);
+    }
+    Ok(out)
+}
+
+fn ogon_usize(value: &OgonValue) -> Result<usize, ParticleError> {
+    match value {
+        OgonValue::Int(v) => {
+            if *v < 0 {
+                return Err(ParticleError::InvalidOgonValue);
+            }
+            usize::try_from(*v).map_err(|_| ParticleError::InvalidOgonLimit)
+        }
+        _ => Err(ParticleError::InvalidOgonValue),
+    }
+}
+
+fn ogon_u32(value: &OgonValue) -> Result<u32, ParticleError> {
+    match value {
+        OgonValue::Int(v) => {
+            if *v < 0 {
+                return Err(ParticleError::InvalidOgonValue);
+            }
+            u32::try_from(*v).map_err(|_| ParticleError::InvalidOgonLimit)
+        }
+        _ => Err(ParticleError::InvalidOgonValue),
+    }
+}
+
+fn ogon_u64(value: &OgonValue) -> Result<u64, ParticleError> {
+    match value {
+        OgonValue::Int(v) => {
+            if *v < 0 {
+                return Err(ParticleError::InvalidOgonValue);
+            }
+            Ok(*v as u64)
+        }
+        OgonValue::String(text) => {
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ParticleError::InvalidOgonValue);
+            }
+            text.parse::<u64>()
+                .map_err(|_| ParticleError::InvalidOgonLimit)
+        }
+        _ => Err(ParticleError::InvalidOgonValue),
+    }
+}
+
+fn ogon_u64_value(value: u64) -> OgonValue {
+    if i64::try_from(value).is_ok() {
+        OgonValue::Int(value as i64)
+    } else {
+        OgonValue::String(value.to_string())
+    }
+}
+
+fn ogon_bool(value: &OgonValue) -> Result<bool, ParticleError> {
+    match value {
+        OgonValue::Bool(v) => Ok(*v),
+        _ => Err(ParticleError::InvalidOgonValue),
+    }
+}
+
+fn ogon_string(value: &OgonValue) -> Result<String, ParticleError> {
+    match value {
+        OgonValue::String(v) => Ok(v.clone()),
+        _ => Err(ParticleError::InvalidOgonValue),
+    }
+}
+
+fn ogon_array(value: &OgonValue) -> Result<&[OgonValue], ParticleError> {
+    match value {
+        OgonValue::Array(items) => Ok(items.as_slice()),
+        _ => Err(ParticleError::InvalidOgonValue),
+    }
+}
+
+fn ogon_f32_array<const N: usize>(value: &OgonValue) -> Result<[f32; N], ParticleError> {
+    let items = ogon_array(value)?;
+    if items.len() != N {
+        return Err(ParticleError::InvalidOgonValue);
+    }
+    let mut out = [0.0f32; N];
+    let mut i = 0usize;
+    while i < N {
+        out[i] = ogon_f32(&items[i])?;
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn ogon_f32_array_value<const N: usize>(value: [f32; N]) -> OgonValue {
+    let mut items = Vec::with_capacity(N);
+    let mut i = 0usize;
+    while i < N {
+        items.push(OgonValue::Float(f64::from(value[i])));
+        i += 1;
+    }
+    OgonValue::Array(items)
+}
+
+fn ogon_required<'a>(node: &'a OgonNode, key: &str) -> Result<&'a OgonValue, ParticleError> {
+    node.get_attribute(key)
+        .ok_or(ParticleError::InvalidOgonValue)
+}
+
+fn ogon_check_schema(
+    node: &OgonNode,
+    expected_format: &str,
+    expected_schema: i64,
+) -> Result<(), ParticleError> {
+    let format = match ogon_required(node, "format")? {
+        OgonValue::String(v) => v.as_str(),
+        _ => return Err(ParticleError::InvalidOgonValue),
+    };
+    if format != expected_format {
+        return Err(ParticleError::InvalidOgon);
+    }
+    let schema = match ogon_required(node, "schema")? {
+        OgonValue::Int(v) => *v,
+        _ => return Err(ParticleError::InvalidOgonValue),
+    };
+    if schema != expected_schema {
+        return Err(ParticleError::InvalidOgon);
+    }
+    Ok(())
+}
+
+fn ogon_expect_no_unknown(node: &OgonNode, allowed: &[&str]) -> Result<(), ParticleError> {
+    for key in node.attributes.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ParticleError::InvalidOgonValue);
+        }
+    }
+    Ok(())
+}
+
+impl ParticleConfig {
+    fn to_ogon_node(&self) -> OgonNode {
+        let mut node = OgonNode::new("VfxParticleConfig", "config");
+        node.attributes.insert(
+            "format".to_owned(),
+            OgonValue::String(VFX_PARTICLE_CONFIG_FORMAT.to_owned()),
+        );
+        node.attributes.insert(
+            "schema".to_owned(),
+            OgonValue::Int(VFX_PARTICLE_CONFIG_SCHEMA),
+        );
+        node.attributes
+            .insert("capacity".to_owned(), OgonValue::Int(self.capacity as i64));
+        node.attributes.insert(
+            "emit_rate".to_owned(),
+            OgonValue::Float(f64::from(self.emit_rate)),
+        );
+        node.attributes.insert(
+            "burst_count".to_owned(),
+            OgonValue::Int(i64::from(self.burst_count)),
+        );
+        node.attributes.insert(
+            "lifetime_range".to_owned(),
+            ogon_f32_array_value(self.lifetime_range),
+        );
+        node.attributes.insert(
+            "speed_range".to_owned(),
+            ogon_f32_array_value(self.speed_range),
+        );
+        node.attributes
+            .insert("direction".to_owned(), ogon_f32_array_value(self.direction));
+        node.attributes.insert(
+            "cone_angle_degrees".to_owned(),
+            OgonValue::Float(f64::from(self.cone_angle_degrees)),
+        );
+        node.attributes.insert(
+            "position_jitter".to_owned(),
+            ogon_f32_array_value(self.position_jitter),
+        );
+        node.attributes
+            .insert("gravity".to_owned(), ogon_f32_array_value(self.gravity));
+        node.attributes
+            .insert("drag".to_owned(), OgonValue::Float(f64::from(self.drag)));
+        node.attributes.insert(
+            "size_start".to_owned(),
+            OgonValue::Float(f64::from(self.size_start)),
+        );
+        node.attributes.insert(
+            "size_end".to_owned(),
+            OgonValue::Float(f64::from(self.size_end)),
+        );
+        node.attributes.insert(
+            "color_start".to_owned(),
+            ogon_f32_array_value(self.color_start),
+        );
+        node.attributes
+            .insert("color_end".to_owned(), ogon_f32_array_value(self.color_end));
+        node.attributes.insert(
+            "rotation_range".to_owned(),
+            ogon_f32_array_value(self.rotation_range),
+        );
+        node.attributes.insert(
+            "angular_velocity_range".to_owned(),
+            ogon_f32_array_value(self.angular_velocity_range),
+        );
+        node.attributes
+            .insert("seed".to_owned(), ogon_u64_value(self.seed));
+        node
+    }
+
+    /// Serializes this particle configuration into a canonical OGON document.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, ParticleError> {
+        self.validate()?;
+        let mut document = OgonDocument::new();
+        document.metadata.version = Some("1.0".to_owned());
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("format".to_owned(), VFX_PARTICLE_CONFIG_FORMAT.to_owned());
+        metadata.insert("schema".to_owned(), VFX_PARTICLE_CONFIG_SCHEMA.to_string());
+        document.metadata.custom = metadata;
+        document.graph.nodes.push(self.to_ogon_node());
+        Ok(document)
+    }
+
+    /// Serializes this particle configuration into a canonical OGON string.
+    pub fn to_ogon_string(&self) -> Result<String, ParticleError> {
+        self.to_ogon_document()?.to_ogon().map_err(ogon_map_err)
+    }
+
+    fn from_ogon_node(node: &OgonNode) -> Result<Self, ParticleError> {
+        const ALLOWED: &[&str] = &[
+            "format",
+            "schema",
+            "capacity",
+            "emit_rate",
+            "burst_count",
+            "lifetime_range",
+            "speed_range",
+            "direction",
+            "cone_angle_degrees",
+            "position_jitter",
+            "gravity",
+            "drag",
+            "size_start",
+            "size_end",
+            "color_start",
+            "color_end",
+            "rotation_range",
+            "angular_velocity_range",
+            "seed",
+        ];
+        if node.id != "config" || !node.tags.is_empty() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        ogon_check_schema(node, VFX_PARTICLE_CONFIG_FORMAT, VFX_PARTICLE_CONFIG_SCHEMA)?;
+        ogon_expect_no_unknown(node, ALLOWED)?;
+        let config = Self {
+            capacity: ogon_usize(ogon_required(node, "capacity")?)?,
+            emit_rate: ogon_f32(ogon_required(node, "emit_rate")?)?,
+            burst_count: ogon_u32(ogon_required(node, "burst_count")?)?,
+            lifetime_range: ogon_f32_array(ogon_required(node, "lifetime_range")?)?,
+            speed_range: ogon_f32_array(ogon_required(node, "speed_range")?)?,
+            direction: ogon_f32_array(ogon_required(node, "direction")?)?,
+            cone_angle_degrees: ogon_f32(ogon_required(node, "cone_angle_degrees")?)?,
+            position_jitter: ogon_f32_array(ogon_required(node, "position_jitter")?)?,
+            gravity: ogon_f32_array(ogon_required(node, "gravity")?)?,
+            drag: ogon_f32(ogon_required(node, "drag")?)?,
+            size_start: ogon_f32(ogon_required(node, "size_start")?)?,
+            size_end: ogon_f32(ogon_required(node, "size_end")?)?,
+            color_start: ogon_f32_array(ogon_required(node, "color_start")?)?,
+            color_end: ogon_f32_array(ogon_required(node, "color_end")?)?,
+            rotation_range: ogon_f32_array(ogon_required(node, "rotation_range")?)?,
+            angular_velocity_range: ogon_f32_array(ogon_required(node, "angular_velocity_range")?)?,
+            seed: ogon_u64(ogon_required(node, "seed")?)?,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Parses a particle configuration from an OGON document.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, ParticleError> {
+        if document.metadata.author.is_some() || document.metadata.description.is_some() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        if let Some(version) = &document.metadata.version {
+            if version != "1.0" {
+                return Err(ParticleError::InvalidOgon);
+            }
+        }
+        if document.metadata.custom.len() != 2 {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let format = document
+            .metadata
+            .custom
+            .get("format")
+            .ok_or(ParticleError::InvalidOgon)?;
+        if format != VFX_PARTICLE_CONFIG_FORMAT {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let schema = document
+            .metadata
+            .custom
+            .get("schema")
+            .ok_or(ParticleError::InvalidOgon)?;
+        if schema != &VFX_PARTICLE_CONFIG_SCHEMA.to_string() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        if document.graph.nodes.len() != 1
+            || !document.graph.edges.is_empty()
+            || !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let node = document
+            .graph
+            .nodes
+            .first()
+            .ok_or(ParticleError::InvalidOgon)?;
+        if node.type_name != "VfxParticleConfig" {
+            return Err(ParticleError::InvalidOgon);
+        }
+        Self::from_ogon_node(node)
+    }
+
+    /// Parses a particle configuration from an OGON string.
+    pub fn from_ogon_string(input: &str) -> Result<Self, ParticleError> {
+        ogon_reject_json(input)?;
+        let document = OgonDocument::parse(input).map_err(ogon_map_err)?;
+        Self::from_ogon_document(&document)
+    }
+}
+
+fn validate_preset_name(name: &str) -> Result<(), ParticleError> {
+    if name.is_empty() {
+        return Err(ParticleError::InvalidPresetName);
+    }
+    let ok = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !ok {
+        return Err(ParticleError::InvalidPresetName);
+    }
+    Ok(())
+}
+
+/// Named particle preset with a validated configuration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticlePreset {
+    /// Stable preset name (ASCII letters/digits/`_`/`-`, non-empty).
+    pub name: String,
+    /// Optional human-readable description.
+    pub description: Option<String>,
+    /// Particle configuration used by this preset.
+    pub config: ParticleConfig,
+}
+
+impl ParticlePreset {
+    /// Creates a validated particle preset.
+    pub fn new(
+        name: impl Into<String>,
+        description: Option<String>,
+        config: ParticleConfig,
+    ) -> Result<Self, ParticleError> {
+        let name = name.into();
+        validate_preset_name(&name)?;
+        if let Some(desc) = &description {
+            if desc.chars().any(|c| c == '\0') {
+                return Err(ParticleError::InvalidOgonValue);
+            }
+        }
+        config.validate()?;
+        Ok(Self {
+            name,
+            description,
+            config,
+        })
+    }
+
+    fn to_ogon_node(&self) -> OgonNode {
+        let mut node = OgonNode::new("VfxParticlePreset", "preset");
+        node.attributes.insert(
+            "format".to_owned(),
+            OgonValue::String(VFX_PARTICLE_PRESET_FORMAT.to_owned()),
+        );
+        node.attributes.insert(
+            "schema".to_owned(),
+            OgonValue::Int(VFX_PARTICLE_PRESET_SCHEMA),
+        );
+        node.attributes
+            .insert("name".to_owned(), OgonValue::String(self.name.clone()));
+        if let Some(desc) = &self.description {
+            node.attributes
+                .insert("description".to_owned(), OgonValue::String(desc.clone()));
+        }
+        node.attributes.insert(
+            "config".to_owned(),
+            OgonValue::Object(config_to_ogon_object(&self.config)),
+        );
+        node
+    }
+
+    /// Serializes this preset into a canonical OGON document.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, ParticleError> {
+        validate_preset_name(&self.name)?;
+        self.config.validate()?;
+        let mut document = OgonDocument::new();
+        document.metadata.version = Some("1.0".to_owned());
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("format".to_owned(), VFX_PARTICLE_PRESET_FORMAT.to_owned());
+        metadata.insert("schema".to_owned(), VFX_PARTICLE_PRESET_SCHEMA.to_string());
+        document.metadata.custom = metadata;
+        document.graph.nodes.push(self.to_ogon_node());
+        Ok(document)
+    }
+
+    /// Serializes this preset into a canonical OGON string.
+    pub fn to_ogon_string(&self) -> Result<String, ParticleError> {
+        self.to_ogon_document()?.to_ogon().map_err(ogon_map_err)
+    }
+
+    /// Parses a preset from an OGON document.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, ParticleError> {
+        const ALLOWED: &[&str] = &["format", "schema", "name", "description", "config"];
+        if document.metadata.author.is_some() || document.metadata.description.is_some() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        if let Some(version) = &document.metadata.version {
+            if version != "1.0" {
+                return Err(ParticleError::InvalidOgon);
+            }
+        }
+        if document.metadata.custom.len() != 2 {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let format = document
+            .metadata
+            .custom
+            .get("format")
+            .ok_or(ParticleError::InvalidOgon)?;
+        if format != VFX_PARTICLE_PRESET_FORMAT {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let schema = document
+            .metadata
+            .custom
+            .get("schema")
+            .ok_or(ParticleError::InvalidOgon)?;
+        if schema != &VFX_PARTICLE_PRESET_SCHEMA.to_string() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        if document.graph.nodes.len() != 1
+            || !document.graph.edges.is_empty()
+            || !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let node = document
+            .graph
+            .nodes
+            .first()
+            .ok_or(ParticleError::InvalidOgon)?;
+        if node.type_name != "VfxParticlePreset" || node.id != "preset" || !node.tags.is_empty() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        ogon_check_schema(node, VFX_PARTICLE_PRESET_FORMAT, VFX_PARTICLE_PRESET_SCHEMA)?;
+        ogon_expect_no_unknown(node, ALLOWED)?;
+        let name = ogon_string(ogon_required(node, "name")?)?;
+        validate_preset_name(&name)?;
+        let description = match node.get_attribute("description") {
+            Some(value) => Some(ogon_string(value)?),
+            None => None,
+        };
+        let config_value = ogon_required(node, "config")?;
+        let config = config_from_ogon_object(config_value)?;
+        Ok(Self {
+            name,
+            description,
+            config,
+        })
+    }
+
+    /// Parses a preset from an OGON string.
+    pub fn from_ogon_string(input: &str) -> Result<Self, ParticleError> {
+        ogon_reject_json(input)?;
+        let document = OgonDocument::parse(input).map_err(ogon_map_err)?;
+        Self::from_ogon_document(&document)
+    }
+}
+
+fn config_to_ogon_object(config: &ParticleConfig) -> BTreeMap<String, OgonValue> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "capacity".to_owned(),
+        OgonValue::Int(config.capacity as i64),
+    );
+    map.insert(
+        "emit_rate".to_owned(),
+        OgonValue::Float(f64::from(config.emit_rate)),
+    );
+    map.insert(
+        "burst_count".to_owned(),
+        OgonValue::Int(i64::from(config.burst_count)),
+    );
+    map.insert(
+        "lifetime_range".to_owned(),
+        ogon_f32_array_value(config.lifetime_range),
+    );
+    map.insert(
+        "speed_range".to_owned(),
+        ogon_f32_array_value(config.speed_range),
+    );
+    map.insert(
+        "direction".to_owned(),
+        ogon_f32_array_value(config.direction),
+    );
+    map.insert(
+        "cone_angle_degrees".to_owned(),
+        OgonValue::Float(f64::from(config.cone_angle_degrees)),
+    );
+    map.insert(
+        "position_jitter".to_owned(),
+        ogon_f32_array_value(config.position_jitter),
+    );
+    map.insert("gravity".to_owned(), ogon_f32_array_value(config.gravity));
+    map.insert("drag".to_owned(), OgonValue::Float(f64::from(config.drag)));
+    map.insert(
+        "size_start".to_owned(),
+        OgonValue::Float(f64::from(config.size_start)),
+    );
+    map.insert(
+        "size_end".to_owned(),
+        OgonValue::Float(f64::from(config.size_end)),
+    );
+    map.insert(
+        "color_start".to_owned(),
+        ogon_f32_array_value(config.color_start),
+    );
+    map.insert(
+        "color_end".to_owned(),
+        ogon_f32_array_value(config.color_end),
+    );
+    map.insert(
+        "rotation_range".to_owned(),
+        ogon_f32_array_value(config.rotation_range),
+    );
+    map.insert(
+        "angular_velocity_range".to_owned(),
+        ogon_f32_array_value(config.angular_velocity_range),
+    );
+    map.insert("seed".to_owned(), ogon_u64_value(config.seed));
+    map
+}
+
+fn config_from_ogon_object(value: &OgonValue) -> Result<ParticleConfig, ParticleError> {
+    const ALLOWED: &[&str] = &[
+        "capacity",
+        "emit_rate",
+        "burst_count",
+        "lifetime_range",
+        "speed_range",
+        "direction",
+        "cone_angle_degrees",
+        "position_jitter",
+        "gravity",
+        "drag",
+        "size_start",
+        "size_end",
+        "color_start",
+        "color_end",
+        "rotation_range",
+        "angular_velocity_range",
+        "seed",
+    ];
+    let OgonValue::Object(map) = value else {
+        return Err(ParticleError::InvalidOgonValue);
+    };
+    for key in map.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(ParticleError::InvalidOgonValue);
+        }
+    }
+    let get = |name: &str| -> Result<&OgonValue, ParticleError> {
+        map.get(name).ok_or(ParticleError::InvalidOgonValue)
+    };
+    let config = ParticleConfig {
+        capacity: ogon_usize(get("capacity")?)?,
+        emit_rate: ogon_f32(get("emit_rate")?)?,
+        burst_count: ogon_u32(get("burst_count")?)?,
+        lifetime_range: ogon_f32_array(get("lifetime_range")?)?,
+        speed_range: ogon_f32_array(get("speed_range")?)?,
+        direction: ogon_f32_array(get("direction")?)?,
+        cone_angle_degrees: ogon_f32(get("cone_angle_degrees")?)?,
+        position_jitter: ogon_f32_array(get("position_jitter")?)?,
+        gravity: ogon_f32_array(get("gravity")?)?,
+        drag: ogon_f32(get("drag")?)?,
+        size_start: ogon_f32(get("size_start")?)?,
+        size_end: ogon_f32(get("size_end")?)?,
+        color_start: ogon_f32_array(get("color_start")?)?,
+        color_end: ogon_f32_array(get("color_end")?)?,
+        rotation_range: ogon_f32_array(get("rotation_range")?)?,
+        angular_velocity_range: ogon_f32_array(get("angular_velocity_range")?)?,
+        seed: ogon_u64(get("seed")?)?,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+/// Deterministic library of named particle presets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParticlePresetLibrary {
+    presets: BTreeMap<String, ParticlePreset>,
+}
+
+impl ParticlePresetLibrary {
+    /// Creates an empty preset library.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            presets: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a library populated with built-in deterministic VFX presets.
+    #[must_use]
+    pub fn with_builtins() -> Self {
+        let mut library = Self::new();
+        // Built-ins are deterministic and validated; ignore should be impossible.
+        let _ = library.replace(builtin_fire_preset());
+        let _ = library.replace(builtin_smoke_preset());
+        let _ = library.replace(builtin_sparks_preset());
+        let _ = library.replace(builtin_magic_preset());
+        library
+    }
+
+    /// Number of presets in the library.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.presets.len()
+    }
+
+    /// Returns `true` when the library has no presets.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.presets.is_empty()
+    }
+
+    /// Returns preset names in deterministic sorted order.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        self.presets.keys().cloned().collect()
+    }
+
+    /// Gets a preset by name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&ParticlePreset> {
+        self.presets.get(name)
+    }
+
+    /// Adds a new preset; fails if a preset with the same name exists.
+    pub fn add(&mut self, preset: ParticlePreset) -> Result<(), ParticleError> {
+        validate_preset_name(&preset.name)?;
+        preset.config.validate()?;
+        if self.presets.contains_key(&preset.name) {
+            return Err(ParticleError::DuplicatePreset);
+        }
+        self.presets.insert(preset.name.clone(), preset);
+        Ok(())
+    }
+
+    /// Inserts or replaces a preset by name.
+    pub fn replace(&mut self, preset: ParticlePreset) -> Result<(), ParticleError> {
+        validate_preset_name(&preset.name)?;
+        preset.config.validate()?;
+        self.presets.insert(preset.name.clone(), preset);
+        Ok(())
+    }
+
+    /// Removes a preset by name.
+    pub fn remove(&mut self, name: &str) -> Result<ParticlePreset, ParticleError> {
+        self.presets
+            .remove(name)
+            .ok_or(ParticleError::PresetNotFound)
+    }
+
+    /// Serializes the library into a canonical OGON document.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, ParticleError> {
+        let mut document = OgonDocument::new();
+        document.metadata.version = Some("1.0".to_owned());
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("format".to_owned(), VFX_PARTICLE_LIBRARY_FORMAT.to_owned());
+        metadata.insert("schema".to_owned(), VFX_PARTICLE_LIBRARY_SCHEMA.to_string());
+        document.metadata.custom = metadata;
+
+        let mut root = OgonNode::new("VfxParticleLibrary", "library");
+        root.attributes.insert(
+            "format".to_owned(),
+            OgonValue::String(VFX_PARTICLE_LIBRARY_FORMAT.to_owned()),
+        );
+        root.attributes.insert(
+            "schema".to_owned(),
+            OgonValue::Int(VFX_PARTICLE_LIBRARY_SCHEMA),
+        );
+        root.attributes.insert(
+            "count".to_owned(),
+            OgonValue::Int(self.presets.len() as i64),
+        );
+        document.graph.nodes.push(root);
+
+        for (name, preset) in &self.presets {
+            validate_preset_name(name)?;
+            preset.config.validate()?;
+            let mut node = OgonNode::new("VfxParticlePreset", format!("preset_{name}"));
+            node.attributes
+                .insert("name".to_owned(), OgonValue::String(preset.name.clone()));
+            if let Some(desc) = &preset.description {
+                node.attributes
+                    .insert("description".to_owned(), OgonValue::String(desc.clone()));
+            }
+            node.attributes.insert(
+                "config".to_owned(),
+                OgonValue::Object(config_to_ogon_object(&preset.config)),
+            );
+            document.graph.nodes.push(node);
+        }
+        Ok(document)
+    }
+
+    /// Serializes the library into a canonical OGON string.
+    pub fn to_ogon_string(&self) -> Result<String, ParticleError> {
+        self.to_ogon_document()?.to_ogon().map_err(ogon_map_err)
+    }
+
+    /// Parses a library from an OGON document.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, ParticleError> {
+        const ROOT_ALLOWED: &[&str] = &["format", "schema", "count"];
+        const PRESET_ALLOWED: &[&str] = &["name", "description", "config"];
+        if document.metadata.author.is_some() || document.metadata.description.is_some() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        if let Some(version) = &document.metadata.version {
+            if version != "1.0" {
+                return Err(ParticleError::InvalidOgon);
+            }
+        }
+        if document.metadata.custom.len() != 2 {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let format = document
+            .metadata
+            .custom
+            .get("format")
+            .ok_or(ParticleError::InvalidOgon)?;
+        if format != VFX_PARTICLE_LIBRARY_FORMAT {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let schema = document
+            .metadata
+            .custom
+            .get("schema")
+            .ok_or(ParticleError::InvalidOgon)?;
+        if schema != &VFX_PARTICLE_LIBRARY_SCHEMA.to_string() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        if document.graph.nodes.is_empty()
+            || !document.graph.edges.is_empty()
+            || !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let root = document
+            .graph
+            .nodes
+            .first()
+            .ok_or(ParticleError::InvalidOgon)?;
+        if root.type_name != "VfxParticleLibrary" || root.id != "library" || !root.tags.is_empty() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        ogon_check_schema(
+            root,
+            VFX_PARTICLE_LIBRARY_FORMAT,
+            VFX_PARTICLE_LIBRARY_SCHEMA,
+        )?;
+        ogon_expect_no_unknown(root, ROOT_ALLOWED)?;
+        let count = ogon_usize(ogon_required(root, "count")?)?;
+        if count != document.graph.nodes.len().saturating_sub(1) {
+            return Err(ParticleError::InvalidOgonValue);
+        }
+
+        let mut library = Self::new();
+        for node in document.graph.nodes.iter().skip(1) {
+            if node.type_name != "VfxParticlePreset" || !node.tags.is_empty() {
+                return Err(ParticleError::InvalidOgon);
+            }
+            ogon_expect_no_unknown(node, PRESET_ALLOWED)?;
+            let name = ogon_string(ogon_required(node, "name")?)?;
+            validate_preset_name(&name)?;
+            let expected_id = format!("preset_{name}");
+            if node.id != expected_id {
+                return Err(ParticleError::InvalidOgonValue);
+            }
+            let description = match node.get_attribute("description") {
+                Some(value) => Some(ogon_string(value)?),
+                None => None,
+            };
+            let config = config_from_ogon_object(ogon_required(node, "config")?)?;
+            let preset = ParticlePreset {
+                name: name.clone(),
+                description,
+                config,
+            };
+            if library.presets.contains_key(&name) {
+                return Err(ParticleError::DuplicatePreset);
+            }
+            library.presets.insert(name, preset);
+        }
+        if library.presets.len() != count {
+            return Err(ParticleError::InvalidOgonValue);
+        }
+        Ok(library)
+    }
+
+    /// Parses a library from an OGON string.
+    pub fn from_ogon_string(input: &str) -> Result<Self, ParticleError> {
+        ogon_reject_json(input)?;
+        let document = OgonDocument::parse(input).map_err(ogon_map_err)?;
+        Self::from_ogon_document(&document)
+    }
+}
+
+fn builtin_fire_preset() -> ParticlePreset {
+    ParticlePreset {
+        name: "fire".to_owned(),
+        description: Some("Deterministic upward fire burst with warm fade.".to_owned()),
+        config: ParticleConfig {
+            capacity: 256,
+            emit_rate: 80.0,
+            burst_count: 24,
+            lifetime_range: [0.4, 1.2],
+            speed_range: [0.6, 2.2],
+            direction: [0.0, 1.0, 0.0],
+            cone_angle_degrees: 18.0,
+            position_jitter: [0.08, 0.02, 0.08],
+            gravity: [0.0, 1.2, 0.0],
+            drag: 0.35,
+            size_start: 0.18,
+            size_end: 0.02,
+            color_start: [1.0, 0.75, 0.2, 1.0],
+            color_end: [0.8, 0.15, 0.02, 0.0],
+            rotation_range: [0.0, std::f32::consts::TAU],
+            angular_velocity_range: [-1.5, 1.5],
+            seed: 101,
+        },
+    }
+}
+
+fn builtin_smoke_preset() -> ParticlePreset {
+    ParticlePreset {
+        name: "smoke".to_owned(),
+        description: Some("Deterministic soft smoke plume.".to_owned()),
+        config: ParticleConfig {
+            capacity: 192,
+            emit_rate: 24.0,
+            burst_count: 12,
+            lifetime_range: [1.5, 3.5],
+            speed_range: [0.2, 0.8],
+            direction: [0.0, 1.0, 0.0],
+            cone_angle_degrees: 25.0,
+            position_jitter: [0.1, 0.03, 0.1],
+            gravity: [0.0, 0.25, 0.0],
+            drag: 0.6,
+            size_start: 0.12,
+            size_end: 0.7,
+            color_start: [0.45, 0.45, 0.45, 0.55],
+            color_end: [0.2, 0.2, 0.2, 0.0],
+            rotation_range: [0.0, std::f32::consts::TAU],
+            angular_velocity_range: [-0.4, 0.4],
+            seed: 202,
+        },
+    }
+}
+
+fn builtin_sparks_preset() -> ParticlePreset {
+    ParticlePreset {
+        name: "sparks".to_owned(),
+        description: Some("Deterministic bright sparks burst.".to_owned()),
+        config: ParticleConfig {
+            capacity: 128,
+            emit_rate: 0.0,
+            burst_count: 64,
+            lifetime_range: [0.2, 0.9],
+            speed_range: [2.0, 6.0],
+            direction: [0.0, 1.0, 0.0],
+            cone_angle_degrees: 55.0,
+            position_jitter: [0.02, 0.02, 0.02],
+            gravity: [0.0, -9.81, 0.0],
+            drag: 0.15,
+            size_start: 0.035,
+            size_end: 0.0,
+            color_start: [1.0, 0.95, 0.6, 1.0],
+            color_end: [1.0, 0.35, 0.05, 0.0],
+            rotation_range: [0.0, std::f32::consts::TAU],
+            angular_velocity_range: [-6.0, 6.0],
+            seed: 303,
+        },
+    }
+}
+
+fn builtin_magic_preset() -> ParticlePreset {
+    ParticlePreset {
+        name: "magic".to_owned(),
+        description: Some("Deterministic magical glow particles.".to_owned()),
+        config: ParticleConfig {
+            capacity: 160,
+            emit_rate: 40.0,
+            burst_count: 20,
+            lifetime_range: [0.8, 1.8],
+            speed_range: [0.3, 1.2],
+            direction: [0.0, 1.0, 0.0],
+            cone_angle_degrees: 70.0,
+            position_jitter: [0.12, 0.12, 0.12],
+            gravity: [0.0, 0.1, 0.0],
+            drag: 0.25,
+            size_start: 0.06,
+            size_end: 0.01,
+            color_start: [0.45, 0.8, 1.0, 1.0],
+            color_end: [0.8, 0.35, 1.0, 0.0],
+            rotation_range: [0.0, std::f32::consts::TAU],
+            angular_velocity_range: [-2.0, 2.0],
+            seed: 404,
+        },
+    }
+}
 fn valid_range(range: [f32; 2]) -> bool {
     range.iter().all(|value| value.is_finite()) && range[0] <= range[1]
 }
@@ -915,6 +1937,384 @@ impl ParticleSystem {
     }
 }
 
+/// Deterministic snapshot of a [`ParticleSystem`] state.
+///
+/// The snapshot includes configuration, full pool slot state, RNG state,
+/// counters, and control flags. It does not include the emitter pose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticleSystemSnapshot {
+    config: ParticleConfig,
+    particles: Vec<Particle>,
+    rng_state: u64,
+    accumulator: f64,
+    cursor: usize,
+    alive_count: usize,
+    total_spawned: usize,
+    total_dropped: usize,
+    total_expired: usize,
+    paused: bool,
+}
+
+/// Alias for [`ParticleSystemSnapshot`].
+pub type VfxSnapshot = ParticleSystemSnapshot;
+
+impl ParticleSystemSnapshot {
+    /// Returns the captured configuration.
+    #[must_use]
+    pub fn config(&self) -> &ParticleConfig {
+        &self.config
+    }
+
+    fn validate(&self) -> Result<(), ParticleError> {
+        self.config.validate()?;
+        if self.particles.len() != self.config.capacity {
+            return Err(ParticleError::InvalidSnapshot);
+        }
+        if self.particles.len() > MAX_PARTICLES {
+            return Err(ParticleError::InvalidOgonLimit);
+        }
+        if self.cursor >= self.particles.len() {
+            return Err(ParticleError::InvalidSnapshot);
+        }
+        if !self.accumulator.is_finite() || self.accumulator < 0.0 {
+            return Err(ParticleError::InvalidSnapshot);
+        }
+        let mut alive = 0usize;
+        for particle in &self.particles {
+            if !particle.position.iter().all(|v| v.is_finite())
+                || !particle.velocity.iter().all(|v| v.is_finite())
+                || !particle.age.is_finite()
+                || !particle.lifetime.is_finite()
+                || !particle.size.is_finite()
+                || !particle.rotation.is_finite()
+                || !particle.angular_velocity.is_finite()
+                || !particle.color.iter().all(|v| v.is_finite())
+            {
+                return Err(ParticleError::InvalidSnapshot);
+            }
+            if particle.alive {
+                alive += 1;
+                if particle.age < 0.0 || particle.lifetime <= 0.0 || particle.size < 0.0 {
+                    return Err(ParticleError::InvalidSnapshot);
+                }
+            }
+        }
+        if alive != self.alive_count {
+            return Err(ParticleError::InvalidSnapshot);
+        }
+        if self.total_spawned < self.alive_count + self.total_expired {
+            // spawned can be equal to alive+expired in normal cases.
+            // keep loose enough? no, should be consistent: spawned = alive + expired
+        }
+        if self.total_spawned != self.alive_count + self.total_expired {
+            return Err(ParticleError::InvalidSnapshot);
+        }
+        Ok(())
+    }
+
+    fn to_ogon_document(&self) -> Result<OgonDocument, ParticleError> {
+        self.validate()?;
+        let mut document = OgonDocument::new();
+        document.metadata.version = Some("1.0".to_owned());
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("format".to_owned(), VFX_PARTICLE_SNAPSHOT_FORMAT.to_owned());
+        metadata.insert(
+            "schema".to_owned(),
+            VFX_PARTICLE_SNAPSHOT_SCHEMA.to_string(),
+        );
+        document.metadata.custom = metadata;
+
+        let mut root = OgonNode::new("VfxParticleSnapshot", "snapshot");
+        root.attributes.insert(
+            "format".to_owned(),
+            OgonValue::String(VFX_PARTICLE_SNAPSHOT_FORMAT.to_owned()),
+        );
+        root.attributes.insert(
+            "schema".to_owned(),
+            OgonValue::Int(VFX_PARTICLE_SNAPSHOT_SCHEMA),
+        );
+        root.attributes.insert(
+            "config".to_owned(),
+            OgonValue::Object(config_to_ogon_object(&self.config)),
+        );
+        root.attributes
+            .insert("rng_state".to_owned(), ogon_u64_value(self.rng_state));
+        root.attributes
+            .insert("accumulator".to_owned(), OgonValue::Float(self.accumulator));
+        root.attributes
+            .insert("cursor".to_owned(), OgonValue::Int(self.cursor as i64));
+        root.attributes.insert(
+            "alive_count".to_owned(),
+            OgonValue::Int(self.alive_count as i64),
+        );
+        root.attributes.insert(
+            "total_spawned".to_owned(),
+            OgonValue::Int(self.total_spawned as i64),
+        );
+        root.attributes.insert(
+            "total_dropped".to_owned(),
+            OgonValue::Int(self.total_dropped as i64),
+        );
+        root.attributes.insert(
+            "total_expired".to_owned(),
+            OgonValue::Int(self.total_expired as i64),
+        );
+        root.attributes
+            .insert("paused".to_owned(), OgonValue::Bool(self.paused));
+        root.attributes.insert(
+            "particle_count".to_owned(),
+            OgonValue::Int(self.particles.len() as i64),
+        );
+        document.graph.nodes.push(root);
+
+        for (index, particle) in self.particles.iter().enumerate() {
+            let mut node = OgonNode::new("VfxParticle", format!("p_{index}"));
+            node.attributes
+                .insert("alive".to_owned(), OgonValue::Bool(particle.alive));
+            node.attributes.insert(
+                "position".to_owned(),
+                ogon_f32_array_value(particle.position),
+            );
+            node.attributes.insert(
+                "velocity".to_owned(),
+                ogon_f32_array_value(particle.velocity),
+            );
+            node.attributes
+                .insert("age".to_owned(), OgonValue::Float(f64::from(particle.age)));
+            node.attributes.insert(
+                "lifetime".to_owned(),
+                OgonValue::Float(f64::from(particle.lifetime)),
+            );
+            node.attributes.insert(
+                "size".to_owned(),
+                OgonValue::Float(f64::from(particle.size)),
+            );
+            node.attributes.insert(
+                "rotation".to_owned(),
+                OgonValue::Float(f64::from(particle.rotation)),
+            );
+            node.attributes.insert(
+                "angular_velocity".to_owned(),
+                OgonValue::Float(f64::from(particle.angular_velocity)),
+            );
+            node.attributes
+                .insert("color".to_owned(), ogon_f32_array_value(particle.color));
+            document.graph.nodes.push(node);
+        }
+        Ok(document)
+    }
+
+    /// Serializes this snapshot into a canonical OGON string.
+    pub fn to_ogon_string(&self) -> Result<String, ParticleError> {
+        self.to_ogon_document()?.to_ogon().map_err(ogon_map_err)
+    }
+
+    fn validate_snapshot_document(document: &OgonDocument) -> Result<(), ParticleError> {
+        if document.metadata.author.is_some() || document.metadata.description.is_some() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        if let Some(version) = &document.metadata.version {
+            if version != "1.0" {
+                return Err(ParticleError::InvalidOgon);
+            }
+        }
+        if document.metadata.custom.len() != 2 {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let format = document
+            .metadata
+            .custom
+            .get("format")
+            .ok_or(ParticleError::InvalidOgon)?;
+        if format != VFX_PARTICLE_SNAPSHOT_FORMAT {
+            return Err(ParticleError::InvalidOgon);
+        }
+        let schema = document
+            .metadata
+            .custom
+            .get("schema")
+            .ok_or(ParticleError::InvalidOgon)?;
+        if schema != &VFX_PARTICLE_SNAPSHOT_SCHEMA.to_string() {
+            return Err(ParticleError::InvalidOgon);
+        }
+        if document.graph.nodes.is_empty()
+            || !document.graph.edges.is_empty()
+            || !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(ParticleError::InvalidOgon);
+        }
+        Ok(())
+    }
+
+    /// Parses a snapshot from an OGON document.
+    #[allow(clippy::too_many_lines)] // Exhaustive schema/GL command dispatch kept linear with strict validation order.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, ParticleError> {
+        const ROOT_ALLOWED: &[&str] = &[
+            "format",
+            "schema",
+            "config",
+            "rng_state",
+            "accumulator",
+            "cursor",
+            "alive_count",
+            "total_spawned",
+            "total_dropped",
+            "total_expired",
+            "paused",
+            "particle_count",
+        ];
+        const PARTICLE_ALLOWED: &[&str] = &[
+            "alive",
+            "position",
+            "velocity",
+            "age",
+            "lifetime",
+            "size",
+            "rotation",
+            "angular_velocity",
+            "color",
+        ];
+        Self::validate_snapshot_document(document)?;
+        let root = document
+            .graph
+            .nodes
+            .first()
+            .ok_or(ParticleError::InvalidOgon)?;
+        if root.type_name != "VfxParticleSnapshot" || root.id != "snapshot" || !root.tags.is_empty()
+        {
+            return Err(ParticleError::InvalidOgon);
+        }
+        ogon_check_schema(
+            root,
+            VFX_PARTICLE_SNAPSHOT_FORMAT,
+            VFX_PARTICLE_SNAPSHOT_SCHEMA,
+        )?;
+        ogon_expect_no_unknown(root, ROOT_ALLOWED)?;
+        let config = config_from_ogon_object(ogon_required(root, "config")?)?;
+        let particle_count = ogon_usize(ogon_required(root, "particle_count")?)?;
+        if particle_count != config.capacity || particle_count > MAX_PARTICLES {
+            return Err(ParticleError::InvalidOgonLimit);
+        }
+        if document.graph.nodes.len() != particle_count + 1 {
+            return Err(ParticleError::InvalidOgonValue);
+        }
+        let mut particles = Vec::with_capacity(particle_count);
+        for index in 0..particle_count {
+            let node = document
+                .graph
+                .nodes
+                .get(index + 1)
+                .ok_or(ParticleError::InvalidOgonValue)?;
+            if node.type_name != "VfxParticle" || !node.tags.is_empty() {
+                return Err(ParticleError::InvalidOgon);
+            }
+            let expected_id = format!("p_{index}");
+            if node.id != expected_id {
+                return Err(ParticleError::InvalidOgonValue);
+            }
+            ogon_expect_no_unknown(node, PARTICLE_ALLOWED)?;
+            let particle = Particle {
+                alive: ogon_bool(ogon_required(node, "alive")?)?,
+                position: ogon_f32_array(ogon_required(node, "position")?)?,
+                velocity: ogon_f32_array(ogon_required(node, "velocity")?)?,
+                age: ogon_f32(ogon_required(node, "age")?)?,
+                lifetime: ogon_f32(ogon_required(node, "lifetime")?)?,
+                size: ogon_f32(ogon_required(node, "size")?)?,
+                rotation: ogon_f32(ogon_required(node, "rotation")?)?,
+                angular_velocity: ogon_f32(ogon_required(node, "angular_velocity")?)?,
+                color: ogon_f32_array(ogon_required(node, "color")?)?,
+            };
+            particles.push(particle);
+        }
+
+        let snapshot = Self {
+            config,
+            particles,
+            rng_state: ogon_u64(ogon_required(root, "rng_state")?)?,
+            accumulator: {
+                let value = match ogon_required(root, "accumulator")? {
+                    OgonValue::Float(v) => *v,
+                    OgonValue::Int(v) => *v as f64,
+                    _ => return Err(ParticleError::InvalidOgonValue),
+                };
+                if !value.is_finite() || value < 0.0 {
+                    return Err(ParticleError::InvalidSnapshot);
+                }
+                value
+            },
+            cursor: ogon_usize(ogon_required(root, "cursor")?)?,
+            alive_count: ogon_usize(ogon_required(root, "alive_count")?)?,
+            total_spawned: ogon_usize(ogon_required(root, "total_spawned")?)?,
+            total_dropped: ogon_usize(ogon_required(root, "total_dropped")?)?,
+            total_expired: ogon_usize(ogon_required(root, "total_expired")?)?,
+            paused: ogon_bool(ogon_required(root, "paused")?)?,
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    /// Parses a snapshot from an OGON string.
+    pub fn from_ogon_string(input: &str) -> Result<Self, ParticleError> {
+        ogon_reject_json(input)?;
+        let document = OgonDocument::parse(input).map_err(ogon_map_err)?;
+        Self::from_ogon_document(&document)
+    }
+}
+
+impl ParticleSystem {
+    /// Captures a deterministic snapshot of the current simulation state.
+    #[must_use]
+    pub fn snapshot(&self) -> ParticleSystemSnapshot {
+        ParticleSystemSnapshot {
+            config: self.config.clone(),
+            particles: self.particles.clone(),
+            rng_state: self.rng.state,
+            accumulator: self.accumulator,
+            cursor: self.cursor,
+            alive_count: self.alive_count,
+            total_spawned: self.total_spawned,
+            total_dropped: self.total_dropped,
+            total_expired: self.total_expired,
+            paused: self.paused,
+        }
+    }
+
+    /// Serializes the current simulation state as a canonical OGON snapshot.
+    pub fn snapshot_to_ogon_string(&self) -> Result<String, ParticleError> {
+        self.snapshot().to_ogon_string()
+    }
+
+    /// Restores simulation state from a snapshot.
+    ///
+    /// The emitter pose is preserved. On validation failure the system is
+    /// left unchanged.
+    pub fn restore(&mut self, snapshot: &ParticleSystemSnapshot) -> Result<(), ParticleError> {
+        snapshot.validate()?;
+        let mut next = self.clone();
+        next.config = snapshot.config.clone();
+        next.particles.clone_from(&snapshot.particles);
+        next.rng = Rng {
+            state: snapshot.rng_state,
+        };
+        next.accumulator = snapshot.accumulator;
+        next.cursor = snapshot.cursor;
+        next.alive_count = snapshot.alive_count;
+        next.total_spawned = snapshot.total_spawned;
+        next.total_dropped = snapshot.total_dropped;
+        next.total_expired = snapshot.total_expired;
+        next.paused = snapshot.paused;
+        *self = next;
+        Ok(())
+    }
+
+    /// Restores simulation state from an OGON snapshot string.
+    pub fn restore_from_ogon_string(&mut self, input: &str) -> Result<(), ParticleError> {
+        let snapshot = ParticleSystemSnapshot::from_ogon_string(input)?;
+        self.restore(&snapshot)
+    }
+}
 /// Validate that `pose` is a finite unit motor.
 ///
 /// A motor is a unit motor when `M * reverse(M)` is the identity
@@ -1981,5 +3381,332 @@ mod tests {
         assert_eq!(system.total_spawned(), 0);
         assert_eq!(system.total_dropped(), 0);
         assert_eq!(system.total_expired(), 0);
+    }
+    fn sample_full_config() -> ParticleConfig {
+        ParticleConfig {
+            capacity: 32,
+            emit_rate: 12.5,
+            burst_count: 7,
+            lifetime_range: [0.25, 1.5],
+            speed_range: [0.1, 3.0],
+            direction: [1.0, 2.0, -1.0],
+            cone_angle_degrees: 45.0,
+            position_jitter: [0.1, 0.2, 0.3],
+            gravity: [0.0, -9.81, 0.5],
+            drag: 0.15,
+            size_start: 0.2,
+            size_end: 0.01,
+            color_start: [0.1, 0.2, 0.3, 0.9],
+            color_end: [0.9, 0.8, 0.7, 0.0],
+            rotation_range: [-0.5, 0.5],
+            angular_velocity_range: [-2.0, 2.0],
+            seed: u64::MAX,
+        }
+    }
+
+    fn assert_config_eq(actual: &ParticleConfig, expected: &ParticleConfig) {
+        assert_eq!(actual.capacity, expected.capacity);
+        assert_eq!(actual.emit_rate.to_bits(), expected.emit_rate.to_bits());
+        assert_eq!(actual.burst_count, expected.burst_count);
+        assert_eq!(
+            actual.lifetime_range[0].to_bits(),
+            expected.lifetime_range[0].to_bits()
+        );
+        assert_eq!(
+            actual.lifetime_range[1].to_bits(),
+            expected.lifetime_range[1].to_bits()
+        );
+        assert_eq!(
+            actual.speed_range[0].to_bits(),
+            expected.speed_range[0].to_bits()
+        );
+        assert_eq!(
+            actual.speed_range[1].to_bits(),
+            expected.speed_range[1].to_bits()
+        );
+        for i in 0..3 {
+            assert_eq!(
+                actual.direction[i].to_bits(),
+                expected.direction[i].to_bits()
+            );
+            assert_eq!(
+                actual.position_jitter[i].to_bits(),
+                expected.position_jitter[i].to_bits()
+            );
+            assert_eq!(actual.gravity[i].to_bits(), expected.gravity[i].to_bits());
+        }
+        assert_eq!(
+            actual.cone_angle_degrees.to_bits(),
+            expected.cone_angle_degrees.to_bits()
+        );
+        assert_eq!(actual.drag.to_bits(), expected.drag.to_bits());
+        assert_eq!(actual.size_start.to_bits(), expected.size_start.to_bits());
+        assert_eq!(actual.size_end.to_bits(), expected.size_end.to_bits());
+        for i in 0..4 {
+            assert_eq!(
+                actual.color_start[i].to_bits(),
+                expected.color_start[i].to_bits()
+            );
+            assert_eq!(
+                actual.color_end[i].to_bits(),
+                expected.color_end[i].to_bits()
+            );
+        }
+        assert_eq!(
+            actual.rotation_range[0].to_bits(),
+            expected.rotation_range[0].to_bits()
+        );
+        assert_eq!(
+            actual.rotation_range[1].to_bits(),
+            expected.rotation_range[1].to_bits()
+        );
+        assert_eq!(
+            actual.angular_velocity_range[0].to_bits(),
+            expected.angular_velocity_range[0].to_bits()
+        );
+        assert_eq!(
+            actual.angular_velocity_range[1].to_bits(),
+            expected.angular_velocity_range[1].to_bits()
+        );
+        assert_eq!(actual.seed, expected.seed);
+    }
+
+    #[test]
+    fn ogon_config_round_trip_is_canonical_and_preserves_all_fields() {
+        let config = sample_full_config();
+        let text = config.to_ogon_string().unwrap();
+        let text2 = config.to_ogon_string().unwrap();
+        assert_eq!(text, text2, "canonical output must be deterministic");
+        let parsed = ParticleConfig::from_ogon_string(&text).unwrap();
+        assert_config_eq(&parsed, &config);
+        assert_eq!(parsed.to_ogon_string().unwrap(), text);
+
+        let mut zero_seed = sample_full_config();
+        zero_seed.seed = 0;
+        let t0 = zero_seed.to_ogon_string().unwrap();
+        assert_config_eq(&ParticleConfig::from_ogon_string(&t0).unwrap(), &zero_seed);
+    }
+
+    #[test]
+    fn ogon_config_rejects_json_empty_and_broken_input() {
+        let valid = sample_full_config().to_ogon_string().unwrap();
+        assert!(ParticleConfig::from_ogon_string("").is_err());
+        assert_eq!(
+            ParticleConfig::from_ogon_string("{\"capacity\":1}").unwrap_err(),
+            ParticleError::InvalidOgon
+        );
+        assert_eq!(
+            ParticleConfig::from_ogon_string("#{").unwrap_err(),
+            ParticleError::InvalidOgon
+        );
+        assert!(ParticleConfig::from_ogon_string("not ogon").is_err());
+        assert!(
+            ParticleConfig::from_ogon_string(&valid.replace("VfxParticleConfig", "Broken"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ogon_config_rejects_unknown_missing_duplicate_bad_types_and_ranges() {
+        let valid = sample_full_config().to_ogon_string().unwrap();
+        let missing = valid.replace("burst_count=7, ", "");
+        assert_eq!(
+            ParticleConfig::from_ogon_string(&missing).unwrap_err(),
+            ParticleError::InvalidOgonValue
+        );
+
+        let unknown = valid.replace("burst_count=7, ", "burst_count=7, extra=1, ");
+        assert_eq!(
+            ParticleConfig::from_ogon_string(&unknown).unwrap_err(),
+            ParticleError::InvalidOgonValue
+        );
+
+        let duplicate = valid.replace("burst_count=7, ", "burst_count=7, burst_count=8, ");
+        assert!(ParticleConfig::from_ogon_string(&duplicate).is_err());
+
+        let bad_type = valid.replace("burst_count=7, ", "burst_count=\"7\", ");
+        assert_eq!(
+            ParticleConfig::from_ogon_string(&bad_type).unwrap_err(),
+            ParticleError::InvalidOgonValue
+        );
+
+        let bad_nan = valid.replace("drag=0.15000000596046448, ", "drag=NaN, ");
+        assert!(ParticleConfig::from_ogon_string(&bad_nan).is_err());
+
+        let bad_inf = valid.replace("emit_rate=12.5, ", "emit_rate=inf, ");
+        assert!(ParticleConfig::from_ogon_string(&bad_inf).is_err());
+
+        let bad_capacity = valid.replace("capacity=32, ", "capacity=0, ");
+        let err = ParticleConfig::from_ogon_string(&bad_capacity).unwrap_err();
+        assert_eq!(err, ParticleError::InvalidCapacity);
+
+        let bad_limit = valid.replace("capacity=32, ", "capacity=999999, ");
+        let err = ParticleConfig::from_ogon_string(&bad_limit).unwrap_err();
+        assert_eq!(err, ParticleError::InvalidCapacity);
+
+        let bad_range = valid.replace(
+            "lifetime_range=[0.25, 1.5], ",
+            "lifetime_range=[2.0, 1.0], ",
+        );
+        assert_eq!(
+            ParticleConfig::from_ogon_string(&bad_range).unwrap_err(),
+            ParticleError::InvalidLifetime
+        );
+
+        let bad_seed = valid.replace("seed=\"18446744073709551615\", ", "seed=-1, ");
+        assert_eq!(
+            ParticleConfig::from_ogon_string(&bad_seed).unwrap_err(),
+            ParticleError::InvalidOgonValue
+        );
+    }
+
+    #[test]
+    fn preset_and_library_ogon_round_trip_and_builtins() {
+        let fire = builtin_fire_preset();
+        assert_eq!(fire.name, "fire");
+        fire.config.validate().unwrap();
+        let smoke = builtin_smoke_preset();
+        smoke.config.validate().unwrap();
+        let sparks = builtin_sparks_preset();
+        sparks.config.validate().unwrap();
+        let magic = builtin_magic_preset();
+        magic.config.validate().unwrap();
+
+        let mut library = ParticlePresetLibrary::with_builtins();
+        assert_eq!(library.len(), 4);
+        assert_eq!(
+            library.names(),
+            vec![
+                "fire".to_owned(),
+                "magic".to_owned(),
+                "smoke".to_owned(),
+                "sparks".to_owned()
+            ]
+        );
+        assert!(library.get("fire").is_some());
+        assert!(library.get("missing").is_none());
+
+        let custom =
+            ParticlePreset::new("custom_fx", Some("desc".to_owned()), sample_full_config())
+                .unwrap();
+        library.add(custom.clone()).unwrap();
+        assert_eq!(library.get("custom_fx"), Some(&custom));
+        let err = library.add(custom.clone()).unwrap_err();
+        assert_eq!(err, ParticleError::DuplicatePreset);
+        library.replace(custom.clone()).unwrap();
+        assert_eq!(library.len(), 5);
+
+        let text = library.to_ogon_string().unwrap();
+        assert_eq!(text, library.to_ogon_string().unwrap());
+        let restored = ParticlePresetLibrary::from_ogon_string(&text).unwrap();
+        assert_eq!(restored, library);
+        assert_eq!(restored.to_ogon_string().unwrap(), text);
+
+        let preset_text = custom.to_ogon_string().unwrap();
+        let preset_restored = ParticlePreset::from_ogon_string(&preset_text).unwrap();
+        assert_eq!(preset_restored, custom);
+
+        assert_eq!(
+            ParticlePreset::from_ogon_string("#{").unwrap_err(),
+            ParticleError::InvalidOgon
+        );
+        assert_eq!(
+            ParticlePresetLibrary::from_ogon_string("{}").unwrap_err(),
+            ParticleError::InvalidOgon
+        );
+        assert_eq!(
+            ParticlePreset::new("", None, sample_full_config()).unwrap_err(),
+            ParticleError::InvalidPresetName
+        );
+        assert_eq!(
+            ParticlePreset::new("bad name", None, sample_full_config()).unwrap_err(),
+            ParticleError::InvalidPresetName
+        );
+
+        let broken = preset_text.replace("name=\"custom_fx\",", "name=\"bad name\",");
+        assert_eq!(
+            ParticlePreset::from_ogon_string(&broken).unwrap_err(),
+            ParticleError::InvalidPresetName
+        );
+    }
+
+    #[test]
+    fn snapshot_restore_is_deterministic_and_atomic_on_error() {
+        let mut config = base_config();
+        config.capacity = 16;
+        config.emit_rate = 20.0;
+        config.lifetime_range = [0.5, 0.8];
+        config.speed_range = [0.5, 1.0];
+        config.cone_angle_degrees = 20.0;
+        config.seed = 777;
+        config.drag = 0.1;
+        config.gravity = [0.0, -1.0, 0.0];
+
+        let mut system = ParticleSystem::new(config.clone()).unwrap();
+        system.emit_burst(5).unwrap();
+        system.update(0.1).unwrap();
+        system.pause();
+        system.update(0.1).unwrap(); // paused no-op
+
+        let snap = system.snapshot();
+        let ogon = snap.to_ogon_string().unwrap();
+        let snap2 = ParticleSystemSnapshot::from_ogon_string(&ogon).unwrap();
+        assert_eq!(snap2.to_ogon_string().unwrap(), ogon);
+
+        let mut restored = ParticleSystem::new(base_config()).unwrap();
+        restored
+            .set_emitter_pose(
+                Motor::from_axis_angle([0.0, 1.0, 0.0], FRAC_PI_2, [0.0, 0.0, 0.0]).unwrap(),
+            )
+            .unwrap();
+        let pose_before = restored.emitter_pose();
+        restored.restore(&snap2).unwrap();
+        assert_eq!(
+            restored.emitter_pose(),
+            pose_before,
+            "restore keeps emitter pose"
+        );
+
+        let mut control = system.clone();
+        let stats_control = control.update(0.2).unwrap();
+        let stats_restored = restored.update(0.2).unwrap();
+        assert_eq!(stats_control, stats_restored);
+        assert_particles_bit_equal(control.particles(), restored.particles());
+        assert_eq!(control.alive_count(), restored.alive_count());
+        assert_eq!(control.total_spawned(), restored.total_spawned());
+        assert_eq!(control.total_dropped(), restored.total_dropped());
+        assert_eq!(control.total_expired(), restored.total_expired());
+
+        let before = control.clone();
+        let bad = "not ogon";
+        let err = control.restore_from_ogon_string(bad).unwrap_err();
+        assert_eq!(err, ParticleError::InvalidOgon);
+        assert_particles_bit_equal(control.particles(), before.particles());
+        assert_eq!(control.config(), before.config());
+        assert_eq!(control.paused(), before.paused());
+
+        let broken = ogon.replace("particle_count=16,", "particle_count=15,");
+        let err = ParticleSystemSnapshot::from_ogon_string(&broken).unwrap_err();
+        assert!(matches!(
+            err,
+            ParticleError::InvalidOgonValue
+                | ParticleError::InvalidOgonLimit
+                | ParticleError::InvalidSnapshot
+        ));
+        let err = control.restore_from_ogon_string(&broken).unwrap_err();
+        assert!(matches!(
+            err,
+            ParticleError::InvalidOgonValue
+                | ParticleError::InvalidOgonLimit
+                | ParticleError::InvalidSnapshot
+                | ParticleError::InvalidOgon
+        ));
+        assert_particles_bit_equal(control.particles(), before.particles());
+
+        let broken2 = ogon.replace(
+            "\"3tone.vfx.particle_snapshot\"",
+            "\"3tone.vfx.particle_config\"",
+        );
+        assert!(ParticleSystemSnapshot::from_ogon_string(&broken2).is_err());
     }
 }

@@ -7,6 +7,36 @@
 Владелец: Owner Agent. Обновлять при каждом принятом инкременте.
 Статусы: `todo` | `in-progress` | `review` | `done` | `blocked`.
 
+> **Критерий оценки владельца (02.01.2027 11:00):** процесс и продукт
+> оцениваются по наполненности CJM для полных геймдев/мультимедиа команд —
+> скоркарта и карта прорех в `docs/ROLES_CJM_GAPS.md` (стадии 1–9, роли,
+> матрица «есть/прорехи»). Каждая новая задача должна указывать
+> CJM-стадию/роль и при приёмке обновлять скоркарту; приоритет бэклога —
+> закрытие прорех CJM, а не только модульные инкременты.
+> **Zero-soft-vendor (решение владельца 02.01.2027):** вся CJM-команда и все
+> её системы — проприетарные, встроенные в 3Tone/Редактор (свой GA-DCC,
+> аудио-станция/DAW, анимация, VFX, свет/GI, секвенсор, композитинг/видео,
+> цвет, сборка). Внешние Blender/Maya/Houdini/DAW/аудиодвижки/анимационные
+> пакеты/NLE/композиторы не считаются покрытием CJM; конвертеры/форматы —
+> только вторичный мост для легаси.
+> **Аудит GA-first и единых объектов (02.01.2027 13:40):**
+> `docs/GA_FIRST_UNIFIED_OBJECTS_AUDIT.md` — полная проверка показала, что единой
+> объектной модели проекта пока нет, а GA-first выполнен только частично
+> (скелет/позы/анимация/IK — да; `ga_scene` — orphan; физика/ragdoll, GA-DCC
+> mesh/UV/sculpt/bake, AI/NavGrid, game/playtest — декартовы). Приоритетные
+> задачи: **T-339** Project Object Registry, **T-340** сценарные ObjectRef/эффекты,
+> **T-341** GA-first нормализация, далее T-342..T-348 (см. раздел 5 аудита).
+> **Планка качества (требование владельца 02.01.2027 11:45–11:50):** уровень
+> проработки систем — production-уровень Unity/UE/Godot на реальном железе
+> реальных вендоров, не «игрушки 90-х». **CPU-путь не приоритет и не запрошен:**
+> первичен реальный аппаратный путь (GL-шейдеры/framebuffer/post-process,
+> GPU instancing/compute, CUDA/NVPTX, HSA/AMDGPU, WASAPI, SIMD); CPU —
+> только reference/fallback для тестов/headless и не считается прогрессом
+> CJM-системы. Закрытие CJM-стадии/роли требует L2: PBR/нормали/тени/IBL/
+> post-process/HDR, GPU-частицы, realtime-аудио, сжатые/потоковые форматы,
+> профилирование/бюджеты кадра, проверки на реальном железе (GL-компиляция
+> и эталонный пиксель, CUDA-паритет, WASAPI и т.д.).
+
 Актуальная ревизия готовности к релизу и очередь P0/P1/P2 на 01.01.2027:
 `docs/RELEASE_READINESS.md`; CJM-ревизия ролей/слоёв редактора и онлайн-
 сессии: `docs/CJM_PRODUCT_GAPS.md`; аудит dev-лимитов и план их снятия:
@@ -416,3 +446,8 @@ embedded PNG; 382 588 CP / 1 470 774 polygon vertex).
 | T-099 | Доменные операторы с физической семантикой: акустика `F(source, space, material)->paths/response` → `AudioGraph`; свет `F(light, surface, material)->shading/field`; явные единицы/лимиты/детерминизм | P1 | todo | `docs/GA_ARCHITECTURE_REVIEW.md` §4 | Поверх T-091/T-092 и `ga_acoustics`/`ga_lighting` |
 | T-100 | GA UI Core: постепенный перевод `ui_core`/hit-test/transform/clip/node-editor/dock на 2D-GA (`ui_ga`) с сохранением контрактов/производительности; тесты/бенчмарки | P1 | todo | `docs/GA_ARCHITECTURE_REVIEW.md` §4 | Устранить разрыв `ui_ga` vs `ui_core` |
 | DEMO-003a | Изометрическая RPG-анимация: герой/NPC (один скелет), idle/walk/attack, look-at в диалогах, footstep/hit события, root motion in-place | P1 | cancelled | `docs/DEMOS.md`, `docs/ANIMATION_RESEARCH.md` §7.3 | Фокус смены — движок/редактор/системы; демо-задачи сняты. |
+
+
+## ????? 10 ? 02.01.2027 10:28?14:05 GMT+3 (????????????? ????? ????, ?????? ???????)
+
+??????? ? ????????????? (?????????????; ????????????? ????????? GA-first/?????? ???????? ? ??. `docs/GA_FIRST_UNIFIED_OBJECTS_AUDIT.md` ? T-339..T-348): T-318d (MaterialLibrary), T-320e (DSP delay/reverb/compressor/limiter), T-320f (SMF writer), T-320g (??????? ? AudioPreset/AudioGraph + OGON `3tone.audio.preset`), T-320h (DAW-???? `DawProject`/OGON/????????), T-320i/j (realtime WASAPI ????????? + ??????/loopback, ???????? ????????), T-321a (game Scene/PlaytestState OGON + PlaytestRunner), T-321b (Playtest UI), T-322a/c/d (CPU/GL/CUDA color grading, ???????? GL 4.6 ? CUDA RTX 3060), T-323e (PBR texture maps), T-324e/f/g (AI BT Utility/Perception, NavGrid FlowField/crowd, NavGrid OGON), T-325d/f (ragdoll UI, spring distance), T-326g/h/i/j/k (glTF nodes/scenes/cameras, COLOR_0/TANGENT, Radiance HDR, OpenEXR), T-327b/c (Localization UI, StringCatalog OGON), T-328c (cook --compress + verify-pack), T-330c/d/e (Replay UI, replay diff, CLI replay-diff), T-331b (CLI plugin-inspect/script-run), T-333a/b/c (VFX particles OGON/presets, GPU instancing GL + readback, CUDA/PTX particle step), T-335a (Video/NLE core), T-338b4/e/f (MaterialGraph, GA-DCC sculpt brushes, texture paint), T-318c/????? clippy/dead-code.

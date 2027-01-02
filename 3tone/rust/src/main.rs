@@ -12,7 +12,7 @@ use threetone::animation::LoopMode;
 use threetone::asset_lint;
 use threetone::assets::MeshAsset;
 use threetone::audio::AudioSpec;
-use threetone::audio_graph::AudioPreset;
+use threetone::audio_graph::{AudioPreset, MAX_AUDIO_PRESET_OGON_BYTES};
 use threetone::audio_nodes::SineOscillator;
 use threetone::ga_backend::{
     lower_ga_ops, ogon_to_module, BackendLocale, CpuRuntime, ExecutionResult, GaRuntime, GaType,
@@ -27,12 +27,21 @@ use threetone::native_asset::NativeAsset;
 use threetone::native_scene::NativeScene;
 use threetone::ogon::OgonDocument;
 use threetone::ogon_graph;
-use threetone::pack::{cook_project, PackKind, PackReader, PackWriter};
+use threetone::pack::{
+    cook_project_with_options, verify_pack_file, CookCompression, CookOptions, PackKind,
+    PackReader, PackWriter,
+};
 use threetone::platform::{platform, Platform};
+use threetone::plugin::{PluginError, PluginManifest, MAX_MANIFEST_OGON_BYTES};
 use threetone::profile::FrameProfiler;
 use threetone::render::{DrawCommand, Renderer};
-use threetone::replay::{ReplayError, ReplayRecording, MAX_REPLAY_SOURCE_BYTES};
+use threetone::replay::{
+    ReplayDiff, ReplayError, ReplayFrameDiffKind, ReplayRecording, MAX_REPLAY_SOURCE_BYTES,
+};
 use threetone::resource::ResourceArena;
+use threetone::script_runtime::{
+    ScriptLimits, ScriptRuntime, ScriptRuntimeError, MAX_BUNDLE_OGON_BYTES, MAX_SCRIPT_STEPS,
+};
 use threetone::{nodes::register_core_kernels, Executor, Graph};
 
 /// Outcome of a CLI command that completed without usage/IO errors.
@@ -78,8 +87,13 @@ fn help_text() -> String {
   inspect-ga <module.ogon>                       сводка GA-модуля OGON IR (функции/типы/маски/инструкции)
   run-ga <module.ogon> [--entry <???>] [--backend auto|cpu|nvptx|amdgpu] [--gpu] [?????...]
                           ????????? GA-?????? OGON IR. --backend: auto (GPU ??? ????????? CUDA, ????? CPU), cpu, nvptx (???????? GPU/CUDA), amdgpu (??????? ?????????????). --gpu = nvptx; ?????????????? --gpu+--backend -> ??????
+  plugin-inspect <manifest.ogon>                 сводка манифеста плагина (имя/версия/описание/зависимости/точки расширения/возможности)
+  script-run <bundle.ogon> [<скрипт|точка>] [--timeout-ms N] [--max-steps N]
+                          выполнить скрипт из OGON-бандла плагина (песочница DSL, лимиты по умолчанию)
   replay-inspect <file.ogon>                     сводка записи реплея (кадры/события/длительность/хеш/окно/валидация)
   replay-verify <file.ogon>                      проверить запись реплея (OGON/лимиты/воспроизведение/хеш)
+  replay-diff <a.ogon> <b.ogon> [--tolerance <dt_eps> <coord_eps>] [--summary-only]
+                          сравнить два реплея (OGON/лимиты/хеш/кадры). --tolerance: допуски dt (сек, f32) и координат (f64), конечные и >= 0. --summary-only: только сводка
   convert-graph <in.graph.json|in.graph.ogon> <out.graph.ogon|out.graph.json>
                           детерминированная конвертация графа JSON↔OGON (явный внешний конвертер)
   convert-scene <in.native.json|in.native.ogon> <out.native.ogon|out.native.json>
@@ -93,25 +107,34 @@ fn help_text() -> String {
   headless-profile <frames>                      headless-запуск с профилем кадров
   native-render-check                            проверить рендер в окне и закадровом буфере
   pbr-render-check                               проверить PBR и skinned PBR на реальном GL
+  particle-render-check                          ?????????????'?? GPU-????????????? ??????'??? ???? ??????>???????? GL (instancing + readback)
   import-texture <image> <out.3tex>              импортировать PNG/BMP/TGA в .3tex
   export-texture <in.3tex> <out.png>             экспортировать .3tex в PNG
   import-mesh <mesh.obj> <out.3msh>              импортировать OBJ в .3msh
   import-fbx <model.fbx> <out.native.json|.3pak> импортировать FBX в native-ассет (офлайн)
   pack <out.3pak> [name=path ...]                упаковать ассеты в .3pak
-  cook <project_dir> <out.3pak>                  собрать проект (project.ogon, assets/, scenes/, scripts/) в .3pak
+  cook <project_dir> <out.3pak> [--compress auto|none|force]
+                          собрать проект (project.ogon, assets/, scenes/, scripts/) в .3pak
+                          --compress: none — без сжатия (по умолчанию), auto — сжимать выигрышные файлы 3LZ1,
+                          force — пропускать все файлы через 3LZ1
+  verify-pack <pack.3pak>                        проверить целостность .3pak cook (3PAK/CRC/манифест/OGON проекта)
   inspect-pack <pack.3pak>                       показать содержимое .3pak
   unpack <pack.3pak> <dir>                       распаковать .3pak в каталог
   bake <config.json> <output.3pak> [--report <report.json>]
                           детерминированная упаковка native/OBJ/texture/graph/blob в 3PAK + JSON-отчёт
   render-audio <preset.json> <out.wav> <seconds> отрендерить аудиопресет в WAV
   validate-audio-preset <preset.json>            проверить аудиопресет
+  audio-play-check <preset.ogon> [--ms N]        проверить realtime-вывод WASAPI (N 50..=5000)
+  audio-capture-check [--ms N] [--loopback] [--sample-rate HZ] [--channels 1|2]
+                          проверить захват WASAPI (микрофон или системный loopback; N 50..=5000)
 
 JSON для graph/scene принимается только командами convert-graph/convert-scene.
-Коды выхода: 0 — успех; 1 — найдены ошибки валидации/линта; 2 — ошибка использования или ввода-вывода.",
+Коды выхода: 0 — успех; 1 — найдены ошибки валидации/линта или replay-diff обнаружил расхождения реплеев (CI); 2 — ошибка использования или ввода-вывода.",
         env!("CARGO_PKG_VERSION")
     )
 }
 
+#[allow(clippy::too_many_lines)] // CLI dispatch keeps bounded argument validation and output ordering in one place.
 fn run(args: &[String]) -> Result<CliExit, String> {
     match args {
         [flag] if flag == "--help" || flag == "-h" => {
@@ -134,8 +157,11 @@ fn run(args: &[String]) -> Result<CliExit, String> {
         [command, path] if command == "inspect-ogon" => run_inspect_ogon(path),
         [command, path] if command == "inspect-ga" => run_inspect_ga(path),
         [command, rest @ ..] if command == "run-ga" => run_run_ga(rest),
+        [command, path] if command == "plugin-inspect" => run_plugin_inspect(path),
+        [command, rest @ ..] if command == "script-run" => run_script_run(rest),
         [command, path] if command == "replay-inspect" => run_replay_inspect(path),
         [command, path] if command == "replay-verify" => run_replay_verify(path),
+        [command, rest @ ..] if command == "replay-diff" => run_replay_diff(rest),
         [command, input, output] if command == "convert-graph" => {
             run_convert_graph(input, output)?;
             Ok(CliExit::Success)
@@ -168,6 +194,9 @@ fn run(args: &[String]) -> Result<CliExit, String> {
         [command] if command == "pbr-render-check" => {
             run_pbr_render_check(&platform()).map(|()| CliExit::Success)
         }
+        [command] if command == "particle-render-check" => {
+            run_particle_render_check(&platform()).map(|()| CliExit::Success)
+        }
         [command, input, output] if command == "import-texture" => {
             run_import_texture(input, output).map(|()| CliExit::Success)
         }
@@ -189,8 +218,9 @@ fn run(args: &[String]) -> Result<CliExit, String> {
         [command, output, entries @ ..] if command == "pack" => {
             run_pack(output, entries).map(|()| CliExit::Success)
         }
-        [command, project_dir, output] if command == "cook" => {
-            run_cook(project_dir, output).map(|()| CliExit::Success)
+        [command, rest @ ..] if command == "cook" => run_cook_cli(rest).map(|()| CliExit::Success),
+        [command, rest @ ..] if command == "verify-pack" => {
+            run_verify_pack_cli(rest).map(|()| CliExit::Success)
         }
         [command, path] if command == "inspect-pack" => {
             run_inspect_pack(path).map(|()| CliExit::Success)
@@ -204,10 +234,25 @@ fn run(args: &[String]) -> Result<CliExit, String> {
         [command, path] if command == "validate-audio-preset" => {
             run_validate_audio_preset(path).map(|()| CliExit::Success)
         }
+        [command, rest @ ..] if is_audio_check_command(command) => {
+            run_audio_check_command(command, rest).map(|()| CliExit::Success)
+        }
         _ => Err(format!(
             "неизвестная команда или неверные аргументы\n\n{}",
             help_text()
         )),
+    }
+}
+
+fn is_audio_check_command(command: &str) -> bool {
+    matches!(command, "audio-play-check" | "audio-capture-check")
+}
+
+fn run_audio_check_command(command: &str, rest: &[String]) -> Result<(), String> {
+    if command == "audio-play-check" {
+        run_audio_play_check(rest)
+    } else {
+        run_audio_capture_check(rest)
     }
 }
 
@@ -497,6 +542,290 @@ fn run_validate_audio_preset(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+const AUDIO_CHECK_MIN_MS: u64 = 50;
+const AUDIO_CHECK_MAX_MS: u64 = 5_000;
+const AUDIO_CAPTURE_MIN_RATE: u32 = 8_000;
+const AUDIO_CAPTURE_MAX_RATE: u32 = 96_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AudioPlayCheckArgs {
+    preset: String,
+    ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AudioCaptureCheckArgs {
+    ms: u64,
+    loopback: bool,
+    sample_rate: u32,
+    channels: u16,
+}
+
+fn parse_audio_check_ms(value: &str, command: &str) -> Result<u64, String> {
+    let ms = value.parse::<u64>().map_err(|error| {
+        format!(
+            "{command}: некорректная длительность «{value}» в миллисекундах: {error} (допустимо {AUDIO_CHECK_MIN_MS}..={AUDIO_CHECK_MAX_MS})"
+        )
+    })?;
+    if !(AUDIO_CHECK_MIN_MS..=AUDIO_CHECK_MAX_MS).contains(&ms) {
+        return Err(format!(
+            "{command}: длительность {ms} мс вне диапазона {AUDIO_CHECK_MIN_MS}..={AUDIO_CHECK_MAX_MS} мс"
+        ));
+    }
+    Ok(ms)
+}
+
+fn parse_audio_play_check_args(args: &[String]) -> Result<AudioPlayCheckArgs, String> {
+    const COMMAND: &str = "audio-play-check";
+    let mut preset: Option<String> = None;
+    let mut ms = 250_u64;
+    let mut index = 0_usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--ms" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("{COMMAND}: после --ms требуется число миллисекунд"))?;
+                ms = parse_audio_check_ms(value, COMMAND)?;
+                index += 2;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("{COMMAND}: неизвестный флаг {flag}"));
+            }
+            value => {
+                if preset.is_some() {
+                    return Err(format!(
+                        "{COMMAND}: лишний аргумент «{value}» (ожидается один файл пресета .ogon)"
+                    ));
+                }
+                preset = Some(value.to_owned());
+                index += 1;
+            }
+        }
+    }
+    let preset = preset.ok_or_else(|| {
+        format!("{COMMAND}: не указан файл OGON-пресета (.ogon); справка: threetone --help")
+    })?;
+    Ok(AudioPlayCheckArgs { preset, ms })
+}
+
+fn parse_audio_capture_check_args(args: &[String]) -> Result<AudioCaptureCheckArgs, String> {
+    const COMMAND: &str = "audio-capture-check";
+    let mut ms = 250_u64;
+    let mut loopback = false;
+    let mut sample_rate = 48_000_u32;
+    let mut channels = 2_u16;
+    let mut index = 0_usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--ms" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("{COMMAND}: после --ms требуется число миллисекунд"))?;
+                ms = parse_audio_check_ms(value, COMMAND)?;
+                index += 2;
+            }
+            "--loopback" => {
+                loopback = true;
+                index += 1;
+            }
+            "--sample-rate" => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    format!("{COMMAND}: после --sample-rate требуется частота в Гц")
+                })?;
+                let parsed = value.parse::<u32>().map_err(|error| {
+                    format!(
+                        "{COMMAND}: некорректная частота «{value}»: {error} (допустимо {AUDIO_CAPTURE_MIN_RATE}..={AUDIO_CAPTURE_MAX_RATE} Гц)"
+                    )
+                })?;
+                if !(AUDIO_CAPTURE_MIN_RATE..=AUDIO_CAPTURE_MAX_RATE).contains(&parsed) {
+                    return Err(format!(
+                        "{COMMAND}: частота {parsed} Гц вне диапазона {AUDIO_CAPTURE_MIN_RATE}..={AUDIO_CAPTURE_MAX_RATE} Гц"
+                    ));
+                }
+                sample_rate = parsed;
+                index += 2;
+            }
+            "--channels" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| format!("{COMMAND}: после --channels требуется 1 или 2"))?;
+                let parsed = value.parse::<u16>().map_err(|error| {
+                    format!("{COMMAND}: некорректное число каналов «{value}»: {error} (допустимо 1 или 2)")
+                })?;
+                if parsed != 1 && parsed != 2 {
+                    return Err(format!(
+                        "{COMMAND}: число каналов {parsed} не поддерживается (допустимо 1 или 2)"
+                    ));
+                }
+                channels = parsed;
+                index += 2;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("{COMMAND}: неизвестный флаг {flag}"));
+            }
+            value => {
+                return Err(format!("{COMMAND}: лишний аргумент «{value}»"));
+            }
+        }
+    }
+    Ok(AudioCaptureCheckArgs {
+        ms,
+        loopback,
+        sample_rate,
+        channels,
+    })
+}
+
+fn read_audio_preset_ogon(path: &str) -> Result<String, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("не удалось прочитать OGON-пресет {path}: {error}"))?;
+    let len = metadata.len();
+    if len > MAX_AUDIO_PRESET_OGON_BYTES as u64 {
+        return Err(format!(
+            "не удалось прочитать OGON-пресет {path}: размер файла {len} байт превышает лимит {MAX_AUDIO_PRESET_OGON_BYTES} байт"
+        ));
+    }
+    fs::read_to_string(path)
+        .map_err(|error| format!("не удалось прочитать OGON-пресет {path}: {error}"))
+}
+
+fn run_audio_play_check(args: &[String]) -> Result<(), String> {
+    let parsed = parse_audio_play_check_args(args)?;
+    let text = read_audio_preset_ogon(&parsed.preset)?;
+    let preset = AudioPreset::from_ogon_string(&text)
+        .map_err(|error| format!("некорректный OGON-пресет {}: {error}", parsed.preset))?;
+    let graph = preset
+        .build()
+        .map_err(|error| format!("не удалось собрать аудиопресет {}: {error}", parsed.preset))?;
+    #[cfg(target_os = "windows")]
+    {
+        run_audio_play_check_device(preset.spec, graph, parsed.ms)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = graph;
+        Err("проверка вывода WASAPI недоступна: поддерживается только Windows".to_owned())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_audio_play_check_device(
+    spec: AudioSpec,
+    graph: threetone::audio_graph::AudioGraph,
+    duration_ms: u64,
+) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let mut transport = threetone::audio_graph::start_wasapi(graph, spec)
+        .map_err(|error| format!("не удалось открыть WASAPI-вывод: {error}"))?;
+    let started = Instant::now();
+    transport
+        .start()
+        .map_err(|error| format!("не удалось запустить WASAPI-вывод: {error}"))?;
+    transport.handle().play();
+    std::thread::sleep(Duration::from_millis(duration_ms));
+    let elapsed_seconds = started.elapsed().as_secs_f64();
+    let stop_result = transport.stop();
+    let output_stats = transport.stats();
+    let transport_stats = transport.transport_stats();
+    let device_underruns = transport.device_underruns();
+    let last_error = transport.last_error();
+    if let Err(error) = stop_result {
+        return Err(format!("ошибка остановки WASAPI-вывода: {error}"));
+    }
+    if let Some(error) = last_error {
+        return Err(format!("ошибка аудиоустройства WASAPI: {error}"));
+    }
+    let stats = output_stats.unwrap_or_default();
+    println!(
+        "проверка вывода WASAPI: {:.3} с, {} обратных вызовов, {} кадров, транспорт: состояние={:?}, позиция={} кадров ({:.3} с), обработано={} кадров, underruns={}, overruns={}, устройство underruns={}, last_error=нет",
+        elapsed_seconds,
+        stats.callbacks,
+        stats.rendered_frames,
+        transport_stats.state,
+        transport_stats.position_frames,
+        transport_stats.position_seconds,
+        transport_stats.processed_frames,
+        transport_stats.underruns,
+        transport_stats.overruns,
+        device_underruns,
+    );
+    Ok(())
+}
+
+fn run_audio_capture_check(args: &[String]) -> Result<(), String> {
+    let parsed = parse_audio_capture_check_args(args)?;
+    #[cfg(target_os = "windows")]
+    {
+        run_audio_capture_check_device(&parsed)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = parsed;
+        Err("проверка захвата WASAPI недоступна: поддерживается только Windows".to_owned())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_audio_capture_check_device(args: &AudioCaptureCheckArgs) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    use threetone::platform_wasapi::WasapiCapture;
+    let spec = AudioSpec {
+        sample_rate: args.sample_rate,
+        channels: args.channels,
+        block_size: 480,
+    };
+    let mut capture = WasapiCapture::new(spec, args.loopback)
+        .map_err(|error| format!("не удалось открыть захват WASAPI: {error}"))?;
+    capture
+        .start()
+        .map_err(|error| format!("не удалось запустить захват WASAPI: {error}"))?;
+    let chunk_frames = (capture.max_packet_frames() as usize).max(1);
+    let mut buffer = vec![0.0_f32; chunk_frames * usize::from(args.channels)];
+    let deadline = Instant::now() + Duration::from_millis(args.ms);
+    let mut read_error: Option<String> = None;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = remaining.as_millis().clamp(1, 50) as u32;
+        if let Err(error) = capture.read_frames(&mut buffer, timeout_ms) {
+            read_error = Some(error.to_string());
+            break;
+        }
+    }
+    let stop_result = capture.stop();
+    let stats = capture.stats();
+    let last_error = capture.last_error();
+    if let Some(error) = read_error {
+        return Err(format!("ошибка чтения захвата WASAPI: {error}"));
+    }
+    if let Err(error) = stop_result {
+        return Err(format!("ошибка остановки захвата WASAPI: {error}"));
+    }
+    if let Some(error) = last_error {
+        return Err(format!("ошибка захвата WASAPI: {error}"));
+    }
+    let mode = if args.loopback {
+        "loopback"
+    } else {
+        "вход"
+    };
+    println!(
+        "проверка захвата WASAPI ({mode}, {} Гц, {} каналов, {} мс): кадров={}, пакетов={}, silent_packets={}, discontinuity_packets={}, zero_frames={}, dropped_frames={}, peak={:.6}, rms={:.6}, last_error=нет",
+        args.sample_rate,
+        args.channels,
+        args.ms,
+        stats.frames,
+        stats.packets,
+        stats.silent_packets,
+        stats.discontinuity_packets,
+        stats.zero_frames,
+        stats.dropped_frames,
+        stats.peak,
+        stats.rms,
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SmokeAudio {
     Native,
@@ -769,6 +1098,133 @@ fn run_pbr_render_check<P: Platform>(platform: &P) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)] // CLI dispatch keeps bounded argument validation and output ordering in one place.
+fn run_particle_render_check<P: Platform>(platform: &P) -> Result<(), String> {
+    use threetone::particles::ParticleInstance;
+    use threetone::render::{identity, DrawCommand, Material};
+
+    const WIDTH: u32 = 128;
+    const HEIGHT: u32 = 128;
+    let (mut window, mut graphics) = platform
+        .create_render_target("3Tone - particle-render-check", WIDTH, HEIGHT)
+        .map_err(|error| error.to_string())?;
+    window.poll_events().map_err(|error| error.to_string())?;
+
+    let mut resources = ResourceArena::new();
+    let batch = resources.insert(()).map_err(|error| error.to_string())?;
+    let material = resources.insert(()).map_err(|error| error.to_string())?;
+
+    let particles = vec![
+        ParticleInstance {
+            position: [-0.35, 0.0, 0.0],
+            size: 0.45,
+            rotation: 0.0,
+            color: [1.0, 0.1, 0.1, 0.9],
+        },
+        ParticleInstance {
+            position: [0.35, 0.0, 0.0],
+            size: 0.35,
+            rotation: 0.35,
+            color: [0.1, 1.0, 0.2, 0.8],
+        },
+    ];
+
+    graphics.begin_frame([WIDTH, HEIGHT])?;
+    let backend_info = with_context_renderer(&mut *graphics, false, |renderer| {
+        let backend_info = renderer
+            .backend_info()
+            .unwrap_or_else(|| "unknown".to_string());
+        renderer.upload_particle_batch(batch, 8)?;
+        renderer.update_particle_batch(batch, &particles)?;
+        renderer.upload_material(material, &Material::new([1.0, 1.0, 1.0, 1.0])?)?;
+        renderer.submit(&[
+            DrawCommand::SetViewport {
+                x: 0,
+                y: 0,
+                width: WIDTH,
+                height: HEIGHT,
+            },
+            DrawCommand::SetCamera {
+                view: identity(),
+                projection: identity(),
+            },
+            DrawCommand::Clear {
+                color: [0.0, 0.0, 0.0, 1.0],
+                depth: 1.0,
+            },
+            DrawCommand::DrawParticles {
+                buffer: batch,
+                material,
+                model: identity(),
+                count: 2,
+                additive: false,
+            },
+        ])?;
+        Ok::<String, String>(backend_info)
+    })?;
+    let pixels = graphics.read_pixels(WIDTH, HEIGHT)?;
+    graphics.end_frame()?;
+    graphics.release_all()?;
+
+    let width_usize =
+        usize::try_from(WIDTH).map_err(|_| "???????????? ?????? readback".to_string())?;
+    let _height_usize =
+        usize::try_from(HEIGHT).map_err(|_| "???????????? ?????? readback".to_string())?;
+    let stride = width_usize
+        .checked_mul(4)
+        .ok_or_else(|| "???????????? stride readback".to_string())?;
+    let sample = |px: i32, py: i32| -> Result<[u8; 4], String> {
+        let x = usize::try_from(px).map_err(|_| "???????????? ?????????? X".to_string())?;
+        let y = usize::try_from(py).map_err(|_| "???????????? ?????????? Y".to_string())?;
+        let idx = y
+            .checked_mul(stride)
+            .and_then(|row| row.checked_add(x.checked_mul(4)?))
+            .ok_or_else(|| "???????????? ??????? readback".to_string())?;
+        let end = idx
+            .checked_add(4)
+            .ok_or_else(|| "???????????? ??????? readback".to_string())?;
+        let slice = pixels
+            .get(idx..end)
+            .ok_or_else(|| "????? ?? ??????? readback".to_string())?;
+        Ok([slice[0], slice[1], slice[2], slice[3]])
+    };
+
+    // Sample centers where the two particles were placed.
+    let width_i32 = i32::try_from(WIDTH)
+        .map_err(|_| "particle-render-check: WIDTH does not fit i32".to_owned())?;
+    let height_i32 = i32::try_from(HEIGHT)
+        .map_err(|_| "particle-render-check: HEIGHT does not fit i32".to_owned())?;
+    let left = sample((width_i32 * 33) / 100, height_i32 / 2)?;
+    let right = sample((width_i32 * 67) / 100, height_i32 / 2)?;
+    let bg = sample(5, 5)?;
+
+    let left_visible = left[0] > 20 && left[0] > left[1] && left[3] > 10;
+    let right_visible = right[1] > 20 && right[1] > right[0] && right[3] > 10;
+    let bg_black = bg[0] < 10 && bg[1] < 10 && bg[2] < 10;
+
+    if !left_visible || !right_visible || !bg_black {
+        return Err(format!(
+            "particle-render-check: ??????????? readback (???/????? ?? ???????): left=rgba({},{},{},{}), right=rgba({},{},{},{}), bg=rgba({},{},{},{})",
+            left[0], left[1], left[2], left[3],
+            right[0], right[1], right[2], right[3],
+            bg[0], bg[1], bg[2], bg[3],
+        ));
+    }
+
+    let uploaded_bytes = particles.len() * 10 * std::mem::size_of::<f32>();
+    println!(
+        "particle-render-check: platform={} backend={} left=rgba({},{},{},{}) right=rgba({},{},{},{}) bg=rgba({},{},{},{}) stats.instances={} stats.draw_calls={} stats.uploaded_bytes={} exit=0",
+        platform.name(),
+        backend_info,
+        left[0], left[1], left[2], left[3],
+        right[0], right[1], right[2], right[3],
+        bg[0], bg[1], bg[2], bg[3],
+        particles.len(),
+        1,
+        uploaded_bytes,
+    );
+    Ok(())
+}
 fn check_scene_pixels(
     pixels: &[u8],
     width: u32,
@@ -945,13 +1401,72 @@ fn run_pack(output: &str, entries: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_cook(project_dir: &str, output: &str) -> Result<(), String> {
-    let report = cook_project(Path::new(project_dir), Path::new(output))
+fn cook_usage() -> &'static str {
+    "использование: threetone cook <project_dir> <out.3pak> [--compress auto|none|force]"
+}
+
+fn parse_cook_compression(value: &str) -> Result<CookCompression, String> {
+    match value {
+        "none" => Ok(CookCompression::None),
+        "auto" => Ok(CookCompression::Auto),
+        "force" => Ok(CookCompression::Force),
+        other => Err(format!(
+            "недопустимое значение --compress «{other}»: ожидается auto|none|force"
+        )),
+    }
+}
+
+fn run_cook_cli(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err(cook_usage().to_owned());
+    }
+    let project_dir = &args[0];
+    let output = &args[1];
+    let mut compression: Option<CookCompression> = None;
+    let mut index = 2usize;
+    while index < args.len() {
+        let argument = &args[index];
+        let value = if argument == "--compress" {
+            if compression.is_some() {
+                return Err(format!("флаг --compress указан повторно\n{}", cook_usage()));
+            }
+            index += 1;
+            let Some(value) = args.get(index) else {
+                return Err(format!(
+                    "для --compress требуется значение auto|none|force\n{}",
+                    cook_usage()
+                ));
+            };
+            value.as_str()
+        } else if let Some(value) = argument.strip_prefix("--compress=") {
+            if compression.is_some() {
+                return Err(format!("флаг --compress указан повторно\n{}", cook_usage()));
+            }
+            value
+        } else {
+            return Err(format!(
+                "неизвестный аргумент команды cook: {argument}\n{}",
+                cook_usage()
+            ));
+        };
+        compression = Some(parse_cook_compression(value)?);
+        index += 1;
+    }
+    let options = CookOptions {
+        compression: compression.unwrap_or(CookCompression::None),
+        ..CookOptions::default()
+    };
+    run_cook(project_dir, output, &options)
+}
+
+fn run_cook(project_dir: &str, output: &str, options: &CookOptions) -> Result<(), String> {
+    let report = cook_project_with_options(Path::new(project_dir), Path::new(output), options)
         .map_err(|error| format!("ошибка cook: {error}"))?;
     println!(
-        "Cook готов: файлов — {}, записей — {}, {} байт (пак {} байт) -> {}",
+        "Cook готов: файлов — {}, записей — {}, сжато файлов — {}, {} байт (пак {} байт) -> {}",
         report.files.len(),
         report.entries,
+        report.compressed_files,
         report.bytes,
         report.pack_bytes,
         output
@@ -960,6 +1475,27 @@ fn run_cook(project_dir: &str, output: &str) -> Result<(), String> {
         "манифест: {} (fnv1a64 {})",
         report.manifest_name,
         report.manifest_hash_hex()
+    );
+    Ok(())
+}
+
+fn run_verify_pack_cli(args: &[String]) -> Result<(), String> {
+    let [path] = args else {
+        return Err("использование: threetone verify-pack <file.3pak>".to_owned());
+    };
+    run_verify_pack(path)
+}
+
+fn run_verify_pack(path: &str) -> Result<(), String> {
+    let report = verify_pack_file(path)
+        .map_err(|error| format!("ошибка проверки архива {path}: {error}"))?;
+    println!(
+        "Архив корректен: записей — {}, байт — {}, сжато — {} (сохранено {} байт), манифест — ок (fnv1a64 {:016x})",
+        report.entries_checked,
+        report.bytes,
+        report.compressed_entries,
+        report.stored_bytes,
+        report.manifest_hash
     );
     Ok(())
 }
@@ -1257,6 +1793,12 @@ fn format_replay_error(path: &str, error: &ReplayError) -> String {
         ReplayError::PlaybackMismatch { frame_index } => format!(
             "не удалось проверить реплей {path}: воспроизведение расходится с записью в кадре {frame_index}"
         ),
+        ReplayError::ReplayMismatch {
+            frame_index,
+            message,
+        } => format!(
+            "реплеи различаются в кадре {frame_index}: {message}"
+        ),
     }
 }
 
@@ -1299,6 +1841,243 @@ fn run_replay_verify(path: &str) -> Result<CliExit, String> {
     Ok(CliExit::Success)
 }
 
+const REPLAY_DIFF_MAX_DT_EPS: f32 = 3_600.0;
+const REPLAY_DIFF_MAX_COORD_EPS: f64 = 1_000_000_000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReplayDiffTolerance {
+    dt_eps: f32,
+    coord_eps: f64,
+}
+
+fn parse_replay_diff_eps_f32(name: &str, raw: &str) -> Result<f32, String> {
+    let value: f32 = raw.parse().map_err(|_| {
+        format!(
+            "неверное значение {name}: '{raw}' (ожидается конечное число f32 >= 0 и <= {REPLAY_DIFF_MAX_DT_EPS})"
+        )
+    })?;
+    if !value.is_finite() || !(0.0..=REPLAY_DIFF_MAX_DT_EPS).contains(&value) {
+        return Err(format!(
+            "неверное значение {name}: '{raw}' (ожидается конечное число >= 0 и <= {REPLAY_DIFF_MAX_DT_EPS})"
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_replay_diff_eps_f64(name: &str, raw: &str) -> Result<f64, String> {
+    let value: f64 = raw.parse().map_err(|_| {
+        format!(
+            "неверное значение {name}: '{raw}' (ожидается конечное число f64 >= 0 и <= {REPLAY_DIFF_MAX_COORD_EPS})"
+        )
+    })?;
+    if !value.is_finite() || !(0.0..=REPLAY_DIFF_MAX_COORD_EPS).contains(&value) {
+        return Err(format!(
+            "неверное значение {name}: '{raw}' (ожидается конечное число >= 0 и <= {REPLAY_DIFF_MAX_COORD_EPS})"
+        ));
+    }
+    Ok(value)
+}
+
+fn run_replay_diff(args: &[String]) -> Result<CliExit, String> {
+    if args.is_empty() {
+        return Err(
+            "команда replay-diff требует аргументы: <a.ogon> <b.ogon> [--tolerance <dt_eps> <coord_eps>] [--summary-only]"
+                .to_owned(),
+        );
+    }
+    let mut paths: Vec<String> = Vec::new();
+    let mut tolerance: Option<ReplayDiffTolerance> = None;
+    let mut summary_only = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--summary-only" | "--quiet" => {
+                if summary_only {
+                    return Err("флаг --summary-only указан повторно".to_owned());
+                }
+                summary_only = true;
+                i += 1;
+            }
+            "--tolerance" => {
+                if tolerance.is_some() {
+                    return Err("флаг --tolerance указан повторно".to_owned());
+                }
+                let dt_raw = args.get(i + 1).ok_or_else(|| {
+                    "флаг --tolerance требует два значения: <dt_eps> <coord_eps>".to_owned()
+                })?;
+                let coord_raw = args.get(i + 2).ok_or_else(|| {
+                    "флаг --tolerance требует два значения: <dt_eps> <coord_eps>".to_owned()
+                })?;
+                let dt_eps = parse_replay_diff_eps_f32("--tolerance dt_eps", dt_raw)?;
+                let coord_eps = parse_replay_diff_eps_f64("--tolerance coord_eps", coord_raw)?;
+                tolerance = Some(ReplayDiffTolerance { dt_eps, coord_eps });
+                i += 3;
+            }
+            flag if flag.starts_with("--dt-eps") || flag.starts_with("--coord-eps") => {
+                return Err(format!(
+                    "флаг {flag} используется только вместе с --tolerance <dt_eps> <coord_eps>; пример: replay-diff a.ogon b.ogon --tolerance 0.001 0.5"
+                ));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!(
+                    "неизвестный флаг для replay-diff: {flag} (поддерживаются: --tolerance <dt_eps> <coord_eps>, --summary-only)"
+                ));
+            }
+            value => {
+                paths.push(value.to_owned());
+                i += 1;
+            }
+        }
+    }
+
+    if paths.len() != 2 {
+        return Err(format!(
+            "команда replay-diff требует ровно два файла реплея: <a.ogon> <b.ogon> (получено файлов: {})",
+            paths.len()
+        ));
+    }
+
+    let path_a = &paths[0];
+    let path_b = &paths[1];
+    let recording_a = load_replay_recording(path_a)?;
+    let recording_b = load_replay_recording(path_b)?;
+    recording_a
+        .validate()
+        .map_err(|error| format!("реплей не прошёл валидацию {path_a}: {error}"))?;
+    recording_b
+        .validate()
+        .map_err(|error| format!("реплей не прошёл валидацию {path_b}: {error}"))?;
+
+    let diff = match tolerance {
+        Some(tol) => recording_a
+            .diff_with_tolerance(&recording_b, tol.dt_eps, tol.coord_eps)
+            .map_err(|error| format!("не удалось сравнить реплеи {path_a} и {path_b}: {error}"))?,
+        None => recording_a
+            .diff_exact(&recording_b)
+            .map_err(|error| format!("не удалось сравнить реплеи {path_a} и {path_b}: {error}"))?,
+    };
+
+    let report = render_replay_diff_report(
+        path_a,
+        path_b,
+        &recording_a,
+        &recording_b,
+        &diff,
+        tolerance,
+        summary_only,
+    );
+    print!("{report}");
+
+    if diff.divergence_count == 0 {
+        Ok(CliExit::Success)
+    } else {
+        Ok(CliExit::LintErrors)
+    }
+}
+
+fn format_replay_diff_kind(kind: &ReplayFrameDiffKind) -> String {
+    match kind {
+        ReplayFrameDiffKind::DtMismatch { left, right } => {
+            format!("вид=dt_mismatch left={left} right={right}")
+        }
+        ReplayFrameDiffKind::InputCountMismatch { left, right } => {
+            format!("вид=input_count_mismatch left={left} right={right}")
+        }
+        ReplayFrameDiffKind::SnapshotMismatch { field } => {
+            format!("вид=snapshot_mismatch field={field}")
+        }
+        ReplayFrameDiffKind::MissingFrame { missing_side } => {
+            format!("вид=missing_frame side={missing_side}")
+        }
+    }
+}
+
+fn render_replay_diff_report(
+    path_a: &str,
+    path_b: &str,
+    recording_a: &ReplayRecording,
+    recording_b: &ReplayRecording,
+    diff: &ReplayDiff,
+    tolerance: Option<ReplayDiffTolerance>,
+    summary_only: bool,
+) -> String {
+    use std::fmt::Write as _;
+
+    let no_divergences = diff.divergence_count == 0;
+    let hash_a = replay_hash_hex(recording_a.determinism_hash());
+    let hash_b = replay_hash_hex(recording_b.determinism_hash());
+    let mut out = String::new();
+
+    if summary_only {
+        let identical_text = if no_divergences { "yes" } else { "no" };
+        let divergence_count = diff.divergence_count;
+        let _ = writeln!(
+            out,
+            "replay-diff: identical={identical_text} divergences={divergence_count} left={path_a} right={path_b} hash_left={hash_a} hash_right={hash_b}"
+        );
+        let summary = diff.summary_string();
+        let _ = writeln!(out, "сводка: {summary}");
+        if no_divergences {
+            out.push_str("результат: ИДЕНТИЧНЫ (код выхода 0)\n");
+        } else {
+            out.push_str("результат: РАСХОЖДЕНИЯ (код выхода 1)\n");
+        }
+        return out;
+    }
+
+    out.push_str("Сравнение реплеев:\n");
+    let _ = writeln!(out, "  левый: {path_a}");
+    let _ = writeln!(out, "  правый: {path_b}");
+    let frames_a = recording_a.len();
+    let frames_b = recording_b.len();
+    let _ = writeln!(out, "  кадров: {frames_a} / {frames_b}");
+    let duration_a = recording_a.total_duration_seconds();
+    let duration_b = recording_b.total_duration_seconds();
+    let _ = writeln!(out, "  длительность (с): {duration_a:.6} / {duration_b:.6}");
+    let _ = writeln!(out, "  хеш левого: {hash_a}");
+    let _ = writeln!(out, "  хеш правого: {hash_b}");
+    match tolerance {
+        Some(tol) => {
+            let dt_eps = tol.dt_eps;
+            let coord_eps = tol.coord_eps;
+            let _ = writeln!(
+                out,
+                "  режим: tolerance (dt_eps={dt_eps}, coord_eps={coord_eps})"
+            );
+        }
+        None => out.push_str("  режим: exact\n"),
+    }
+    let identical_text = if no_divergences { "да" } else { "нет" };
+    let _ = writeln!(out, "  идентичны: {identical_text}");
+    let divergence_count = diff.divergence_count;
+    let _ = writeln!(out, "  расхождений: {divergence_count}");
+
+    if let Some(first) = diff.first_divergence() {
+        let frame_index = first.frame_index;
+        let kind = format_replay_diff_kind(&first.kind);
+        let _ = writeln!(out, "  первое расхождение: кадр={frame_index} {kind}");
+    }
+
+    if !diff.divergences.is_empty() {
+        let details_count = diff.divergences.len();
+        let _ = writeln!(out, "  детали (первые {details_count}):");
+        for item in &diff.divergences {
+            let frame_index = item.frame_index;
+            let kind = format_replay_diff_kind(&item.kind);
+            let _ = writeln!(out, "    - кадр={frame_index} {kind}");
+        }
+    }
+
+    let summary = diff.summary_string();
+    let _ = writeln!(out, "  сводка: {summary}");
+    if no_divergences {
+        out.push_str("результат: ИДЕНТИЧНЫ (код выхода 0)\n");
+    } else {
+        out.push_str("результат: РАСХОЖДЕНИЯ (код выхода 1)\n");
+    }
+    out
+}
+
 fn load_graph(path: &str) -> Result<Graph, String> {
     let contents = read_text(path)?;
     if is_json_graph_input(path, &contents) {
@@ -1313,6 +2092,393 @@ fn load_graph(path: &str) -> Result<Graph, String> {
     }
     ogon_graph::graph_from_ogon(&contents)
         .map_err(|error| format!("некорректный OGON-граф {path}: {error}"))
+}
+
+fn read_text_limited(path: &str, what: &str, max_bytes: usize) -> Result<String, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("не удалось прочитать {what} {path}: {error}"))?;
+    let len = metadata.len();
+    let max_u64 = max_bytes as u64;
+    if len > max_u64 {
+        return Err(format!(
+            "не удалось прочитать {what} {path}: размер файла ({len} байт) превышает лимит ({max_bytes} байт)"
+        ));
+    }
+    let contents = fs::read_to_string(path)
+        .map_err(|error| format!("не удалось прочитать {what} {path}: {error}"))?;
+    if contents.len() > max_bytes {
+        return Err(format!(
+            "не удалось прочитать {what} {path}: размер файла ({} байт) превышает лимит ({max_bytes} байт)",
+            contents.len()
+        ));
+    }
+    Ok(contents)
+}
+
+fn plugin_error_ru(path: &str, error: &PluginError) -> String {
+    match error {
+        PluginError::JsonNotAllowed => format!(
+            "не удалось разобрать манифест плагина {path}: формат JSON не поддерживается, ожидается OGON (#!ogon ...)"
+        ),
+        PluginError::Ogon(_) | PluginError::InvalidOgon(_) => {
+            format!("не удалось разобрать манифест плагина {path}: некорректный OGON/формат манифеста: {error}")
+        }
+        PluginError::Json(_) => {
+            format!("не удалось разобрать манифест плагина {path}: некорректный JSON/формат: {error}")
+        }
+        PluginError::InvalidManifest(_)
+        | PluginError::InvalidName(_)
+        | PluginError::InvalidVersion(_) => {
+            format!("не удалось разобрать манифест плагина {path}: неверный манифест: {error}")
+        }
+        PluginError::LimitExceeded { .. } => {
+            format!("не удалось разобрать манифест плагина {path}: превышен лимит: {error}")
+        }
+        _ => format!("не удалось разобрать манифест плагина {path}: {error}"),
+    }
+}
+
+fn run_plugin_inspect(path: &str) -> Result<CliExit, String> {
+    let contents = read_text_limited(path, "манифест плагина", MAX_MANIFEST_OGON_BYTES)?;
+    let manifest =
+        PluginManifest::from_ogon_str(&contents).map_err(|error| plugin_error_ru(path, &error))?;
+    println!("Плагин: {}", manifest.name);
+    println!("Версия: {}", manifest.version);
+    println!("Описание: {}", manifest.description);
+    println!("Зависимостей: {}", manifest.dependencies.len());
+    println!("Точки расширения ({}):", manifest.extension_points.len());
+    for point in &manifest.extension_points {
+        println!("  - {point}");
+    }
+    println!("Возможности ({}):", manifest.capabilities.len());
+    for capability in &manifest.capabilities {
+        println!("  - {capability}");
+    }
+    Ok(CliExit::Success)
+}
+
+fn script_runtime_error_ru(path: &str, error: &ScriptRuntimeError) -> String {
+    match error {
+        ScriptRuntimeError::JsonNotAllowed => format!(
+            "не удалось выполнить скрипт из бандла {path}: формат JSON не поддерживается, ожидается OGON-бандл (#!ogon ...)"
+        ),
+        ScriptRuntimeError::InvalidOgon(_) | ScriptRuntimeError::Ogon(_) => {
+            format!("не удалось разобрать бандл плагина {path}: некорректный OGON/формат: {error}")
+        }
+        ScriptRuntimeError::InvalidManifest(message) => {
+            format!("не удалось разобрать бандл плагина {path}: неверный манифест: {message}")
+        }
+        ScriptRuntimeError::InvalidScript { script, message } => {
+            format!("не удалось разобрать бандл плагина {path}: неверный скрипт '{script}': {message}")
+        }
+        ScriptRuntimeError::InvalidLimits(message) => {
+            format!("неверные лимиты запуска скрипта: {message}")
+        }
+        ScriptRuntimeError::PermissionDenied {
+            plugin,
+            script,
+            capability,
+        } => format!(
+            "отказ в доступе: скрипту '{plugin}/{script}' не выдана возможность '{capability}'"
+        ),
+        ScriptRuntimeError::LimitExceeded {
+            script,
+            what,
+            actual,
+            limit,
+        } => format!(
+            "превышен лимит при выполнении '{script}': {what} = {actual} (лимит {limit})"
+        ),
+        ScriptRuntimeError::Parse { script, error } => {
+            format!("ошибка разбора скрипта '{script}': {error}")
+        }
+        ScriptRuntimeError::Execution { script, message } => {
+            format!("ошибка выполнения скрипта '{script}': {message}")
+        }
+        ScriptRuntimeError::UnknownPlugin(plugin) => {
+            format!("плагин не найден в бандле {path}: '{plugin}'")
+        }
+        ScriptRuntimeError::UnknownScript { plugin, script } => {
+            format!("скрипт не найден в бандле {path}: '{plugin}/{script}'")
+        }
+        ScriptRuntimeError::UnknownExtensionPoint(point) => {
+            format!("точка расширения не найдена в бандле {path}: '{point}'")
+        }
+        ScriptRuntimeError::UnsupportedOp(message) => {
+            format!("неподдерживаемая операция скрипта: {message}")
+        }
+        ScriptRuntimeError::Plugin(inner) => {
+            format!("ошибка плагина в бандле {path}: {inner}")
+        }
+        ScriptRuntimeError::InvalidCapability(capability) => {
+            format!("неверное имя возможности: '{capability}'")
+        }
+        ScriptRuntimeError::UnknownHandler { plugin, handler } => {
+            format!("обработчик не найден в бандле {path}: '{plugin}/{handler}'")
+        }
+    }
+}
+
+fn parse_u64_flag(name: &str, value: &str) -> Result<u64, String> {
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|_| format!("неверное значение {name}: '{value}' (ожидается целое число)"))?;
+    if parsed == 0 {
+        return Err(format!(
+            "неверное значение {name}: '{value}' (ожидается число больше 0)"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn script_run_usage_error(message: &str) -> String {
+    format!("{message}\n\n{}", help_text())
+}
+
+#[allow(clippy::too_many_lines)] // CLI dispatch keeps bounded argument validation and output ordering in one place.
+fn run_script_run(args: &[String]) -> Result<CliExit, String> {
+    let Some((path, rest)) = args.split_first() else {
+        return Err(script_run_usage_error(
+            "команда script-run требует путь к OGON-бандлу плагина",
+        ));
+    };
+
+    let mut name: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut max_steps: Option<u64> = None;
+    let mut index = 0usize;
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        match arg {
+            "--timeout-ms" => {
+                if timeout_ms.is_some() {
+                    return Err(script_run_usage_error(
+                        "флаг --timeout-ms указан более одного раза",
+                    ));
+                }
+                let Some(value) = rest.get(index + 1) else {
+                    return Err(script_run_usage_error(
+                        "флаг --timeout-ms требует значение в миллисекундах",
+                    ));
+                };
+                timeout_ms = Some(parse_u64_flag("--timeout-ms", value)?);
+                index += 2;
+            }
+            "--max-steps" => {
+                if max_steps.is_some() {
+                    return Err(script_run_usage_error(
+                        "флаг --max-steps указан более одного раза",
+                    ));
+                }
+                let Some(value) = rest.get(index + 1) else {
+                    return Err(script_run_usage_error("флаг --max-steps требует значение"));
+                };
+                max_steps = Some(parse_u64_flag("--max-steps", value)?);
+                index += 2;
+            }
+            other if other.starts_with("--") => {
+                return Err(script_run_usage_error(&format!(
+                    "неизвестный флаг команды script-run: {other}"
+                )));
+            }
+            other => {
+                if name.is_some() {
+                    return Err(script_run_usage_error(
+                        "команда script-run принимает не более одного имени скрипта/точки расширения",
+                    ));
+                }
+                if other.is_empty() {
+                    return Err(script_run_usage_error(
+                        "имя скрипта/точки расширения не должно быть пустым",
+                    ));
+                }
+                name = Some(other.to_owned());
+                index += 1;
+            }
+        }
+    }
+
+    let contents = read_text_limited(path, "бандл плагина", MAX_BUNDLE_OGON_BYTES)?;
+    let mut limits = ScriptLimits::default();
+    if let Some(ms) = timeout_ms {
+        let nanos = ms.saturating_mul(1_000_000);
+        if nanos == 0 || nanos > threetone::execution::MAX_WALL_BUDGET_NANOS {
+            return Err(format!(
+                "неверное значение --timeout-ms: {ms} (превышает допустимый предел {MAX_WALL_BUDGET_NANOS})",
+                MAX_WALL_BUDGET_NANOS = threetone::execution::MAX_WALL_BUDGET_NANOS
+            ));
+        }
+        limits.max_wall_nanos = Some(nanos);
+    }
+    if let Some(steps) = max_steps {
+        if steps > MAX_SCRIPT_STEPS {
+            return Err(format!(
+                "неверное значение --max-steps: {steps} (превышает предел {MAX_SCRIPT_STEPS})"
+            ));
+        }
+        limits.max_steps = steps;
+    }
+    limits
+        .validate()
+        .map_err(|error| format!("неверные лимиты запуска скрипта: {error}"))?;
+
+    let runtime = ScriptRuntime::from_ogon_str(&contents)
+        .map_err(|error| script_runtime_error_ru(path, &error))?
+        .with_configured_limits(limits)
+        .map_err(|error| script_runtime_error_ru(path, &error))?;
+
+    let available = collect_script_names(&runtime);
+    if available.is_empty() {
+        return Err(format!(
+            "бандл плагина {path} не содержит скриптов для запуска"
+        ));
+    }
+
+    let selected = match name.as_deref() {
+        Some(requested) => requested.to_owned(),
+        None => available[0].clone(),
+    };
+
+    // Try as script name (plugin/script or bare script name).
+    if let Some((plugin_name, script_name)) = resolve_script_name(&runtime, &selected) {
+        let outcome = runtime
+            .run_script_named(&plugin_name, &script_name, None)
+            .map_err(|error| script_runtime_error_ru(path, &error))?;
+        let json = outcome
+            .to_json_string()
+            .map_err(|error| script_runtime_error_ru(path, &error))?;
+        println!("{json}");
+        return Ok(CliExit::Success);
+    }
+
+    // Try as extension point.
+    let extension_points = runtime_extension_points(&runtime);
+    if extension_points.iter().any(|point| point == &selected) {
+        let results = runtime
+            .invoke_extension_point(&selected, None)
+            .map_err(|error| script_runtime_error_ru(path, &error))?;
+        if results.is_empty() {
+            return Err(format!(
+                "точка расширения '{selected}' в бандле {path} не содержит зарегистрированных скриптов-обработчиков"
+            ));
+        }
+        print_extension_point_results(path, &selected, &results)?;
+        return Ok(CliExit::Success);
+    }
+
+    let mut names = String::new();
+    for item in &available {
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push_str(item);
+    }
+    let mut points = String::new();
+    for point in &extension_points {
+        if !points.is_empty() {
+            points.push_str(", ");
+        }
+        points.push_str(point);
+    }
+    Err(format!(
+        "скрипт или точка расширения '{selected}' не найдены в бандле {path}. Доступные скрипты: [{names}]. Доступные точки расширения: [{points}]"
+    ))
+}
+
+fn collect_script_names(runtime: &ScriptRuntime) -> Vec<String> {
+    runtime
+        .available_scripts()
+        .into_iter()
+        .map(|(plugin, script)| format!("{plugin}/{script}"))
+        .collect()
+}
+
+fn runtime_extension_points(runtime: &ScriptRuntime) -> Vec<String> {
+    runtime.extension_point_names()
+}
+
+fn resolve_script_name(runtime: &ScriptRuntime, requested: &str) -> Option<(String, String)> {
+    // Exact qualified name plugin/script
+    if let Some((plugin, script)) = requested.split_once('/') {
+        if !plugin.is_empty() && !script.is_empty() {
+            if let Some(script_plugin) = runtime.script_plugin(plugin) {
+                if script_plugin.scripts.contains_key(script) {
+                    return Some((plugin.to_owned(), script.to_owned()));
+                }
+            }
+        }
+    }
+    // Bare script name: unique match across plugins.
+    let mut found: Option<(String, String)> = None;
+    for (plugin_name, script_name) in runtime.available_scripts() {
+        if script_name == requested {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((plugin_name, script_name));
+        }
+    }
+    found
+}
+
+fn print_extension_point_results(
+    path: &str,
+    extension_point: &str,
+    results: &[(
+        String,
+        Result<threetone::script_runtime::ScriptOutcome, ScriptRuntimeError>,
+    )],
+) -> Result<(), String> {
+    // Print deterministic JSON-like lines: one JSON object per handler result.
+    println!(
+        "{{\"extension_point\":{}}}",
+        json_string_literal(extension_point)
+    );
+    for (plugin, result) in results {
+        match result {
+            Ok(outcome) => {
+                let json = outcome
+                    .to_json_string()
+                    .map_err(|error| script_runtime_error_ru(path, &error))?;
+                println!(
+                    "{{\"plugin\":{},\"ok\":true,\"outcome\":{}}}",
+                    json_string_literal(plugin),
+                    json
+                );
+            }
+            Err(error) => {
+                let message = script_runtime_error_ru(path, error);
+                println!(
+                    "{{\"plugin\":{},\"ok\":false,\"error\":{}}}",
+                    json_string_literal(plugin),
+                    json_string_literal(&message)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn json_string_literal(value: &str) -> String {
+    // Minimal JSON string escaping for safe CLI output.
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{code:04x}"));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn run_inspect_ogon(path: &str) -> Result<CliExit, String> {
@@ -1891,10 +3057,13 @@ mod tests {
             "import-fbx",
             "pack",
             "cook",
+            "verify-pack",
             "inspect-pack",
             "unpack",
             "render-audio",
             "validate-audio-preset",
+            "audio-play-check",
+            "audio-capture-check",
         ] {
             assert!(help.contains(command), "help missing command {command}");
         }
@@ -2090,6 +3259,115 @@ mod tests {
         .is_err());
         let _ = fs::remove_file(&preset_path);
         let _ = fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn audio_check_cli_arguments_and_limits_are_validated_in_russian() {
+        let help = help_text();
+        assert!(help.contains("audio-play-check <preset.ogon> [--ms N]"));
+        assert!(help.contains("audio-capture-check [--ms N] [--loopback]"));
+        assert!(help.contains("--sample-rate HZ"));
+        assert!(help.contains("--channels 1|2"));
+
+        let parsed = parse_audio_play_check_args(&[
+            "preset.ogon".to_string(),
+            "--ms".to_string(),
+            "250".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.ms, 250);
+        assert_eq!(parsed.preset, "preset.ogon");
+        assert_eq!(
+            parse_audio_play_check_args(&["p.ogon".to_string()])
+                .unwrap()
+                .ms,
+            250
+        );
+        for args in [
+            vec![],
+            vec!["--ms".to_string()],
+            vec!["p.ogon".to_string(), "--ms".to_string(), "49".to_string()],
+            vec!["p.ogon".to_string(), "--ms".to_string(), "5001".to_string()],
+            vec!["p.ogon".to_string(), "--ms".to_string(), "bad".to_string()],
+            vec!["p.ogon".to_string(), "--bogus".to_string()],
+            vec!["a.ogon".to_string(), "b.ogon".to_string()],
+        ] {
+            let error = parse_audio_play_check_args(&args).unwrap_err();
+            assert!(contains_cyrillic(&error));
+        }
+
+        let defaults = parse_audio_capture_check_args(&[]).unwrap();
+        assert_eq!(defaults.ms, 250);
+        assert!(!defaults.loopback);
+        assert_eq!(defaults.sample_rate, 48_000);
+        assert_eq!(defaults.channels, 2);
+        let parsed = parse_audio_capture_check_args(&[
+            "--ms".to_string(),
+            "50".to_string(),
+            "--loopback".to_string(),
+            "--sample-rate".to_string(),
+            "96000".to_string(),
+            "--channels".to_string(),
+            "1".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.ms, 50);
+        assert!(parsed.loopback);
+        assert_eq!(parsed.sample_rate, 96_000);
+        assert_eq!(parsed.channels, 1);
+        for args in [
+            vec!["--ms".to_string(), "49".to_string()],
+            vec!["--ms".to_string(), "5001".to_string()],
+            vec!["--ms".to_string()],
+            vec!["--sample-rate".to_string(), "7999".to_string()],
+            vec!["--sample-rate".to_string(), "96001".to_string()],
+            vec!["--sample-rate".to_string(), "abc".to_string()],
+            vec!["--channels".to_string(), "3".to_string()],
+            vec!["--channels".to_string(), "0".to_string()],
+            vec!["--unknown".to_string()],
+            vec!["extra".to_string()],
+        ] {
+            let error = parse_audio_capture_check_args(&args).unwrap_err();
+            assert!(contains_cyrillic(&error));
+        }
+        let cli_error = run(&[
+            "audio-capture-check".to_string(),
+            "--ms".to_string(),
+            "10".to_string(),
+        ])
+        .unwrap_err();
+        assert!(contains_cyrillic(&cli_error));
+
+        // Valid arguments with a missing/JSON/oversized preset fail before touching WASAPI.
+        let missing = temp_path("missing.ogon");
+        let error = run(&["audio-play-check".to_string(), missing]).unwrap_err();
+        assert!(error.contains("не удалось прочитать OGON-пресет"));
+        assert!(contains_cyrillic(&error));
+
+        let json_path = temp_path("preset.json");
+        fs::write(&json_path, r#"{"schema_version":1}"#).unwrap();
+        let error = run(&["audio-play-check".to_string(), json_path.clone()]).unwrap_err();
+        assert!(error.contains("OGON"));
+        assert!(contains_cyrillic(&error));
+        let _ = fs::remove_file(&json_path);
+
+        let bad_path = temp_path("bad.ogon");
+        fs::write(&bad_path, "not an ogon document").unwrap();
+        let error = run(&["audio-play-check".to_string(), bad_path.clone()]).unwrap_err();
+        assert!(error.contains("некорректный OGON-пресет"));
+        assert!(contains_cyrillic(&error));
+        let _ = fs::remove_file(&bad_path);
+
+        let big_path = temp_path("big.ogon");
+        {
+            let file = fs::File::create(&big_path).unwrap();
+            file.set_len((MAX_AUDIO_PRESET_OGON_BYTES as u64) + 1)
+                .unwrap();
+        }
+        let error = run(&["audio-play-check".to_string(), big_path.clone()]).unwrap_err();
+        assert!(error.contains("превышает лимит"));
+        assert!(contains_cyrillic(&error));
+        let _ = fs::remove_file(&big_path);
     }
 
     #[test]
@@ -2325,7 +3603,9 @@ mod tests {
     #[test]
     fn help_documents_lint_exit_codes() {
         let help = help_text();
-        assert!(help.contains("Коды выхода: 0 — успех; 1 — найдены ошибки валидации/линта; 2 — ошибка использования или ввода-вывода."));
+        assert!(help.contains(
+            "Коды выхода: 0 — успех; 1 — найдены ошибки валидации/линта или replay-diff обнаружил расхождения реплеев (CI); 2 — ошибка использования или ввода-вывода."
+        ));
         assert!(help.contains("validate-scene <file.native.ogon> [--json]"));
         assert!(help.contains("lint-native <asset.json> [--json]"));
         assert!(help.contains("inspect-native <asset.json> [--json]"));
@@ -2334,6 +3614,11 @@ mod tests {
         assert!(help.contains("run-graph <file.ogon>"));
         assert!(help.contains("inspect-ogon <file.ogon>"));
         assert!(help.contains("inspect-ga <module.ogon>"));
+        assert!(help.contains(
+            "replay-diff <a.ogon> <b.ogon> [--tolerance <dt_eps> <coord_eps>] [--summary-only]"
+        ));
+        assert!(help.contains("replay-inspect <file.ogon>"));
+        assert!(help.contains("replay-verify <file.ogon>"));
         assert!(help.contains("run-ga <module.ogon> [--entry <???>] [--backend auto|cpu|nvptx|amdgpu] [--gpu] [?????...]"));
         assert!(help.contains("replay-inspect <file.ogon>"));
         assert!(help.contains("replay-verify <file.ogon>"));
@@ -3825,6 +5110,399 @@ mod tests {
     }
 
     #[test]
+    fn replay_diff_reports_identical_and_deterministic_output() {
+        let (path_a, recording_a) = write_sample_replay_file("replay-diff-a.ogon");
+        let (path_b, recording_b) = write_sample_replay_file("replay-diff-b.ogon");
+
+        let result = run(&["replay-diff".into(), path_a.clone(), path_b.clone()]);
+        assert_eq!(exit_code_for(&result), 0);
+        assert_eq!(result.unwrap(), CliExit::Success);
+
+        let diff = recording_a.diff_exact(&recording_b).unwrap();
+        let report1 = render_replay_diff_report(
+            &path_a,
+            &path_b,
+            &recording_a,
+            &recording_b,
+            &diff,
+            None,
+            false,
+        );
+        let report2 = render_replay_diff_report(
+            &path_a,
+            &path_b,
+            &recording_a,
+            &recording_b,
+            &diff,
+            None,
+            false,
+        );
+        assert_eq!(report1, report2, "report must be deterministic");
+        assert!(report1.contains("Сравнение реплеев:"));
+        assert!(report1.contains("идентичны: да"));
+        assert!(report1.contains("расхождений: 0"));
+        assert!(report1.contains("результат: ИДЕНТИЧНЫ (код выхода 0)"));
+        assert!(report1.contains("сводка: replay identical:"));
+
+        let summary = render_replay_diff_report(
+            &path_a,
+            &path_b,
+            &recording_a,
+            &recording_b,
+            &diff,
+            None,
+            true,
+        );
+        assert!(summary.contains("replay-diff: identical=yes divergences=0"));
+        assert!(summary.contains("результат: ИДЕНТИЧНЫ (код выхода 0)"));
+
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::remove_file(&path_b);
+    }
+
+    #[test]
+    fn replay_diff_reports_divergences_for_dt_inputs_and_length() {
+        let (path_a, base) = write_sample_replay_file("replay-diff-base.ogon");
+
+        // dt mismatch: same structure as sample but first frame dt differs.
+        let mut dt_changed = threetone::replay::ReplayRecording::new();
+        dt_changed.set_metadata(base.metadata().clone()).unwrap();
+        let mut state = threetone::input::InputState::new();
+        let snap0 = state
+            .update_checked([
+                threetone::input::InputEvent::Cursor { x: 10.0, y: 20.0 },
+                threetone::input::InputEvent::Key {
+                    code: 65,
+                    state: threetone::input::ButtonState::Pressed,
+                },
+            ])
+            .unwrap();
+        dt_changed.record_frame(0.020, &snap0).unwrap();
+        let snap1 = state
+            .update_checked([threetone::input::InputEvent::Key {
+                code: 65,
+                state: threetone::input::ButtonState::Released,
+            }])
+            .unwrap();
+        dt_changed.record_frame(0.016, &snap1).unwrap();
+        let path_dt = temp_path("replay-diff-dt.ogon");
+        fs::write(&path_dt, dt_changed.to_ogon_string().unwrap()).unwrap();
+        let result = run(&["replay-diff".into(), path_a.clone(), path_dt.clone()]);
+        assert_eq!(exit_code_for(&result), 1);
+        assert_eq!(result.unwrap(), CliExit::LintErrors);
+        let diff = base.diff_exact(&dt_changed).unwrap();
+        let report =
+            render_replay_diff_report(&path_a, &path_dt, &base, &dt_changed, &diff, None, false);
+        assert!(report.contains("идентичны: нет"));
+        assert!(report.contains("расхождений: 1"));
+        assert!(report.contains("первое расхождение: кадр=0"));
+        assert!(report.contains("вид=dt_mismatch"));
+        assert!(report.contains("результат: РАСХОЖДЕНИЯ (код выхода 1)"));
+        let _ = fs::remove_file(&path_dt);
+
+        // input/snapshot mismatch: first frame has no input events.
+        let mut input_changed = threetone::replay::ReplayRecording::new();
+        input_changed.set_metadata(base.metadata().clone()).unwrap();
+        let mut state2 = threetone::input::InputState::new();
+        let snap0b = state2.update_checked([]).unwrap();
+        input_changed.record_frame(0.016, &snap0b).unwrap();
+        let snap1b = state2
+            .update_checked([threetone::input::InputEvent::Key {
+                code: 65,
+                state: threetone::input::ButtonState::Released,
+            }])
+            .unwrap();
+        input_changed.record_frame(0.016, &snap1b).unwrap();
+        let path_inputs = temp_path("replay-diff-inputs.ogon");
+        fs::write(&path_inputs, input_changed.to_ogon_string().unwrap()).unwrap();
+        let result = run(&["replay-diff".into(), path_a.clone(), path_inputs.clone()]);
+        assert_eq!(exit_code_for(&result), 1);
+        let diff = base.diff_exact(&input_changed).unwrap();
+        let report = render_replay_diff_report(
+            &path_a,
+            &path_inputs,
+            &base,
+            &input_changed,
+            &diff,
+            None,
+            false,
+        );
+        assert!(report.contains("первое расхождение: кадр=0"));
+        assert!(
+            report.contains("input_count_mismatch") || report.contains("snapshot_mismatch"),
+            "report should mention input/snapshot mismatch: {report}"
+        );
+        let _ = fs::remove_file(&path_inputs);
+
+        // length mismatch: only one frame.
+        let mut shorter = threetone::replay::ReplayRecording::new();
+        shorter.set_metadata(base.metadata().clone()).unwrap();
+        let mut state3 = threetone::input::InputState::new();
+        let shorter_frame = state3
+            .update_checked([
+                threetone::input::InputEvent::Cursor { x: 10.0, y: 20.0 },
+                threetone::input::InputEvent::Key {
+                    code: 65,
+                    state: threetone::input::ButtonState::Pressed,
+                },
+            ])
+            .unwrap();
+        shorter.record_frame(0.016, &shorter_frame).unwrap();
+        let path_shorter = temp_path("replay-diff-shorter.ogon");
+        fs::write(&path_shorter, shorter.to_ogon_string().unwrap()).unwrap();
+        let result = run(&["replay-diff".into(), path_a.clone(), path_shorter.clone()]);
+        assert_eq!(exit_code_for(&result), 1);
+        let diff = base.diff_exact(&shorter).unwrap();
+        let report =
+            render_replay_diff_report(&path_a, &path_shorter, &base, &shorter, &diff, None, false);
+        assert!(report.contains("вид=missing_frame"));
+        assert!(report.contains("side=left") || report.contains("side=right"));
+        let _ = fs::remove_file(&path_shorter);
+
+        let _ = fs::remove_file(&path_a);
+    }
+
+    #[test]
+    fn replay_diff_tolerance_controls_exit_code() {
+        let (path_a, base) = write_sample_replay_file("replay-diff-tol-base.ogon");
+        let mut changed = threetone::replay::ReplayRecording::new();
+        changed.set_metadata(base.metadata().clone()).unwrap();
+        let mut state = threetone::input::InputState::new();
+        let snap0 = state
+            .update_checked([
+                threetone::input::InputEvent::Cursor { x: 10.0, y: 20.0 },
+                threetone::input::InputEvent::Key {
+                    code: 65,
+                    state: threetone::input::ButtonState::Pressed,
+                },
+            ])
+            .unwrap();
+        changed.record_frame(0.0165, &snap0).unwrap();
+        let snap1 = state
+            .update_checked([threetone::input::InputEvent::Key {
+                code: 65,
+                state: threetone::input::ButtonState::Released,
+            }])
+            .unwrap();
+        changed.record_frame(0.016, &snap1).unwrap();
+        let path_b = temp_path("replay-diff-tol-b.ogon");
+        fs::write(&path_b, changed.to_ogon_string().unwrap()).unwrap();
+
+        // within tolerance -> identical / exit 0
+        let ok = run(&[
+            "replay-diff".into(),
+            path_a.clone(),
+            path_b.clone(),
+            "--tolerance".into(),
+            "0.01".into(),
+            "0.0".into(),
+        ]);
+        assert_eq!(exit_code_for(&ok), 0);
+        assert_eq!(ok.unwrap(), CliExit::Success);
+        let diff = base.diff_with_tolerance(&changed, 0.01, 0.0).unwrap();
+        let report = render_replay_diff_report(
+            &path_a,
+            &path_b,
+            &base,
+            &changed,
+            &diff,
+            Some(ReplayDiffTolerance {
+                dt_eps: 0.01,
+                coord_eps: 0.0,
+            }),
+            false,
+        );
+        assert!(report.contains("режим: tolerance"));
+        assert!(report.contains("идентичны: да"));
+
+        // outside tolerance -> diff / exit 1
+        let bad = run(&[
+            "replay-diff".into(),
+            path_a.clone(),
+            path_b.clone(),
+            "--tolerance".into(),
+            "0.0001".into(),
+            "0.0".into(),
+        ]);
+        assert_eq!(exit_code_for(&bad), 1);
+        assert_eq!(bad.unwrap(), CliExit::LintErrors);
+
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::remove_file(&path_b);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn replay_diff_rejects_bad_inputs_with_ru_errors() {
+        let (path_a, _a) = write_sample_replay_file("replay-diff-bad-a.ogon");
+        let (path_b, _b) = write_sample_replay_file("replay-diff-bad-b.ogon");
+
+        // usage / arg errors
+        for args in [
+            vec!["replay-diff".to_string()],
+            vec!["replay-diff".to_string(), path_a.clone()],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "extra".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--unknown".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "0.1".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "NaN".to_string(),
+                "0".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "inf".to_string(),
+                "0".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "-1".to_string(),
+                "0".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "0".to_string(),
+                "NaN".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "0".to_string(),
+                "inf".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "0".to_string(),
+                "-0.5".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "99999".to_string(),
+                "0".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "0".to_string(),
+                "1000000001".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--dt-eps".to_string(),
+                "0.1".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--summary-only".to_string(),
+                "--summary-only".to_string(),
+            ],
+            vec![
+                "replay-diff".to_string(),
+                path_a.clone(),
+                path_b.clone(),
+                "--tolerance".to_string(),
+                "0".to_string(),
+                "0".to_string(),
+                "--tolerance".to_string(),
+                "0".to_string(),
+                "0".to_string(),
+            ],
+        ] {
+            let result = run(&args);
+            assert_eq!(exit_code_for(&result), 2, "usage: {args:?}");
+            let error = result.unwrap_err();
+            assert!(contains_cyrillic(&error), "ru error: {args:?} => {error}");
+        }
+
+        // missing file
+        let missing = temp_path("replay-diff-missing.ogon");
+        let result = run(&["replay-diff".into(), path_a.clone(), missing.clone()]);
+        assert_eq!(exit_code_for(&result), 2);
+        let error = result.unwrap_err();
+        assert!(contains_cyrillic(&error));
+        assert!(error.contains("не удалось прочитать файл реплея"));
+
+        // broken OGON
+        let broken = temp_path("replay-diff-broken.ogon");
+        fs::write(&broken, "#!ogon version 1.0\n@data \"replay\" {").unwrap();
+        let result = run(&["replay-diff".into(), broken.clone(), path_b.clone()]);
+        assert_eq!(exit_code_for(&result), 2);
+        let error = result.unwrap_err();
+        assert!(contains_cyrillic(&error));
+        assert!(error.contains("OGON") || error.contains("репле"));
+        let _ = fs::remove_file(&broken);
+
+        // JSON
+        let json_path = temp_path("replay-diff-json.ogon");
+        fs::write(&json_path, "{\"format\":\"3tone.qa.replay\"}").unwrap();
+        let result = run(&["replay-diff".into(), json_path.clone(), path_b.clone()]);
+        assert_eq!(exit_code_for(&result), 2);
+        let error = result.unwrap_err();
+        assert!(contains_cyrillic(&error));
+        assert!(error.contains("JSON"));
+        assert!(error.contains("OGON"));
+        let _ = fs::remove_file(&json_path);
+
+        // oversized
+        let oversized = temp_path("replay-diff-oversized.ogon");
+        let file = fs::File::create(&oversized).unwrap();
+        file.set_len((threetone::replay::MAX_REPLAY_SOURCE_BYTES as u64) + 1)
+            .unwrap();
+        drop(file);
+        let result = run(&["replay-diff".into(), oversized.clone(), path_b.clone()]);
+        assert_eq!(exit_code_for(&result), 2);
+        let error = result.unwrap_err();
+        assert!(contains_cyrillic(&error));
+        assert!(error.contains("превышает лимит"));
+        let _ = fs::remove_file(&oversized);
+
+        let _ = fs::remove_file(&path_a);
+        let _ = fs::remove_file(&path_b);
+    }
+
+    #[test]
     fn cooks_project_through_cli_and_overwrites_atomically() {
         let project = CookTempDir::new("cli-cook-project");
         let out_dir = CookTempDir::new("cli-cook-out");
@@ -3943,5 +5621,443 @@ mod tests {
         assert!(contains_cyrillic(&error));
         assert!(!output.exists());
         assert!(cook_temp_files(out_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn cook_cli_compression_modes_and_verify_pack() {
+        let project = CookTempDir::new("cli-cook-compress-project");
+        let out_dir = CookTempDir::new("cli-cook-compress-out");
+        write_cook_project(project.path());
+        fs::write(
+            project.path().join("assets").join("repeat.bin"),
+            vec![b'A'; 8_192],
+        )
+        .unwrap();
+        let project_arg = project.path().display().to_string();
+
+        let none_output = out_dir.path().join("none.3pak");
+        assert_eq!(
+            run(&[
+                "cook".into(),
+                project_arg.clone(),
+                none_output.display().to_string(),
+                "--compress".into(),
+                "none".into(),
+            ]),
+            Ok(CliExit::Success)
+        );
+        let default_output = out_dir.path().join("default.3pak");
+        assert_eq!(
+            run(&[
+                "cook".into(),
+                project_arg.clone(),
+                default_output.display().to_string(),
+            ]),
+            Ok(CliExit::Success)
+        );
+        let none_bytes = fs::read(&none_output).unwrap();
+        assert_eq!(fs::read(&default_output).unwrap(), none_bytes);
+        let none_reader = PackReader::load_from_file(&none_output).unwrap();
+        assert_eq!(none_reader.is_compressed("assets/repeat.bin"), Some(false));
+
+        let auto_output = out_dir.path().join("auto.3pak");
+        assert_eq!(
+            run(&[
+                "cook".into(),
+                project_arg.clone(),
+                auto_output.display().to_string(),
+                "--compress".into(),
+                "auto".into(),
+            ]),
+            Ok(CliExit::Success)
+        );
+        let auto_bytes = fs::read(&auto_output).unwrap();
+        assert!(auto_bytes.len() < none_bytes.len());
+        let auto_reader = PackReader::load_from_file(&auto_output).unwrap();
+        assert_eq!(auto_reader.is_compressed("assets/repeat.bin"), Some(true));
+        let auto_report = threetone::pack::verify_pack_file(&auto_output).unwrap();
+        assert!(auto_report.manifest_ok);
+        assert!(auto_report.compressed_entries >= 1);
+
+        let force_output = out_dir.path().join("force.3pak");
+        assert_eq!(
+            run(&[
+                "cook".into(),
+                project_arg.clone(),
+                force_output.display().to_string(),
+                "--compress=force".into(),
+            ]),
+            Ok(CliExit::Success)
+        );
+        let force_bytes = fs::read(&force_output).unwrap();
+        assert!(force_bytes.len() <= auto_bytes.len());
+        let force_reader = PackReader::load_from_file(&force_output).unwrap();
+        assert_eq!(force_reader.is_compressed("assets/repeat.bin"), Some(true));
+        assert!(threetone::pack::verify_pack_file(&force_output).is_ok());
+        assert!(cook_temp_files(out_dir.path()).is_empty());
+
+        let verify_ok = run(&["verify-pack".into(), auto_output.display().to_string()]);
+        assert_eq!(verify_ok, Ok(CliExit::Success));
+
+        let help = help_text();
+        assert!(help.contains("verify-pack <pack.3pak>"));
+        assert!(help.contains("--compress auto|none|force"));
+    }
+
+    #[test]
+    fn cook_and_verify_pack_cli_reject_bad_arguments_and_errors() {
+        let project = CookTempDir::new("cli-cook-bad-args-project");
+        let out_dir = CookTempDir::new("cli-cook-bad-args-out");
+        write_cook_project(project.path());
+        let project_arg = project.path().display().to_string();
+        let output = out_dir.path().join("bad.3pak");
+        let output_arg = output.display().to_string();
+
+        for args in [
+            vec!["cook".to_string()],
+            vec!["cook".to_string(), project_arg.clone()],
+            vec![
+                "cook".to_string(),
+                project_arg.clone(),
+                output_arg.clone(),
+                "--compress".to_string(),
+            ],
+            vec![
+                "cook".to_string(),
+                project_arg.clone(),
+                output_arg.clone(),
+                "--compress".to_string(),
+                "zip".to_string(),
+            ],
+            vec![
+                "cook".to_string(),
+                project_arg.clone(),
+                output_arg.clone(),
+                "--compress".to_string(),
+                "auto".to_string(),
+                "--compress".to_string(),
+                "none".to_string(),
+            ],
+            vec![
+                "cook".to_string(),
+                project_arg.clone(),
+                output_arg.clone(),
+                "--unknown".to_string(),
+            ],
+            vec!["verify-pack".to_string()],
+            vec![
+                "verify-pack".to_string(),
+                output_arg.clone(),
+                "extra".to_string(),
+            ],
+        ] {
+            let result = run(&args);
+            assert_eq!(exit_code_for(&result), 2, "args: {args:?}");
+            let error = result.unwrap_err();
+            assert!(contains_cyrillic(&error), "args: {args:?}: {error}");
+        }
+        assert!(!output.exists());
+        assert!(cook_temp_files(out_dir.path()).is_empty());
+
+        let output_ok = ["cook".to_string(), project_arg.clone(), output_arg.clone()];
+        assert_eq!(run(&output_ok), Ok(CliExit::Success));
+        let mut corrupted = fs::read(&output).unwrap();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xff;
+        let corrupt_path = out_dir.path().join("corrupt.3pak");
+        fs::write(&corrupt_path, corrupted).unwrap();
+        let result = run(&["verify-pack".into(), corrupt_path.display().to_string()]);
+        assert_eq!(exit_code_for(&result), 2);
+        let error = result.unwrap_err();
+        assert!(contains_cyrillic(&error));
+        assert!(error.contains("ошибка проверки архива"));
+        assert!(error.contains("несовпадение контрольной суммы"));
+
+        let missing = out_dir.path().join("missing.3pak");
+        let result = run(&["verify-pack".into(), missing.display().to_string()]);
+        assert_eq!(exit_code_for(&result), 2);
+        let error = result.unwrap_err();
+        assert!(contains_cyrillic(&error));
+        assert!(error.contains("ошибка проверки архива"));
+        assert!(cook_temp_files(out_dir.path()).is_empty());
+    }
+
+    fn sample_plugin_manifest_ogon() -> Result<String, String> {
+        let mut manifest = threetone::plugin::PluginManifest::new(
+            "demo_plugin",
+            threetone::plugin::Version::parse("1.2.3").map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        manifest = manifest
+            .with_description("Демо-плагин")
+            .map_err(|error| error.to_string())?;
+        manifest
+            .add_dependency(
+                threetone::plugin::Dependency::new(
+                    "core",
+                    threetone::plugin::Version::parse("0.1.0")
+                        .map_err(|error| error.to_string())?,
+                )
+                .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        manifest
+            .add_extension_point("demo.tick")
+            .map_err(|error| error.to_string())?;
+        manifest
+            .add_capability("log")
+            .map_err(|error| error.to_string())?;
+        manifest.to_ogon_string().map_err(|error| error.to_string())
+    }
+
+    fn sample_script_bundle_ogon() -> Result<String, String> {
+        let mut manifest = threetone::plugin::PluginManifest::new(
+            "demo_plugin",
+            threetone::plugin::Version::parse("1.0.0").map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        manifest
+            .add_extension_point("demo.run")
+            .map_err(|error| error.to_string())?;
+        let entry = threetone::script_runtime::ScriptEntry::new(
+            "main",
+            "create a ConstantInt; create b ConstantInt; create c Add; set a.value = 2; set b.value = 3; connect a.0 -> c.0; connect b.0 -> c.1; run; output c.0;",
+        )
+        .map_err(|error| error.to_string())?
+        .with_entry_point("demo.run")
+        .map_err(|error| error.to_string())?;
+        let mut plugin = threetone::script_runtime::ScriptPlugin::new(manifest);
+        plugin
+            .add_script(entry)
+            .map_err(|error| error.to_string())?;
+        plugin.to_ogon_string().map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn help_mentions_plugin_inspect_and_script_run() {
+        let help = help_text();
+        assert!(help.contains("plugin-inspect <manifest.ogon>"));
+        assert!(help.contains("script-run <bundle.ogon>"));
+        assert!(help.contains("--timeout-ms N"));
+        assert!(help.contains("--max-steps N"));
+    }
+
+    #[test]
+    fn plugin_inspect_reports_manifest_summary() {
+        let path = temp_path("plugin-inspect.ogon");
+        let ogon = sample_plugin_manifest_ogon().unwrap();
+        fs::write(&path, ogon).unwrap();
+
+        let result = run(&["plugin-inspect".into(), path.clone()]);
+        assert_eq!(exit_code_for(&result), 0);
+        assert!(result.is_ok());
+
+        // Validate the same manifest through the public API as the command does.
+        let parsed =
+            threetone::plugin::PluginManifest::from_ogon_str(&fs::read_to_string(&path).unwrap())
+                .unwrap();
+        assert_eq!(parsed.name, "demo_plugin");
+        assert_eq!(parsed.version.to_string(), "1.2.3");
+        assert_eq!(parsed.description, "Демо-плагин");
+        assert_eq!(parsed.dependencies.len(), 1);
+        assert_eq!(parsed.extension_points, vec!["demo.tick".to_string()]);
+        assert_eq!(parsed.capabilities, vec!["log".to_string()]);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn script_run_executes_valid_bundle_and_prints_outcome() {
+        let path = temp_path("script-run.ogon");
+        let ogon = sample_script_bundle_ogon().unwrap();
+        fs::write(&path, &ogon).unwrap();
+
+        let result = run(&["script-run".into(), path.clone()]);
+        assert_eq!(exit_code_for(&result), 0);
+
+        // Run by explicit script name and check outcome JSON.
+        let named = run(&["script-run".into(), path.clone(), "main".into()]);
+        assert_eq!(exit_code_for(&named), 0);
+
+        // Also verify via public API for deterministic expected values.
+        let runtime = threetone::script_runtime::ScriptRuntime::from_ogon_str(&ogon).unwrap();
+        let outcome = runtime
+            .run_script_named("demo_plugin", "main", None)
+            .unwrap();
+        let json = outcome.to_json_string().unwrap();
+        assert!(json.contains("\"plugin\":\"demo_plugin\""));
+        assert!(json.contains("\"script\":\"main\""));
+        assert!(json.contains("\"c.0\""));
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn plugin_inspect_reports_errors_and_usage() {
+        let json_path = temp_path("plugin-inspect.json");
+        fs::write(&json_path, "{\"name\":\"x\"}").unwrap();
+        let json_result = run(&["plugin-inspect".into(), json_path.clone()]);
+        assert_eq!(exit_code_for(&json_result), 2);
+        let json_error = json_result.unwrap_err();
+        assert!(json_error.contains("JSON"));
+        assert!(json_error.contains("OGON"));
+
+        let bad_path = temp_path("plugin-inspect-bad.ogon");
+        fs::write(&bad_path, "#!ogon 1\nnot-a-manifest\n").unwrap();
+        let bad_result = run(&["plugin-inspect".into(), bad_path.clone()]);
+        assert_eq!(exit_code_for(&bad_result), 2);
+        assert!(bad_result
+            .unwrap_err()
+            .contains("не удалось разобрать манифест плагина"));
+
+        let missing = run(&[
+            "plugin-inspect".into(),
+            temp_path("plugin-inspect-missing.ogon"),
+        ]);
+        assert_eq!(exit_code_for(&missing), 2);
+        assert!(missing.unwrap_err().contains("не удалось прочитать"));
+
+        let usage = run(&["plugin-inspect".into()]);
+        assert_eq!(exit_code_for(&usage), 2);
+        assert!(usage.unwrap_err().contains(&help_text()));
+
+        let big_path = temp_path("plugin-inspect-big.ogon");
+        let mut big = String::from("#!ogon 1\n");
+        while big.len() <= threetone::plugin::MAX_MANIFEST_OGON_BYTES {
+            big.push_str("# padding\n");
+        }
+        fs::write(&big_path, &big).unwrap();
+        let big_result = run(&["plugin-inspect".into(), big_path.clone()]);
+        assert_eq!(exit_code_for(&big_result), 2);
+        assert!(big_result.unwrap_err().contains("превышает лимит"));
+
+        let _ = fs::remove_file(&json_path);
+        let _ = fs::remove_file(&bad_path);
+        let _ = fs::remove_file(&big_path);
+    }
+
+    #[test]
+    fn script_run_reports_errors_and_usage() {
+        let missing = run(&["script-run".into(), temp_path("script-run-missing.ogon")]);
+        assert_eq!(exit_code_for(&missing), 2);
+        assert!(missing.unwrap_err().contains("не удалось прочитать"));
+
+        let usage = run(&["script-run".into()]);
+        assert_eq!(exit_code_for(&usage), 2);
+        assert!(usage.unwrap_err().contains("script-run"));
+
+        let bad_path = temp_path("script-run-bad.ogon");
+        fs::write(&bad_path, "#!ogon 1\nbroken\n").unwrap();
+        let bad = run(&["script-run".into(), bad_path.clone()]);
+        assert_eq!(exit_code_for(&bad), 2);
+        assert!(bad
+            .unwrap_err()
+            .contains("не удалось разобрать бандл плагина"));
+
+        let json_path = temp_path("script-run.json");
+        fs::write(&json_path, "{\"format\":\"x\"}").unwrap();
+        let json_result = run(&["script-run".into(), json_path.clone()]);
+        assert_eq!(exit_code_for(&json_result), 2);
+        let json_err = json_result.unwrap_err();
+        assert!(json_err.contains("JSON") || json_err.contains("OGON"));
+
+        let bundle_path = temp_path("script-run-ok.ogon");
+        fs::write(&bundle_path, sample_script_bundle_ogon().unwrap()).unwrap();
+
+        let unknown = run(&["script-run".into(), bundle_path.clone(), "nope".into()]);
+        assert_eq!(exit_code_for(&unknown), 2);
+        let unknown_err = unknown.unwrap_err();
+        assert!(unknown_err.contains("не найдены"));
+        assert!(unknown_err.contains("demo_plugin/main"));
+
+        let bad_flag = run(&[
+            "script-run".into(),
+            bundle_path.clone(),
+            "--max-steps".into(),
+        ]);
+        assert_eq!(exit_code_for(&bad_flag), 2);
+        assert!(bad_flag.unwrap_err().contains("--max-steps"));
+
+        let bad_flag_value = run(&[
+            "script-run".into(),
+            bundle_path.clone(),
+            "--max-steps".into(),
+            "nope".into(),
+        ]);
+        assert_eq!(exit_code_for(&bad_flag_value), 2);
+        assert!(bad_flag_value.unwrap_err().contains("неверное значение"));
+
+        let unknown_flag = run(&["script-run".into(), bundle_path.clone(), "--wat".into()]);
+        assert_eq!(exit_code_for(&unknown_flag), 2);
+        assert!(unknown_flag.unwrap_err().contains("неизвестный флаг"));
+
+        let too_many = run(&[
+            "script-run".into(),
+            bundle_path.clone(),
+            "main".into(),
+            "extra".into(),
+        ]);
+        assert_eq!(exit_code_for(&too_many), 2);
+        assert!(too_many.unwrap_err().contains("не более одного имени"));
+
+        let zero_steps = run(&[
+            "script-run".into(),
+            bundle_path.clone(),
+            "--max-steps".into(),
+            "0".into(),
+        ]);
+        assert_eq!(exit_code_for(&zero_steps), 2);
+        assert!(zero_steps.unwrap_err().contains("неверное значение"));
+
+        let over_steps = run(&[
+            "script-run".into(),
+            bundle_path.clone(),
+            "--max-steps".into(),
+            (threetone::script_runtime::MAX_SCRIPT_STEPS + 1).to_string(),
+        ]);
+        assert_eq!(exit_code_for(&over_steps), 2);
+        assert!(over_steps.unwrap_err().contains("превышает предел"));
+
+        let over_timeout = run(&[
+            "script-run".into(),
+            bundle_path.clone(),
+            "--timeout-ms".into(),
+            u64::MAX.to_string(),
+        ]);
+        assert_eq!(exit_code_for(&over_timeout), 2);
+        assert!(over_timeout.unwrap_err().contains("--timeout-ms"));
+
+        let _ = fs::remove_file(&bad_path);
+        let _ = fs::remove_file(&json_path);
+        let _ = fs::remove_file(&bundle_path);
+    }
+
+    #[test]
+    fn script_run_reports_step_limit_and_size_limit() {
+        let bundle_path = temp_path("script-run-limit.ogon");
+        fs::write(&bundle_path, sample_script_bundle_ogon().unwrap()).unwrap();
+        let limited = run(&[
+            "script-run".into(),
+            bundle_path.clone(),
+            "main".into(),
+            "--max-steps".into(),
+            "1".into(),
+        ]);
+        assert_eq!(exit_code_for(&limited), 2);
+        let limited_err = limited.unwrap_err();
+        assert!(limited_err.contains("превышен лимит"));
+
+        let big_path = temp_path("script-run-big.ogon");
+        let mut big = String::from("#!ogon 1\n");
+        while big.len() <= threetone::script_runtime::MAX_BUNDLE_OGON_BYTES {
+            big.push_str("# padding\n");
+        }
+        fs::write(&big_path, &big).unwrap();
+        let big_result = run(&["script-run".into(), big_path.clone()]);
+        assert_eq!(exit_code_for(&big_result), 2);
+        assert!(big_result.unwrap_err().contains("превышает лимит"));
+
+        let _ = fs::remove_file(&bundle_path);
+        let _ = fs::remove_file(&big_path);
     }
 }

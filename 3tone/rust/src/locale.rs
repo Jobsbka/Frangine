@@ -9,9 +9,14 @@
 //! [`Locale`] once (for example with [`Locale::from_env`]) and store the
 //! resulting [`DialogueStrings`] in their own configuration.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
+
+use crate::ogon::{
+    OgonDocument, OgonError, OgonGraph, OgonMetadata, OgonNode, OgonValue, OGON_VERSION,
+};
 
 /// Maximum accepted locale code length in bytes after ASCII whitespace trimming.
 ///
@@ -26,7 +31,7 @@ pub const MAX_LOCALE_CODE_LEN: usize = 16;
 pub const MAX_DIALOGUE_UI_TEXT_LEN: usize = 256;
 
 /// Supported user-facing locales.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Locale {
     /// Russian — primary and default locale.
     #[default]
@@ -391,6 +396,80 @@ pub enum LocaleError {
         /// Provided width.
         value: usize,
     },
+    /// A catalog name contained a disallowed ASCII control byte.
+    InvalidCatalogName {
+        /// Byte index of the control character.
+        index: usize,
+        /// The disallowed control byte value.
+        byte: u8,
+    },
+    /// A catalog key contained a disallowed byte.
+    InvalidCatalogKey {
+        /// The rejected key.
+        key: String,
+        /// Byte index of the disallowed byte.
+        index: usize,
+        /// The disallowed byte value.
+        byte: u8,
+    },
+    /// A catalog translation contained a disallowed ASCII control byte.
+    InvalidCatalogText {
+        /// Stable key of the translation.
+        key: String,
+        /// Locale of the translation.
+        locale: Locale,
+        /// Byte index of the control character.
+        index: usize,
+        /// The disallowed control byte value.
+        byte: u8,
+    },
+    /// An operation referenced a locale not declared by the catalog.
+    LocaleNotInCatalog {
+        /// The undeclared locale.
+        locale: Locale,
+    },
+    /// A catalog declared the same locale more than once.
+    DuplicateCatalogLocale {
+        /// The duplicated locale.
+        locale: Locale,
+    },
+    /// A catalog entry has an invalid empty structure.
+    InvalidCatalogEntry {
+        /// The offending entry key.
+        key: String,
+        /// Stable reason string.
+        reason: &'static str,
+    },
+    /// A catalog count limit was exceeded.
+    LimitExceeded {
+        /// Stable field/collection name.
+        field: &'static str,
+        /// Observed count.
+        count: usize,
+        /// Maximum allowed count.
+        max: usize,
+    },
+    /// An OGON document declared an unsupported catalog format id.
+    UnsupportedOgonFormat {
+        /// The format id found in the document.
+        format: String,
+    },
+    /// An OGON document declared an unsupported catalog schema version.
+    UnsupportedOgonSchema {
+        /// The schema version found in the document.
+        schema: String,
+    },
+    /// An OGON document referenced an unknown locale code.
+    UnknownLocale {
+        /// The rejected locale code.
+        code: String,
+    },
+    /// A locale catalog OGON document failed structural or value validation.
+    InvalidOgon(String),
+    /// JSON input was supplied where strict OGON is required.
+    JsonNotAllowed,
+    /// The underlying OGON parser or serializer returned an error.
+    Ogon(OgonError),
 }
 
 impl fmt::Display for LocaleError {
@@ -416,11 +495,63 @@ impl fmt::Display for LocaleError {
             Self::InvalidWidth { field, value } => {
                 write!(f, "invalid UI width for {field:?}: {value}")
             }
+            Self::InvalidCatalogName { index, byte } => write!(
+                f,
+                "catalog name contains control byte 0x{byte:02X} at index {index}"
+            ),
+            Self::InvalidCatalogKey { key, index, byte } => write!(
+                f,
+                "catalog key {key:?} contains disallowed byte 0x{byte:02X} at index {index}"
+            ),
+            Self::InvalidCatalogText {
+                key,
+                locale,
+                index,
+                byte,
+            } => write!(
+                f,
+                "catalog text for key {key:?} locale {locale} contains control byte 0x{byte:02X} at index {index}"
+            ),
+            Self::LocaleNotInCatalog { locale } => {
+                write!(f, "locale {locale} is not declared in the catalog")
+            }
+            Self::DuplicateCatalogLocale { locale } => {
+                write!(f, "catalog locale {locale} is declared more than once")
+            }
+            Self::InvalidCatalogEntry { key, reason } => {
+                write!(f, "invalid catalog entry {key:?}: {reason}")
+            }
+            Self::LimitExceeded { field, count, max } => {
+                write!(f, "locale {field} limit exceeded: {count} (max {max})")
+            }
+            Self::UnsupportedOgonFormat { format } => {
+                write!(f, "unsupported locale catalog OGON format {format:?}")
+            }
+            Self::UnsupportedOgonSchema { schema } => {
+                write!(f, "unsupported locale catalog OGON schema {schema:?}")
+            }
+            Self::UnknownLocale { code } => {
+                write!(f, "unknown locale code in catalog: {code:?}")
+            }
+            Self::InvalidOgon(message) => {
+                write!(f, "invalid locale catalog OGON: {message}")
+            }
+            Self::JsonNotAllowed => {
+                f.write_str("JSON is not allowed for locale catalog OGON")
+            }
+            Self::Ogon(error) => write!(f, "OGON error: {error}"),
         }
     }
 }
 
-impl Error for LocaleError {}
+impl Error for LocaleError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Ogon(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Plural category used by [`plural_category`] and [`select_plural`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1047,6 +1178,883 @@ pub fn truncate_with_ellipsis(text: &str, max_units: usize) -> String {
     out
 }
 
+/// Canonical OGON format id for [`StringCatalog`] documents.
+pub const CATALOG_OGON_FORMAT: &str = "3tone.locale.catalog";
+/// Canonical OGON schema version for [`StringCatalog`] documents.
+pub const CATALOG_OGON_SCHEMA: &str = "1";
+/// Maximum UTF-8 byte length of a catalog name/id.
+pub const MAX_CATALOG_NAME_BYTES: usize = 128;
+/// Maximum ASCII byte length of a catalog key.
+pub const MAX_CATALOG_KEY_BYTES: usize = 128;
+/// Maximum UTF-8 byte length of one catalog translation.
+pub const MAX_CATALOG_TEXT_BYTES: usize = MAX_LOCALE_TEXT_LEN;
+/// Maximum number of keys stored in one catalog.
+pub const MAX_CATALOG_ENTRIES: usize = 65_536;
+/// Maximum number of declared locales in one catalog.
+pub const MAX_CATALOG_LOCALES: usize = 16;
+/// Maximum accepted OGON source and serialized size in bytes.
+pub const MAX_CATALOG_OGON_BYTES: usize = 8 * 1024 * 1024;
+
+const OGON_CATALOG_NODE_TYPE: &str = "LocaleCatalog";
+const OGON_CATALOG_NODE_ID: &str = "catalog";
+const OGON_CATALOG_ROOT_KEYS: [&str; 3] = ["entries", "locales", "name"];
+
+/// Deterministic report produced by [`StringCatalog::merge_from`].
+///
+/// Counters are per `(key, locale)` translation pair, not per key.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MergeReport {
+    /// Translations inserted because the target catalog did not have them.
+    pub added: usize,
+    /// Existing translations overwritten because `overwrite` was enabled.
+    pub updated: usize,
+    /// Existing translations left unchanged (equal values or `overwrite = false`).
+    pub skipped: usize,
+}
+
+/// One UI-width check result for a translation in a [`StringCatalog`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct UiWidthCheck {
+    /// Stable catalog key.
+    pub key: String,
+    /// Checked locale.
+    pub locale: Locale,
+    /// Translation text that was measured.
+    pub text: String,
+    /// Width in display units (Unicode scalar values).
+    pub used_units: usize,
+    /// Maximum allowed display units for this key.
+    pub max_units: usize,
+    /// Whether `used_units <= max_units`.
+    pub fits: bool,
+    /// Ratio `used_units / max_units`.
+    pub ratio: f32,
+}
+
+impl UiWidthCheck {
+    /// True when the translation overflows its width limit.
+    #[must_use]
+    pub const fn overflowed(&self) -> bool {
+        !self.fits
+    }
+}
+
+/// Deterministic UI-width QA report for one locale of a [`StringCatalog`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiWidthReport {
+    /// Checks in ascending key order.
+    pub checks: Vec<UiWidthCheck>,
+    /// Number of checks with `fits == false`.
+    pub overflow_count: usize,
+    /// Maximum `ratio` observed (`0.0` when there are no checks).
+    pub max_ratio: f32,
+}
+
+impl UiWidthReport {
+    /// True when every checked translation fits its width limit.
+    #[must_use]
+    pub const fn fits_all(&self) -> bool {
+        self.overflow_count == 0
+    }
+
+    /// Iterator over overflowing checks in deterministic key order.
+    pub fn overflows(&self) -> impl Iterator<Item = &UiWidthCheck> + '_ {
+        self.checks.iter().filter(|check| check.overflowed())
+    }
+}
+
+/// Deterministic localization catalog with validated keys, texts and locales.
+///
+/// The catalog is the command-line/QA counterpart of the built-in UI string
+/// tables. It stores translations as
+/// `key -> locale -> text` in sorted maps so iteration and serialization are
+/// deterministic. Validate every mutation via the typed [`LocaleError`]
+/// variants: keys are non-empty ASCII `[A-Za-z0-9._-]` tokens up to
+/// [`MAX_CATALOG_KEY_BYTES`] bytes, texts are non-empty UTF-8 strings without
+/// ASCII control bytes up to [`MAX_CATALOG_TEXT_BYTES`] bytes, and every text
+/// belongs to a declared locale.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StringCatalog {
+    name: String,
+    locales: BTreeSet<Locale>,
+    entries: BTreeMap<String, BTreeMap<Locale, String>>,
+}
+
+impl StringCatalog {
+    /// Creates an empty catalog with the given name/id and all supported
+    /// locales ([`Locale::ALL`]).
+    pub fn new(name: impl Into<String>) -> Result<Self, LocaleError> {
+        Self::with_locales(name, &Locale::ALL)
+    }
+
+    /// Creates an empty catalog with an explicit set of declared locales.
+    ///
+    /// The name must be a non-empty UTF-8 string without ASCII control bytes
+    /// and at most [`MAX_CATALOG_NAME_BYTES`] bytes. `locales` must be
+    /// non-empty, duplicate-free and at most [`MAX_CATALOG_LOCALES`] entries.
+    pub fn with_locales(name: impl Into<String>, locales: &[Locale]) -> Result<Self, LocaleError> {
+        let name = name.into();
+        validate_catalog_name(&name)?;
+        if locales.is_empty() {
+            return Err(LocaleError::EmptyInput { field: "locales" });
+        }
+        if locales.len() > MAX_CATALOG_LOCALES {
+            return Err(LocaleError::LimitExceeded {
+                field: "locales",
+                count: locales.len(),
+                max: MAX_CATALOG_LOCALES,
+            });
+        }
+        let mut locale_set = BTreeSet::new();
+        for locale in locales {
+            if !locale_set.insert(*locale) {
+                return Err(LocaleError::DuplicateCatalogLocale { locale: *locale });
+            }
+        }
+        Ok(Self {
+            name,
+            locales: locale_set,
+            entries: BTreeMap::new(),
+        })
+    }
+
+    /// Catalog name/id.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Alias for [`Self::name`] for callers using id terminology.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.name
+    }
+
+    /// Declared locales in deterministic ascending order.
+    #[must_use]
+    pub fn locales(&self) -> &BTreeSet<Locale> {
+        &self.locales
+    }
+
+    /// All entries in deterministic ascending key order.
+    #[must_use]
+    pub fn entries(&self) -> &BTreeMap<String, BTreeMap<Locale, String>> {
+        &self.entries
+    }
+
+    /// Number of keys in the catalog.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when the catalog has no keys.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// True when `locale` is declared by this catalog.
+    #[must_use]
+    pub fn contains_locale(&self, locale: Locale) -> bool {
+        self.locales.contains(&locale)
+    }
+
+    /// Validate key, locale and text and insert or overwrite one translation.
+    ///
+    /// The operation is transactional: on error no mutation happens. Adding a
+    /// new key enforces [`MAX_CATALOG_ENTRIES`].
+    pub fn set(&mut self, key: &str, locale: Locale, text: &str) -> Result<(), LocaleError> {
+        validate_catalog_key(key)?;
+        if !self.locales.contains(&locale) {
+            return Err(LocaleError::LocaleNotInCatalog { locale });
+        }
+        validate_catalog_text(key, locale, text)?;
+        if !self.entries.contains_key(key) && self.entries.len() >= MAX_CATALOG_ENTRIES {
+            return Err(LocaleError::LimitExceeded {
+                field: "entries",
+                count: self.entries.len().saturating_add(1),
+                max: MAX_CATALOG_ENTRIES,
+            });
+        }
+        self.entries
+            .entry(key.to_owned())
+            .or_default()
+            .insert(locale, text.to_owned());
+        Ok(())
+    }
+
+    /// Look up a translation.
+    #[must_use]
+    pub fn get(&self, key: &str, locale: Locale) -> Option<&str> {
+        self.entries
+            .get(key)
+            .and_then(|translations| translations.get(&locale))
+            .map(String::as_str)
+    }
+
+    /// Remove one translation, returning its previous value.
+    ///
+    /// When the last translation for a key is removed the key disappears from
+    /// the catalog.
+    pub fn remove(&mut self, key: &str, locale: Locale) -> Option<String> {
+        let translations = self.entries.get_mut(key)?;
+        let removed = translations.remove(&locale);
+        if translations.is_empty() {
+            self.entries.remove(key);
+        }
+        removed
+    }
+
+    /// Remove a whole key and return all of its translations.
+    pub fn remove_key(&mut self, key: &str) -> Option<BTreeMap<Locale, String>> {
+        self.entries.remove(key)
+    }
+
+    /// All keys in deterministic ascending order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
+        self.entries.keys().map(String::as_str)
+    }
+
+    /// Keys that have no translation for `locale`, in ascending key order.
+    #[must_use]
+    pub fn missing_keys(&self, locale: Locale) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(_, translations)| !translations.contains_key(&locale))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Keys translated in `locale` but absent from the primary locale
+    /// [`Locale::Ru`], in ascending key order.
+    #[must_use]
+    pub fn extra_keys(&self, locale: Locale) -> Vec<String> {
+        self.extra_keys_against(locale, Locale::Ru)
+    }
+
+    /// Keys translated in `locale` but absent from `reference`.
+    #[must_use]
+    pub fn extra_keys_against(&self, locale: Locale, reference: Locale) -> Vec<String> {
+        if locale == reference {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|(_, translations)| {
+                translations.contains_key(&locale) && !translations.contains_key(&reference)
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Union of `extra_keys` over all declared locales.
+    #[must_use]
+    pub fn extra_keys_any(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(_, translations)| {
+                !translations.contains_key(&Locale::Ru)
+                    && translations.keys().any(|locale| *locale != Locale::Ru)
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Validate the complete catalog state.
+    pub fn validate(&self) -> Result<(), LocaleError> {
+        validate_catalog_name(&self.name)?;
+        if self.locales.is_empty() {
+            return Err(LocaleError::EmptyInput { field: "locales" });
+        }
+        if self.locales.len() > MAX_CATALOG_LOCALES {
+            return Err(LocaleError::LimitExceeded {
+                field: "locales",
+                count: self.locales.len(),
+                max: MAX_CATALOG_LOCALES,
+            });
+        }
+        if self.entries.len() > MAX_CATALOG_ENTRIES {
+            return Err(LocaleError::LimitExceeded {
+                field: "entries",
+                count: self.entries.len(),
+                max: MAX_CATALOG_ENTRIES,
+            });
+        }
+        for (key, translations) in &self.entries {
+            validate_catalog_key(key)?;
+            if translations.is_empty() {
+                return Err(LocaleError::InvalidCatalogEntry {
+                    key: key.clone(),
+                    reason: "entry must contain at least one translation",
+                });
+            }
+            for (locale, text) in translations {
+                if !self.locales.contains(locale) {
+                    return Err(LocaleError::LocaleNotInCatalog { locale: *locale });
+                }
+                validate_catalog_text(key, *locale, text)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a pseudo-localized copy of the catalog for QA.
+    ///
+    /// Every translation is passed through [`pseudo_localize`] with `mode`,
+    /// preserving `{...}` and `<...>` placeholders. The original catalog is
+    /// unchanged. Resulting texts must still satisfy catalog length and
+    /// control-byte limits; expansion past [`MAX_CATALOG_TEXT_BYTES`] is
+    /// rejected with [`LocaleError::TooLong`].
+    pub fn pseudo_catalog(&self, mode: PseudoLocaleMode) -> Result<Self, LocaleError> {
+        self.validate()?;
+        let mut entries = BTreeMap::new();
+        for (key, translations) in &self.entries {
+            let mut pseudo_translations = BTreeMap::new();
+            for (locale, text) in translations {
+                let pseudo = pseudo_localize(text, mode)?;
+                validate_catalog_text(key, *locale, &pseudo)?;
+                pseudo_translations.insert(*locale, pseudo);
+            }
+            entries.insert(key.clone(), pseudo_translations);
+        }
+        let catalog = Self {
+            name: self.name.clone(),
+            locales: self.locales.clone(),
+            entries,
+        };
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    /// Check all translations for `locale` against per-key/default width limits.
+    ///
+    /// `max_units_by_key` overrides `default_max_units` for selected keys. Both
+    /// must be in `1..=MAX_UI_WIDTH_UNITS`; invalid widths and an undeclared
+    /// locale are rejected. Checks are reported in ascending key order and use
+    /// [`display_units`], [`fits_ui_width`] and [`overflow_ratio`].
+    pub fn check_ui_widths(
+        &self,
+        locale: Locale,
+        max_units_by_key: &BTreeMap<String, usize>,
+        default_max_units: usize,
+    ) -> Result<UiWidthReport, LocaleError> {
+        self.validate()?;
+        if !self.locales.contains(&locale) {
+            return Err(LocaleError::LocaleNotInCatalog { locale });
+        }
+        validate_ui_width_limit("max_units", default_max_units)?;
+        for value in max_units_by_key.values() {
+            validate_ui_width_limit("max_units_by_key", *value)?;
+        }
+        let mut checks = Vec::new();
+        let mut overflow_count = 0usize;
+        let mut max_ratio = 0.0_f32;
+        for (key, translations) in &self.entries {
+            let Some(text) = translations.get(&locale) else {
+                continue;
+            };
+            let max_units = match max_units_by_key.get(key) {
+                Some(limit) => *limit,
+                None => default_max_units,
+            };
+            let used_units = display_units(text);
+            let fits = fits_ui_width(text, max_units);
+            let ratio = overflow_ratio(text, max_units)?;
+            if !fits {
+                overflow_count = overflow_count.saturating_add(1);
+            }
+            if ratio > max_ratio {
+                max_ratio = ratio;
+            }
+            checks.push(UiWidthCheck {
+                key: key.clone(),
+                locale,
+                text: text.clone(),
+                used_units,
+                max_units,
+                fits,
+                ratio,
+            });
+        }
+        Ok(UiWidthReport {
+            checks,
+            overflow_count,
+            max_ratio,
+        })
+    }
+
+    /// Convenience wrapper for [`Self::check_ui_widths`] with one global limit.
+    pub fn check_ui_widths_global(
+        &self,
+        locale: Locale,
+        max_units: usize,
+    ) -> Result<UiWidthReport, LocaleError> {
+        let limits = BTreeMap::new();
+        self.check_ui_widths(locale, &limits, max_units)
+    }
+
+    /// Merge translations from `other` into this catalog.
+    ///
+    /// Missing `(key, locale)` pairs are always added. Existing pairs with
+    /// identical text are skipped. Existing pairs with different text are
+    /// updated only when `overwrite` is true and skipped otherwise. Declared
+    /// locales are unioned; the target name is preserved. Both catalogs are
+    /// validated and limits are checked before mutation, so on error `self` is
+    /// unchanged. The report counts `(key, locale)` pairs deterministically.
+    pub fn merge_from(
+        &mut self,
+        other: &StringCatalog,
+        overwrite: bool,
+    ) -> Result<MergeReport, LocaleError> {
+        self.validate()?;
+        other.validate()?;
+        let mut merged_locales = self.locales.clone();
+        for locale in &other.locales {
+            merged_locales.insert(*locale);
+        }
+        if merged_locales.len() > MAX_CATALOG_LOCALES {
+            return Err(LocaleError::LimitExceeded {
+                field: "locales",
+                count: merged_locales.len(),
+                max: MAX_CATALOG_LOCALES,
+            });
+        }
+        let mut merged_entries = self.entries.clone();
+        let mut report = MergeReport::default();
+        for (key, other_translations) in &other.entries {
+            let target = merged_entries.entry(key.clone()).or_default();
+            for (locale, text) in other_translations {
+                match target.get(locale) {
+                    None => {
+                        target.insert(*locale, text.clone());
+                        report.added = report.added.saturating_add(1);
+                    }
+                    Some(existing) if existing == text => {
+                        report.skipped = report.skipped.saturating_add(1);
+                    }
+                    Some(_) if overwrite => {
+                        target.insert(*locale, text.clone());
+                        report.updated = report.updated.saturating_add(1);
+                    }
+                    Some(_) => {
+                        report.skipped = report.skipped.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if merged_entries.len() > MAX_CATALOG_ENTRIES {
+            return Err(LocaleError::LimitExceeded {
+                field: "entries",
+                count: merged_entries.len(),
+                max: MAX_CATALOG_ENTRIES,
+            });
+        }
+        self.locales = merged_locales;
+        self.entries = merged_entries;
+        Ok(report)
+    }
+
+    /// Convert to a canonical schema-1 [`OgonDocument`].
+    ///
+    /// The document declares `#!ogon version 1.0`, `#!format
+    /// "3tone.locale.catalog"`, `#!schema "1"` and exactly one
+    /// `@LocaleCatalog catalog` node with `name`, `locales` and `entries`.
+    /// Invalid in-memory state is rejected before any document is produced.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, LocaleError> {
+        self.validate()?;
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_owned(), CATALOG_OGON_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), CATALOG_OGON_SCHEMA.to_owned());
+        let metadata = OgonMetadata {
+            version: Some(OGON_VERSION.to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+        let mut node = OgonNode::new(OGON_CATALOG_NODE_TYPE, OGON_CATALOG_NODE_ID);
+        node.attributes
+            .insert("name".to_owned(), OgonValue::String(self.name.clone()));
+        let locales = self
+            .locales
+            .iter()
+            .map(|locale| OgonValue::String(locale.code().to_owned()))
+            .collect();
+        node.attributes
+            .insert("locales".to_owned(), OgonValue::Array(locales));
+        let mut entries = BTreeMap::new();
+        for (key, translations) in &self.entries {
+            let mut locale_object = BTreeMap::new();
+            for (locale, text) in translations {
+                locale_object.insert(locale.code().to_owned(), OgonValue::String(text.clone()));
+            }
+            entries.insert(key.clone(), OgonValue::Object(locale_object));
+        }
+        node.attributes
+            .insert("entries".to_owned(), OgonValue::Object(entries));
+        let mut graph = OgonGraph::new();
+        graph.add_node(node).map_err(LocaleError::Ogon)?;
+        Ok(OgonDocument::from_graph(graph, metadata))
+    }
+
+    /// Parse a strict schema-1 [`OgonDocument`] into a new catalog.
+    ///
+    /// Metadata, node shape, attribute keys, locale codes, keys and texts are
+    /// all validated; unknown/extra graph content, duplicate locales, unknown
+    /// locales, wrong value types, non-finite values, control bytes and
+    /// exceeded limits are rejected without returning a partial catalog.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, LocaleError> {
+        validate_catalog_ogon_metadata(&document.metadata)?;
+        if !document.schemas.is_empty() {
+            return Err(invalid_ogon(
+                "locale catalog OGON document must not contain schemas",
+            ));
+        }
+        if !document.graph.edges.is_empty() {
+            return Err(invalid_ogon(
+                "locale catalog OGON document must not contain edges",
+            ));
+        }
+        if !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(invalid_ogon(
+                "locale catalog OGON document must not contain data/table/template blocks",
+            ));
+        }
+        if document.graph.nodes.len() != 1 {
+            return Err(invalid_ogon(format!(
+                "locale catalog OGON document must contain exactly one node, got {}",
+                document.graph.nodes.len()
+            )));
+        }
+        let Some(node) = document.graph.nodes.first() else {
+            return Err(invalid_ogon(
+                "locale catalog OGON document must contain exactly one node",
+            ));
+        };
+        if node.type_name != OGON_CATALOG_NODE_TYPE {
+            return Err(invalid_ogon(format!(
+                "locale catalog OGON node type must be {OGON_CATALOG_NODE_TYPE:?}, got {:?}",
+                node.type_name
+            )));
+        }
+        if node.id != OGON_CATALOG_NODE_ID {
+            return Err(invalid_ogon(format!(
+                "locale catalog OGON node id must be {OGON_CATALOG_NODE_ID:?}, got {:?}",
+                node.id
+            )));
+        }
+        if !node.tags.is_empty() {
+            return Err(invalid_ogon("locale catalog OGON node must not have tags"));
+        }
+        check_catalog_ogon_keys(&node.attributes, "locale catalog node")?;
+        let name_value = node
+            .attributes
+            .get("name")
+            .ok_or_else(|| invalid_ogon("locale catalog node is missing 'name'"))?;
+        let name = expect_ogon_string(name_value, "locale catalog 'name'")?;
+        let locales_value = node
+            .attributes
+            .get("locales")
+            .ok_or_else(|| invalid_ogon("locale catalog node is missing 'locales'"))?;
+        let locales = parse_catalog_locales(locales_value)?;
+        let mut catalog = Self::with_locales(name, &locales)?;
+        let entries_value = node
+            .attributes
+            .get("entries")
+            .ok_or_else(|| invalid_ogon("locale catalog node is missing 'entries'"))?;
+        parse_catalog_entries(entries_value, &mut catalog)?;
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    /// Serialize to a canonical deterministic schema-1 OGON string.
+    ///
+    /// Serialized size is bounded by [`MAX_CATALOG_OGON_BYTES`].
+    pub fn to_ogon_string(&self) -> Result<String, LocaleError> {
+        let document = self.to_ogon_document()?;
+        let text = document.to_ogon().map_err(LocaleError::Ogon)?;
+        let len = text.len();
+        if len > MAX_CATALOG_OGON_BYTES {
+            return Err(LocaleError::TooLong {
+                field: "ogon",
+                len,
+                max: MAX_CATALOG_OGON_BYTES,
+            });
+        }
+        Ok(text)
+    }
+
+    /// Parse a strict schema-1 OGON string into a new catalog.
+    ///
+    /// JSON input, empty input, oversized input, `@include`, malformed OGON
+    /// and catalog validation failures are rejected with typed errors.
+    pub fn from_ogon_string(text: &str) -> Result<Self, LocaleError> {
+        let len = text.len();
+        if len > MAX_CATALOG_OGON_BYTES {
+            return Err(LocaleError::TooLong {
+                field: "ogon",
+                len,
+                max: MAX_CATALOG_OGON_BYTES,
+            });
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_ogon("locale catalog OGON is empty"));
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err(LocaleError::JsonNotAllowed);
+        }
+        let document = OgonDocument::parse(text).map_err(LocaleError::Ogon)?;
+        Self::from_ogon_document(&document)
+    }
+}
+
+fn validate_catalog_name(name: &str) -> Result<(), LocaleError> {
+    if name.is_empty() {
+        return Err(LocaleError::EmptyInput {
+            field: "catalog_name",
+        });
+    }
+    let len = name.len();
+    if len > MAX_CATALOG_NAME_BYTES {
+        return Err(LocaleError::TooLong {
+            field: "catalog_name",
+            len,
+            max: MAX_CATALOG_NAME_BYTES,
+        });
+    }
+    for (index, byte) in name.bytes().enumerate() {
+        if byte < 0x20 || byte == 0x7F {
+            return Err(LocaleError::InvalidCatalogName { index, byte });
+        }
+    }
+    Ok(())
+}
+
+fn validate_catalog_key(key: &str) -> Result<(), LocaleError> {
+    if key.is_empty() {
+        return Err(LocaleError::EmptyInput { field: "key" });
+    }
+    let len = key.len();
+    if len > MAX_CATALOG_KEY_BYTES {
+        return Err(LocaleError::TooLong {
+            field: "key",
+            len,
+            max: MAX_CATALOG_KEY_BYTES,
+        });
+    }
+    for (index, byte) in key.bytes().enumerate() {
+        if !is_catalog_key_byte(byte) {
+            return Err(LocaleError::InvalidCatalogKey {
+                key: key.to_owned(),
+                index,
+                byte,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_catalog_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+}
+
+fn validate_catalog_text(key: &str, locale: Locale, text: &str) -> Result<(), LocaleError> {
+    if text.is_empty() {
+        return Err(LocaleError::EmptyInput { field: "text" });
+    }
+    let len = text.len();
+    if len > MAX_CATALOG_TEXT_BYTES {
+        return Err(LocaleError::TooLong {
+            field: "text",
+            len,
+            max: MAX_CATALOG_TEXT_BYTES,
+        });
+    }
+    for (index, byte) in text.bytes().enumerate() {
+        if byte < 0x20 || byte == 0x7F {
+            return Err(LocaleError::InvalidCatalogText {
+                key: key.to_owned(),
+                locale,
+                index,
+                byte,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_ui_width_limit(field: &'static str, value: usize) -> Result<(), LocaleError> {
+    if value == 0 || value > MAX_UI_WIDTH_UNITS {
+        return Err(LocaleError::InvalidWidth { field, value });
+    }
+    Ok(())
+}
+
+fn invalid_ogon(message: impl Into<String>) -> LocaleError {
+    LocaleError::InvalidOgon(message.into())
+}
+
+fn expect_ogon_string<'a>(value: &'a OgonValue, context: &str) -> Result<&'a str, LocaleError> {
+    match value {
+        OgonValue::String(text) => Ok(text),
+        OgonValue::Float(number) if !number.is_finite() => Err(LocaleError::NonFiniteNumber {
+            field: "value",
+            value: *number,
+        }),
+        other => Err(invalid_ogon(format!(
+            "{context} must be a string, found {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn parse_catalog_locale_code(code: &str) -> Result<Locale, LocaleError> {
+    Locale::try_from_code(code).map_err(|_| LocaleError::UnknownLocale {
+        code: code.to_owned(),
+    })
+}
+
+fn validate_catalog_ogon_metadata(metadata: &OgonMetadata) -> Result<(), LocaleError> {
+    if metadata.version.as_deref() != Some(OGON_VERSION) {
+        return Err(invalid_ogon(format!(
+            "locale catalog OGON metadata must declare version {OGON_VERSION:?}"
+        )));
+    }
+    if metadata.author.is_some() || metadata.description.is_some() {
+        return Err(invalid_ogon(
+            "locale catalog OGON must not use author/description metadata",
+        ));
+    }
+    let Some(format) = metadata.custom.get("format") else {
+        return Err(invalid_ogon(
+            "locale catalog OGON metadata is missing 'format'",
+        ));
+    };
+    if format != CATALOG_OGON_FORMAT {
+        return Err(LocaleError::UnsupportedOgonFormat {
+            format: format.clone(),
+        });
+    }
+    let Some(schema) = metadata.custom.get("schema") else {
+        return Err(invalid_ogon(
+            "locale catalog OGON metadata is missing 'schema'",
+        ));
+    };
+    if schema != CATALOG_OGON_SCHEMA {
+        return Err(LocaleError::UnsupportedOgonSchema {
+            schema: schema.clone(),
+        });
+    }
+    for key in metadata.custom.keys() {
+        if key != "format" && key != "schema" {
+            return Err(invalid_ogon(format!(
+                "unknown locale catalog OGON metadata key {key:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_catalog_ogon_keys(
+    object: &BTreeMap<String, OgonValue>,
+    context: &str,
+) -> Result<(), LocaleError> {
+    for key in object.keys() {
+        if !OGON_CATALOG_ROOT_KEYS.contains(&key.as_str()) {
+            return Err(invalid_ogon(format!("unknown field {key:?} in {context}")));
+        }
+    }
+    for key in OGON_CATALOG_ROOT_KEYS {
+        if !object.contains_key(key) {
+            return Err(invalid_ogon(format!("missing field {key:?} in {context}")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_catalog_locales(locales_value: &OgonValue) -> Result<Vec<Locale>, LocaleError> {
+    let array = locales_value.as_array().ok_or_else(|| {
+        invalid_ogon(format!(
+            "locale catalog 'locales' must be an array, found {}",
+            locales_value.type_name()
+        ))
+    })?;
+    if array.is_empty() {
+        return Err(LocaleError::EmptyInput { field: "locales" });
+    }
+    if array.len() > MAX_CATALOG_LOCALES {
+        return Err(LocaleError::LimitExceeded {
+            field: "locales",
+            count: array.len(),
+            max: MAX_CATALOG_LOCALES,
+        });
+    }
+    let mut locales = Vec::with_capacity(array.len());
+    let mut seen = BTreeSet::new();
+    for value in array {
+        let code = expect_ogon_string(value, "locale catalog locale code")?;
+        let locale = parse_catalog_locale_code(code)?;
+        if !seen.insert(locale) {
+            return Err(LocaleError::DuplicateCatalogLocale { locale });
+        }
+        locales.push(locale);
+    }
+    Ok(locales)
+}
+
+fn parse_catalog_entries(
+    entries_value: &OgonValue,
+    catalog: &mut StringCatalog,
+) -> Result<(), LocaleError> {
+    let entries_object = entries_value.as_object().ok_or_else(|| {
+        invalid_ogon(format!(
+            "locale catalog 'entries' must be an object, found {}",
+            entries_value.type_name()
+        ))
+    })?;
+    if entries_object.len() > MAX_CATALOG_ENTRIES {
+        return Err(LocaleError::LimitExceeded {
+            field: "entries",
+            count: entries_object.len(),
+            max: MAX_CATALOG_ENTRIES,
+        });
+    }
+    for (key, entry_value) in entries_object {
+        validate_catalog_key(key)?;
+        let entry_object = entry_value.as_object().ok_or_else(|| {
+            invalid_ogon(format!(
+                "locale catalog entry {key:?} must be an object, found {}",
+                entry_value.type_name()
+            ))
+        })?;
+        if entry_object.is_empty() {
+            return Err(LocaleError::InvalidCatalogEntry {
+                key: key.clone(),
+                reason: "entry must contain at least one translation",
+            });
+        }
+        let mut seen_locales = BTreeSet::new();
+        for (code, text_value) in entry_object {
+            let locale = parse_catalog_locale_code(code)?;
+            if !seen_locales.insert(locale) {
+                return Err(invalid_ogon(format!(
+                    "locale catalog entry {key:?} contains duplicate locale {code:?}"
+                )));
+            }
+            if !catalog.locales.contains(&locale) {
+                return Err(LocaleError::LocaleNotInCatalog { locale });
+            }
+            let text = expect_ogon_string(text_value, "locale catalog translation")?;
+            catalog.set(key, locale, text)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1655,6 +2663,1014 @@ mod tests {
             assert!(!msg.is_empty(), "{err:?}");
             let obj: &dyn std::error::Error = &err;
             assert!(!obj.to_string().is_empty());
+        }
+    }
+
+    fn new_catalog(name: &str) -> StringCatalog {
+        let result = StringCatalog::new(name);
+        assert!(result.is_ok(), "catalog creation failed: {result:?}");
+        match result {
+            Ok(catalog) => catalog,
+            Err(_) => StringCatalog {
+                name: String::new(),
+                locales: BTreeSet::new(),
+                entries: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn with_locales_catalog(name: &str, locales: &[Locale]) -> StringCatalog {
+        let result = StringCatalog::with_locales(name, locales);
+        assert!(result.is_ok(), "catalog creation failed: {result:?}");
+        match result {
+            Ok(catalog) => catalog,
+            Err(_) => StringCatalog {
+                name: String::new(),
+                locales: BTreeSet::new(),
+                entries: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn set_ok(catalog: &mut StringCatalog, key: &str, locale: Locale, text: &str) {
+        let result = catalog.set(key, locale, text);
+        assert!(
+            result.is_ok(),
+            "set({key:?}, {locale}, {text:?}) failed: {result:?}"
+        );
+    }
+
+    fn sample_catalog() -> StringCatalog {
+        let mut catalog = new_catalog("ui");
+        set_ok(&mut catalog, "menu.file", Locale::Ru, "Файл");
+        set_ok(&mut catalog, "menu.file", Locale::En, "File");
+        set_ok(&mut catalog, "menu.quit", Locale::Ru, "Выход");
+        set_ok(&mut catalog, "menu.quit", Locale::En, "Quit");
+        catalog
+    }
+
+    fn pseudo_ok(catalog: &StringCatalog, mode: PseudoLocaleMode) -> StringCatalog {
+        let result = catalog.pseudo_catalog(mode);
+        assert!(result.is_ok(), "pseudo_catalog failed: {result:?}");
+        match result {
+            Ok(pseudo) => pseudo,
+            Err(_) => StringCatalog {
+                name: String::new(),
+                locales: BTreeSet::new(),
+                entries: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn width_report_ok(
+        catalog: &StringCatalog,
+        locale: Locale,
+        limits: &BTreeMap<String, usize>,
+        default_max_units: usize,
+    ) -> UiWidthReport {
+        let result = catalog.check_ui_widths(locale, limits, default_max_units);
+        assert!(result.is_ok(), "check_ui_widths failed: {result:?}");
+        result.unwrap_or_default()
+    }
+
+    fn merge_ok(target: &mut StringCatalog, other: &StringCatalog, overwrite: bool) -> MergeReport {
+        let result = target.merge_from(other, overwrite);
+        assert!(result.is_ok(), "merge failed: {result:?}");
+        result.unwrap_or_default()
+    }
+
+    fn ogon_text(catalog: &StringCatalog) -> String {
+        let result = catalog.to_ogon_string();
+        assert!(result.is_ok(), "to_ogon_string failed: {result:?}");
+        result.unwrap_or_default()
+    }
+
+    fn fresh_catalog_document() -> OgonDocument {
+        let result = sample_catalog().to_ogon_document();
+        assert!(result.is_ok(), "to_ogon_document failed: {result:?}");
+        match result {
+            Ok(document) => document,
+            Err(_) => OgonDocument::new(),
+        }
+    }
+
+    fn catalog_from_ogon_text(text: &str) -> StringCatalog {
+        let result = StringCatalog::from_ogon_string(text);
+        assert!(result.is_ok(), "from_ogon_string failed: {result:?}");
+        match result {
+            Ok(catalog) => catalog,
+            Err(_) => StringCatalog {
+                name: String::new(),
+                locales: BTreeSet::new(),
+                entries: BTreeMap::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn string_catalog_set_get_remove_and_keys() {
+        let mut catalog = new_catalog("ui");
+        assert!(catalog.is_empty());
+        assert_eq!(catalog.name(), "ui");
+        assert_eq!(catalog.id(), "ui");
+        assert_eq!(catalog.locales().len(), 2);
+        assert!(catalog.contains_locale(Locale::Ru));
+        assert!(catalog.contains_locale(Locale::En));
+
+        set_ok(&mut catalog, "menu.file", Locale::Ru, "Файл");
+        set_ok(&mut catalog, "menu.file", Locale::En, "File");
+        set_ok(&mut catalog, "menu.quit", Locale::Ru, "Выход");
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.get("menu.file", Locale::Ru), Some("Файл"));
+        assert_eq!(catalog.get("menu.file", Locale::En), Some("File"));
+        assert_eq!(catalog.get("menu.quit", Locale::En), None);
+        assert_eq!(catalog.get("missing", Locale::Ru), None);
+        assert_eq!(
+            catalog.keys().collect::<Vec<_>>(),
+            vec!["menu.file", "menu.quit"]
+        );
+        assert_eq!(catalog.entries().len(), 2);
+
+        set_ok(&mut catalog, "menu.file", Locale::Ru, "Файлы");
+        assert_eq!(catalog.get("menu.file", Locale::Ru), Some("Файлы"));
+        assert_eq!(
+            catalog.remove("menu.file", Locale::Ru),
+            Some("Файлы".to_owned())
+        );
+        assert_eq!(catalog.get("menu.file", Locale::Ru), None);
+        assert_eq!(catalog.get("menu.file", Locale::En), Some("File"));
+        assert!(catalog.remove("menu.file", Locale::Ru).is_none());
+        assert_eq!(
+            catalog.remove("menu.file", Locale::En),
+            Some("File".to_owned())
+        );
+        assert_eq!(catalog.keys().collect::<Vec<_>>(), vec!["menu.quit"]);
+        assert_eq!(
+            catalog.remove_key("menu.quit").map(|map| map.len()),
+            Some(1)
+        );
+        assert!(catalog.is_empty());
+        assert_eq!(catalog.remove_key("menu.quit"), None);
+        assert_eq!(catalog.validate(), Ok(()));
+    }
+
+    #[test]
+    fn string_catalog_validates_names_and_locales() {
+        assert!(matches!(
+            StringCatalog::new(""),
+            Err(LocaleError::EmptyInput {
+                field: "catalog_name"
+            })
+        ));
+        let long_name = "n".repeat(MAX_CATALOG_NAME_BYTES + 1);
+        assert!(matches!(
+            StringCatalog::new(long_name),
+            Err(LocaleError::TooLong {
+                field: "catalog_name",
+                ..
+            })
+        ));
+        assert!(matches!(
+            StringCatalog::new("bad\nname"),
+            Err(LocaleError::InvalidCatalogName { byte: 0x0A, .. })
+        ));
+        assert!(matches!(
+            StringCatalog::with_locales("ui", &[]),
+            Err(LocaleError::EmptyInput { field: "locales" })
+        ));
+        assert!(matches!(
+            StringCatalog::with_locales("ui", &[Locale::Ru, Locale::Ru]),
+            Err(LocaleError::DuplicateCatalogLocale { locale: Locale::Ru })
+        ));
+        let too_many = vec![Locale::Ru; MAX_CATALOG_LOCALES + 1];
+        assert!(matches!(
+            StringCatalog::with_locales("ui", &too_many),
+            Err(LocaleError::LimitExceeded {
+                field: "locales",
+                ..
+            })
+        ));
+
+        let mut ru_only = with_locales_catalog("ru", &[Locale::Ru]);
+        assert!(matches!(
+            ru_only.set("key", Locale::En, "text"),
+            Err(LocaleError::LocaleNotInCatalog { locale: Locale::En })
+        ));
+        assert!(ru_only.is_empty());
+    }
+
+    #[test]
+    fn string_catalog_validates_keys_texts_and_limits() {
+        let mut catalog = new_catalog("ui");
+        for invalid in ["", "bad key", "a/b", "ключ", "a\tb", "a:b"] {
+            let result = catalog.set(invalid, Locale::Ru, "ok");
+            if invalid.is_empty() {
+                assert_eq!(result, Err(LocaleError::EmptyInput { field: "key" }));
+            } else {
+                assert!(matches!(result, Err(LocaleError::InvalidCatalogKey { .. })));
+            }
+        }
+        let long_key = "k".repeat(MAX_CATALOG_KEY_BYTES + 1);
+        assert!(matches!(
+            catalog.set(&long_key, Locale::Ru, "ok"),
+            Err(LocaleError::TooLong { field: "key", .. })
+        ));
+        let max_key = "k".repeat(MAX_CATALOG_KEY_BYTES);
+        set_ok(&mut catalog, &max_key, Locale::Ru, "ok");
+        set_ok(&mut catalog, "a.Z_0-9", Locale::Ru, "ok");
+        assert_eq!(catalog.get("a.Z_0-9", Locale::Ru), Some("ok"));
+
+        assert_eq!(
+            catalog.set("empty", Locale::Ru, ""),
+            Err(LocaleError::EmptyInput { field: "text" })
+        );
+        let long_text = "t".repeat(MAX_CATALOG_TEXT_BYTES + 1);
+        assert!(matches!(
+            catalog.set("long", Locale::Ru, &long_text),
+            Err(LocaleError::TooLong { field: "text", .. })
+        ));
+        for bad in ["line\nbreak", "nul\0byte", "del\u{007F}byte"] {
+            assert!(matches!(
+                catalog.set("control", Locale::Ru, bad),
+                Err(LocaleError::InvalidCatalogText {
+                    locale: Locale::Ru,
+                    ..
+                })
+            ));
+        }
+        let max_text = "t".repeat(MAX_CATALOG_TEXT_BYTES);
+        set_ok(&mut catalog, "max", Locale::Ru, &max_text);
+        assert_eq!(catalog.get("max", Locale::Ru), Some(max_text.as_str()));
+        set_ok(&mut catalog, "cyrillic", Locale::Ru, "Привет, ёжик! {n}");
+        assert_eq!(
+            catalog.get("cyrillic", Locale::Ru),
+            Some("Привет, ёжик! {n}")
+        );
+
+        let mut full = new_catalog("full");
+        let mut entries = BTreeMap::new();
+        for index in 0..MAX_CATALOG_ENTRIES {
+            let mut translations = BTreeMap::new();
+            translations.insert(Locale::Ru, "x".to_owned());
+            entries.insert(format!("key{index}"), translations);
+        }
+        full.entries = entries;
+        assert!(matches!(
+            full.set("extra", Locale::Ru, "x"),
+            Err(LocaleError::LimitExceeded {
+                field: "entries",
+                ..
+            })
+        ));
+        assert_eq!(full.len(), MAX_CATALOG_ENTRIES);
+        set_ok(&mut full, "key0", Locale::Ru, "updated");
+        assert_eq!(full.get("key0", Locale::Ru), Some("updated"));
+    }
+
+    #[test]
+    fn string_catalog_missing_and_extra_keys() {
+        let mut catalog = new_catalog("ui");
+        set_ok(&mut catalog, "both", Locale::Ru, "Оба");
+        set_ok(&mut catalog, "both", Locale::En, "Both");
+        set_ok(&mut catalog, "ru_only", Locale::Ru, "Только РУ");
+        set_ok(&mut catalog, "en_only", Locale::En, "Only EN");
+
+        assert_eq!(catalog.missing_keys(Locale::En), vec!["ru_only"]);
+        assert_eq!(catalog.missing_keys(Locale::Ru), vec!["en_only"]);
+        assert!(catalog
+            .missing_keys(Locale::Ru)
+            .iter()
+            .all(|key| key != "both"));
+        assert_eq!(catalog.extra_keys(Locale::En), vec!["en_only"]);
+        assert!(catalog.extra_keys(Locale::Ru).is_empty());
+        assert_eq!(
+            catalog.extra_keys_against(Locale::Ru, Locale::En),
+            vec!["ru_only"]
+        );
+        assert_eq!(catalog.extra_keys_any(), vec!["en_only"]);
+
+        let mut complete = new_catalog("complete");
+        set_ok(&mut complete, "a", Locale::Ru, "А");
+        set_ok(&mut complete, "a", Locale::En, "A");
+        assert!(complete.missing_keys(Locale::Ru).is_empty());
+        assert!(complete.missing_keys(Locale::En).is_empty());
+        assert!(complete.extra_keys_any().is_empty());
+    }
+
+    #[test]
+    fn string_catalog_pseudo_catalog_preserves_placeholders_and_is_deterministic() {
+        let mut catalog = new_catalog("ui");
+        set_ok(&mut catalog, "greeting", Locale::Ru, "Привет, {name}!");
+        set_ok(
+            &mut catalog,
+            "greeting",
+            Locale::En,
+            "Hello {name}, you have {0} <b>new</b> items!",
+        );
+
+        let accented_a = pseudo_ok(&catalog, PseudoLocaleMode::Accented);
+        let accented_b = pseudo_ok(&catalog, PseudoLocaleMode::Accented);
+        assert_eq!(accented_a, accented_b);
+        assert_eq!(accented_a.name(), "ui");
+        assert_eq!(accented_a.locales(), catalog.locales());
+        assert_eq!(
+            accented_a.get("greeting", Locale::Ru),
+            Some("Привет, {name}!")
+        );
+        let en_pseudo = accented_a.get("greeting", Locale::En);
+        assert!(en_pseudo.is_some());
+        if let Some(text) = en_pseudo {
+            assert!(text.contains("{name}"));
+            assert!(text.contains("{0}"));
+            assert!(text.contains("<b>"));
+            assert!(text.contains("</b>"));
+            assert!(!text.contains("Hello"));
+        }
+
+        let bracketed = pseudo_ok(&catalog, PseudoLocaleMode::Bracketed);
+        let bracketed_en = bracketed.get("greeting", Locale::En);
+        assert!(bracketed_en.is_some());
+        if let Some(text) = bracketed_en {
+            assert!(text.starts_with("[!"));
+            assert!(text.ends_with("!]"));
+            assert!(text.contains("{name}"));
+            assert!(text.contains("{0}"));
+            assert!(text.contains("<b>new</b>"));
+        }
+        assert_eq!(
+            catalog.get("greeting", Locale::En),
+            Some("Hello {name}, you have {0} <b>new</b> items!")
+        );
+
+        let mut huge = new_catalog("huge");
+        set_ok(
+            &mut huge,
+            "expanded",
+            Locale::En,
+            &"a".repeat(MAX_CATALOG_TEXT_BYTES),
+        );
+        assert!(matches!(
+            huge.pseudo_catalog(PseudoLocaleMode::Accented),
+            Err(LocaleError::TooLong { field: "text", .. })
+        ));
+    }
+
+    #[test]
+    fn string_catalog_check_ui_widths_ru_en_and_overflow() {
+        let mut catalog = new_catalog("ui");
+        set_ok(&mut catalog, "short", Locale::Ru, "Ок");
+        set_ok(&mut catalog, "short", Locale::En, "OK");
+        set_ok(&mut catalog, "long", Locale::Ru, "Очень длинная строка");
+        set_ok(&mut catalog, "long", Locale::En, "A very long label");
+
+        let mut limits = BTreeMap::new();
+        limits.insert("long".to_owned(), 12);
+        let ru = width_report_ok(&catalog, Locale::Ru, &limits, 8);
+        assert_eq!(ru.checks.len(), 2);
+        assert_eq!(ru.overflow_count, 1);
+        assert!(!ru.fits_all());
+        assert_eq!(ru.overflows().count(), 1);
+        assert_eq!(
+            ru.checks.first().map(|check| check.key.as_str()),
+            Some("long")
+        );
+        if let Some(long) = ru.checks.first() {
+            assert_eq!(long.locale, Locale::Ru);
+            assert_eq!(long.used_units, 20);
+            assert_eq!(long.max_units, 12);
+            assert!(!long.fits);
+            assert!(long.overflowed());
+            assert!((long.ratio - (20.0_f32 / 12.0_f32)).abs() < 1e-6);
+        }
+        assert!((ru.max_ratio - (20.0_f32 / 12.0_f32)).abs() < 1e-6);
+
+        let en = width_report_ok(&catalog, Locale::En, &limits, 8);
+        assert_eq!(en.overflow_count, 1);
+        if let Some(long) = en.checks.first() {
+            assert_eq!(long.locale, Locale::En);
+            assert_eq!(long.used_units, 17);
+            assert_eq!(long.max_units, 12);
+            assert!(!long.fits);
+            assert!((long.ratio - (17.0_f32 / 12.0_f32)).abs() < 1e-6);
+        }
+        if let Some(short) = en.checks.get(1) {
+            assert_eq!(short.key, "short");
+            assert!(short.fits);
+            assert!(!short.overflowed());
+            assert_eq!(short.ratio, 0.25);
+        }
+
+        let wide = width_report_ok(&catalog, Locale::En, &BTreeMap::new(), 32);
+        assert!(wide.fits_all());
+        assert_eq!(wide.overflow_count, 0);
+        assert_eq!(wide.overflows().count(), 0);
+        assert_eq!(wide.checks.len(), 2);
+
+        assert!(matches!(
+            catalog.check_ui_widths(Locale::En, &limits, 0),
+            Err(LocaleError::InvalidWidth {
+                field: "max_units",
+                value: 0
+            })
+        ));
+        let mut bad_limits = BTreeMap::new();
+        bad_limits.insert("short".to_owned(), MAX_UI_WIDTH_UNITS + 1);
+        assert!(matches!(
+            catalog.check_ui_widths(Locale::En, &bad_limits, 8),
+            Err(LocaleError::InvalidWidth {
+                field: "max_units_by_key",
+                ..
+            })
+        ));
+
+        let ru_only = with_locales_catalog("ru", &[Locale::Ru]);
+        assert!(matches!(
+            ru_only.check_ui_widths_global(Locale::En, 8),
+            Err(LocaleError::LocaleNotInCatalog { locale: Locale::En })
+        ));
+        let empty = new_catalog("empty");
+        let empty_report = width_report_ok(&empty, Locale::Ru, &BTreeMap::new(), 8);
+        assert!(empty_report.fits_all());
+        assert_eq!(empty_report.checks.len(), 0);
+        assert_eq!(empty_report.max_ratio, 0.0);
+    }
+
+    #[test]
+    fn string_catalog_merge_overwrite_false_and_true() {
+        let mut base = new_catalog("base");
+        set_ok(&mut base, "a", Locale::Ru, "А");
+        set_ok(&mut base, "a", Locale::En, "A");
+        set_ok(&mut base, "b", Locale::Ru, "Б");
+        set_ok(&mut base, "b", Locale::En, "B");
+
+        let mut other = new_catalog("other");
+        set_ok(&mut other, "a", Locale::Ru, "А2");
+        set_ok(&mut other, "a", Locale::En, "A");
+        set_ok(&mut other, "b", Locale::Ru, "Б");
+        set_ok(&mut other, "b", Locale::En, "B2");
+        set_ok(&mut other, "c", Locale::Ru, "Ц");
+        set_ok(&mut other, "c", Locale::En, "C");
+        set_ok(&mut other, "d", Locale::En, "D");
+
+        let mut merged = base.clone();
+        let report = merge_ok(&mut merged, &other, false);
+        assert_eq!(
+            report,
+            MergeReport {
+                added: 3,
+                updated: 0,
+                skipped: 4
+            }
+        );
+        assert_eq!(merged.name(), "base");
+        assert_eq!(merged.get("a", Locale::Ru), Some("А"));
+        assert_eq!(merged.get("b", Locale::En), Some("B"));
+        assert_eq!(merged.get("c", Locale::Ru), Some("Ц"));
+        assert_eq!(merged.get("c", Locale::En), Some("C"));
+        assert_eq!(merged.get("d", Locale::En), Some("D"));
+        assert_eq!(merged.get("d", Locale::Ru), None);
+
+        let mut overwritten = base.clone();
+        let report = merge_ok(&mut overwritten, &other, true);
+        assert_eq!(
+            report,
+            MergeReport {
+                added: 3,
+                updated: 2,
+                skipped: 2
+            }
+        );
+        assert_eq!(overwritten.get("a", Locale::Ru), Some("А2"));
+        assert_eq!(overwritten.get("a", Locale::En), Some("A"));
+        assert_eq!(overwritten.get("b", Locale::Ru), Some("Б"));
+        assert_eq!(overwritten.get("b", Locale::En), Some("B2"));
+        assert_eq!(overwritten.get("c", Locale::Ru), Some("Ц"));
+        assert_eq!(overwritten.get("d", Locale::En), Some("D"));
+
+        let mut ru_catalog = with_locales_catalog("ru", &[Locale::Ru]);
+        set_ok(&mut ru_catalog, "x", Locale::Ru, "Икс");
+        let mut en_catalog = with_locales_catalog("en", &[Locale::En]);
+        set_ok(&mut en_catalog, "x", Locale::En, "X");
+        set_ok(&mut en_catalog, "y", Locale::En, "Y");
+        let locale_report = merge_ok(&mut ru_catalog, &en_catalog, false);
+        assert_eq!(
+            locale_report,
+            MergeReport {
+                added: 2,
+                updated: 0,
+                skipped: 0
+            }
+        );
+        assert!(ru_catalog.contains_locale(Locale::En));
+        assert_eq!(ru_catalog.get("x", Locale::En), Some("X"));
+        assert_eq!(ru_catalog.get("y", Locale::En), Some("Y"));
+        assert_eq!(ru_catalog.name(), "ru");
+
+        let mut invalid = new_catalog("bad");
+        invalid.entries.insert("broken".to_owned(), BTreeMap::new());
+        let before = ru_catalog.clone();
+        assert!(matches!(
+            ru_catalog.merge_from(&invalid, true),
+            Err(LocaleError::InvalidCatalogEntry { .. })
+        ));
+        assert_eq!(ru_catalog, before);
+    }
+
+    #[test]
+    fn string_catalog_ogon_round_trip_and_canonical() {
+        let catalog = sample_catalog();
+        let text = ogon_text(&catalog);
+        assert!(text.starts_with(
+            "#!ogon version 1.0\n#!format \"3tone.locale.catalog\"\n#!schema \"1\"\n"
+        ));
+        assert!(text.contains("@LocaleCatalog catalog "));
+        let restored = catalog_from_ogon_text(&text);
+        assert_eq!(restored, catalog);
+        assert_eq!(
+            restored.to_ogon_string().ok().as_deref(),
+            Some(text.as_str())
+        );
+        assert_eq!(restored.name(), "ui");
+        assert_eq!(restored.get("menu.file", Locale::Ru), Some("Файл"));
+        assert_eq!(restored.get("menu.file", Locale::En), Some("File"));
+        assert_eq!(restored.get("menu.quit", Locale::Ru), Some("Выход"));
+        assert_eq!(restored.get("menu.quit", Locale::En), Some("Quit"));
+
+        let noncanonical = "#!ogon version 1.0\n#!schema \"1\"\n#!format \"3tone.locale.catalog\"\n// caption\n@LocaleCatalog catalog (name=\"ui\", locales=[\"en\", \"ru\"], entries={\"menu.quit\"={en=\"Quit\", ru=\"Выход\"}, \"menu.file\"={ru=\"Файл\", en=\"File\"}})\n";
+        let normalized = catalog_from_ogon_text(noncanonical);
+        assert_eq!(normalized, catalog);
+        assert_eq!(
+            normalized.to_ogon_string().ok().as_deref(),
+            Some(text.as_str())
+        );
+
+        let empty = new_catalog("empty");
+        let empty_text = ogon_text(&empty);
+        assert_eq!(catalog_from_ogon_text(&empty_text), empty);
+    }
+
+    #[test]
+    fn string_catalog_ogon_rejects_json_broken_and_invalid_metadata() {
+        for json in ["{\"name\":\"ui\"}", "  {\"a\":1}", "[1, 2]"] {
+            assert_eq!(
+                StringCatalog::from_ogon_string(json),
+                Err(LocaleError::JsonNotAllowed)
+            );
+        }
+        for empty in ["", "   \n\t "] {
+            assert!(matches!(
+                StringCatalog::from_ogon_string(empty),
+                Err(LocaleError::InvalidOgon(_))
+            ));
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_string("@LocaleCatalog catalog ("),
+            Err(LocaleError::Ogon(_))
+        ));
+        let oversized = "x".repeat(MAX_CATALOG_OGON_BYTES + 1);
+        assert!(matches!(
+            StringCatalog::from_ogon_string(&oversized),
+            Err(LocaleError::TooLong { field: "ogon", .. })
+        ));
+
+        let valid = ogon_text(&sample_catalog());
+        let wrong_format = valid.replace("3tone.locale.catalog", "3tone.other");
+        assert_eq!(
+            StringCatalog::from_ogon_string(&wrong_format)
+                .err()
+                .map(|error| matches!(
+                    error,
+                    LocaleError::UnsupportedOgonFormat { ref format }
+                        if format == "3tone.other"
+                )),
+            Some(true)
+        );
+        let wrong_schema = valid.replace("#!schema \"1\"", "#!schema \"2\"");
+        assert_eq!(
+            StringCatalog::from_ogon_string(&wrong_schema)
+                .err()
+                .map(|error| matches!(
+                    error,
+                    LocaleError::UnsupportedOgonSchema { ref schema } if schema == "2"
+                )),
+            Some(true)
+        );
+        let missing_format = valid.replace("#!format \"3tone.locale.catalog\"\n", "");
+        assert!(matches!(
+            StringCatalog::from_ogon_string(&missing_format),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let missing_schema = valid.replace("#!schema \"1\"\n", "");
+        assert!(matches!(
+            StringCatalog::from_ogon_string(&missing_schema),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let extra_metadata = format!("{valid}#!extra \"value\"\n");
+        assert!(matches!(
+            StringCatalog::from_ogon_string(&extra_metadata),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let author = format!("{valid}#!author \"me\"\n");
+        assert!(matches!(
+            StringCatalog::from_ogon_string(&author),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let include = format!("{valid}@include \"sub.ogon\"\n");
+        assert!(matches!(
+            StringCatalog::from_ogon_string(&include),
+            Err(LocaleError::Ogon(OgonError::IncludeNotAllowed { .. }))
+        ));
+        let extra_node = format!("{valid}@Extra extra\n");
+        assert!(matches!(
+            StringCatalog::from_ogon_string(&extra_node),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let node_line = valid
+            .lines()
+            .find(|line| line.starts_with('@'))
+            .unwrap_or_default();
+        assert!(!node_line.is_empty());
+        let duplicate = format!("{valid}{node_line}\n");
+        assert!(matches!(
+            StringCatalog::from_ogon_string(&duplicate),
+            Err(LocaleError::Ogon(OgonError::DuplicateNode { .. }))
+        ));
+    }
+
+    #[test]
+    fn string_catalog_ogon_rejects_invalid_metadata_and_graph_content() {
+        let mut doc = fresh_catalog_document();
+        doc.metadata.version = None;
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        doc.metadata.description = Some("extra".to_owned());
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        doc.metadata
+            .custom
+            .insert("extra".to_owned(), "value".to_owned());
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        doc.schemas.nodes.insert(
+            "Extra".to_owned(),
+            crate::ogon::OgonNodeSchema {
+                type_name: "Extra".to_owned(),
+                attributes: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        doc.graph
+            .edges
+            .push(crate::ogon::OgonEdge::directed("e", Vec::new(), Vec::new()));
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        doc.graph
+            .data_blocks
+            .insert("extra".to_owned(), OgonValue::Object(BTreeMap::new()));
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        doc.graph.tables.insert(
+            "t".to_owned(),
+            crate::ogon::OgonTable {
+                name: "t".to_owned(),
+                columns: vec!["c".to_owned()],
+                rows: vec![vec![OgonValue::String("v".to_owned())]],
+            },
+        );
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        doc.graph.templates.insert(
+            "t".to_owned(),
+            crate::ogon::OgonTemplate {
+                name: "t".to_owned(),
+                params: Vec::new(),
+                body: String::new(),
+            },
+        );
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+    }
+
+    #[test]
+    fn string_catalog_ogon_rejects_invalid_node_shape() {
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.type_name = "Other".to_owned();
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.id = "other".to_owned();
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.tags.push("tag".to_owned());
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.insert("extra".to_owned(), OgonValue::Null);
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.remove("name");
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Large deterministic test scenario preserves ordered setup/rejection checks.
+    fn string_catalog_ogon_rejects_invalid_locales_entries_and_values() {
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes
+                .insert("locales".to_owned(), OgonValue::String("ru".to_owned()));
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes
+                .insert("locales".to_owned(), OgonValue::Array(Vec::new()));
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::EmptyInput { field: "locales" })
+        ));
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.insert(
+                "locales".to_owned(),
+                OgonValue::Array(vec![OgonValue::String("de".to_owned())]),
+            );
+        }
+        assert_eq!(
+            StringCatalog::from_ogon_document(&doc)
+                .err()
+                .map(|error| matches!(
+                    error,
+                    LocaleError::UnknownLocale { ref code } if code == "de"
+                )),
+            Some(true)
+        );
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.insert(
+                "locales".to_owned(),
+                OgonValue::Array(vec![
+                    OgonValue::String("ru".to_owned()),
+                    OgonValue::String("RU".to_owned()),
+                ]),
+            );
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::DuplicateCatalogLocale { locale: Locale::Ru })
+        ));
+
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes
+                .insert("entries".to_owned(), OgonValue::String("bad".to_owned()));
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            let mut entries = BTreeMap::new();
+            entries.insert("key".to_owned(), OgonValue::String("bad".to_owned()));
+            node.attributes
+                .insert("entries".to_owned(), OgonValue::Object(entries));
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            let mut entries = BTreeMap::new();
+            entries.insert("key".to_owned(), OgonValue::Object(BTreeMap::new()));
+            node.attributes
+                .insert("entries".to_owned(), OgonValue::Object(entries));
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidCatalogEntry { .. })
+        ));
+
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.insert(
+                "entries".to_owned(),
+                OgonValue::Object(BTreeMap::from([(
+                    "key".to_owned(),
+                    OgonValue::Object(BTreeMap::from([
+                        ("ru".to_owned(), OgonValue::Int(1)),
+                        ("en".to_owned(), OgonValue::String("ok".to_owned())),
+                    ])),
+                )])),
+            );
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.insert(
+                "entries".to_owned(),
+                OgonValue::Object(BTreeMap::from([(
+                    "key".to_owned(),
+                    OgonValue::Object(BTreeMap::from([(
+                        "ru".to_owned(),
+                        OgonValue::Float(f64::NAN),
+                    )])),
+                )])),
+            );
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::NonFiniteNumber { value, .. }) if value.is_nan()
+        ));
+
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.insert(
+                "entries".to_owned(),
+                OgonValue::Object(BTreeMap::from([(
+                    "key".to_owned(),
+                    OgonValue::Object(BTreeMap::from([
+                        ("ru".to_owned(), OgonValue::String("a".to_owned())),
+                        ("RU".to_owned(), OgonValue::String("b".to_owned())),
+                    ])),
+                )])),
+            );
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidOgon(_))
+        ));
+
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.insert(
+                "locales".to_owned(),
+                OgonValue::Array(vec![OgonValue::String("ru".to_owned())]),
+            );
+            node.attributes.insert(
+                "entries".to_owned(),
+                OgonValue::Object(BTreeMap::from([(
+                    "key".to_owned(),
+                    OgonValue::Object(BTreeMap::from([(
+                        "en".to_owned(),
+                        OgonValue::String("text".to_owned()),
+                    )])),
+                )])),
+            );
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::LocaleNotInCatalog { locale: Locale::En })
+        ));
+
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.insert(
+                "entries".to_owned(),
+                OgonValue::Object(BTreeMap::from([(
+                    "bad key".to_owned(),
+                    OgonValue::Object(BTreeMap::from([(
+                        "ru".to_owned(),
+                        OgonValue::String("text".to_owned()),
+                    )])),
+                )])),
+            );
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidCatalogKey { .. })
+        ));
+
+        let mut doc = fresh_catalog_document();
+        if let Some(node) = doc.graph.nodes.first_mut() {
+            node.attributes.insert(
+                "entries".to_owned(),
+                OgonValue::Object(BTreeMap::from([(
+                    "key".to_owned(),
+                    OgonValue::Object(BTreeMap::from([(
+                        "ru".to_owned(),
+                        OgonValue::String("line\nbreak".to_owned()),
+                    )])),
+                )])),
+            );
+        }
+        assert!(matches!(
+            StringCatalog::from_ogon_document(&doc),
+            Err(LocaleError::InvalidCatalogText { .. })
+        ));
+    }
+
+    #[test]
+    fn string_catalog_error_display_and_source() {
+        let ogon_error = LocaleError::Ogon(OgonError::IncludeNotAllowed {
+            path: "sub.ogon".to_owned(),
+            position: crate::ogon::OgonPosition::start(),
+        });
+        let errors = [
+            LocaleError::InvalidCatalogName {
+                index: 1,
+                byte: 0x0A,
+            },
+            LocaleError::InvalidCatalogKey {
+                key: "a b".to_owned(),
+                index: 1,
+                byte: b' ',
+            },
+            LocaleError::InvalidCatalogText {
+                key: "k".to_owned(),
+                locale: Locale::Ru,
+                index: 2,
+                byte: 0x0A,
+            },
+            LocaleError::LocaleNotInCatalog { locale: Locale::En },
+            LocaleError::DuplicateCatalogLocale { locale: Locale::Ru },
+            LocaleError::InvalidCatalogEntry {
+                key: "k".to_owned(),
+                reason: "empty",
+            },
+            LocaleError::LimitExceeded {
+                field: "entries",
+                count: 9,
+                max: 8,
+            },
+            LocaleError::UnsupportedOgonFormat {
+                format: "x".to_owned(),
+            },
+            LocaleError::UnsupportedOgonSchema {
+                schema: "2".to_owned(),
+            },
+            LocaleError::UnknownLocale {
+                code: "de".to_owned(),
+            },
+            LocaleError::InvalidOgon("bad".to_owned()),
+            LocaleError::JsonNotAllowed,
+            ogon_error,
+        ];
+        for error in errors {
+            let message = error.to_string();
+            assert!(!message.is_empty(), "{error:?}");
+            let object: &dyn std::error::Error = &error;
+            assert!(!object.to_string().is_empty());
+            if matches!(error, LocaleError::Ogon(_)) {
+                assert!(object.source().is_some());
+            }
         }
     }
 }

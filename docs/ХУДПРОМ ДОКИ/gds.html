@@ -1,0 +1,1156 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ХудПром - Дизайн-система</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        :root {
+            /* Основные цвета */
+            --background-primary: #1e1e2e;
+            --background-secondary: #252526;
+            --background-tertiary: #2d2d3e;
+            --background-card: #2d2d3e;
+            
+            --text-primary: #e0e0e0;
+            --text-secondary: #a0a0c0;
+            --text-accent: #64b5f6;
+            
+            --border-primary: #3a3a3a;
+            --border-secondary: #444;
+            
+            /* Акцентные цвета для инструментов */
+            --accent-scenarist: #4CAF50;
+            --accent-painter: #FF9800;
+            --accent-monter: #2196F3;
+            --accent-zvukar: #9C27B0;
+            --accent-animator: #00BCD4;
+            --accent-decorator: #795548;
+            
+            /* Состояния */
+            --state-success: #4CAF50;
+            --state-warning: #FF9800;
+            --state-error: #F44336;
+            --state-info: #2196F3;
+
+            /* Размеры */
+            --border-radius: 4px;
+            --spacing-xs: 4px;
+            --spacing-sm: 8px;
+            --spacing-md: 16px;
+            --spacing-lg: 24px;
+            --spacing-xl: 32px;
+        }
+        
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        
+        body {
+            background-color: var(--background-primary);
+            color: var(--text-primary);
+            line-height: 1.6;
+            padding: 0;
+        }
+        
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+            padding: 0 var(--spacing-md);
+        }
+        
+        /* Шапка документации */
+        .docs-header {
+            background: linear-gradient(135deg, var(--background-secondary) 0%, var(--background-tertiary) 100%);
+            padding: var(--spacing-xl) 0;
+            border-bottom: 2px solid var(--accent-animator);
+            margin-bottom: var(--spacing-xl);
+        }
+        
+        .docs-title {
+            font-size: 2.5rem;
+            text-align: center;
+            margin-bottom: var(--spacing-sm);
+            color: var(--text-accent);
+        }
+        
+        .docs-subtitle {
+            font-size: 1.2rem;
+            text-align: center;
+            color: var(--text-secondary);
+            max-width: 800px;
+            margin: 0 auto;
+        }
+        
+        /* Навигация */
+        .docs-nav {
+            background-color: var(--background-secondary);
+            padding: var(--spacing-sm) 0;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            border-bottom: 1px solid var(--border-primary);
+        }
+        
+        .nav-links {
+            display: flex;
+            flex-wrap: wrap;
+            gap: var(--spacing-md);
+            justify-content: center;
+        }
+        
+        .nav-link {
+            color: var(--text-secondary);
+            text-decoration: none;
+            font-weight: 500;
+            padding: var(--spacing-xs) var(--spacing-sm);
+            border-radius: var(--border-radius);
+            transition: all 0.3s;
+        }
+        
+        .nav-link:hover {
+            color: var(--text-accent);
+            background: rgba(255, 255, 255, 0.05);
+        }
+        
+        .nav-link.active {
+            background: var(--background-tertiary);
+            color: var(--text-accent);
+        }
+        
+        /* Секции */
+        .section {
+            margin-bottom: var(--spacing-xl);
+            padding: var(--spacing-lg);
+            background-color: var(--background-card);
+            border-radius: var(--border-radius);
+            border: 1px solid var(--border-primary);
+        }
+        
+        .section-header {
+            display: flex;
+            align-items: center;
+            margin-bottom: var(--spacing-md);
+            padding-bottom: var(--spacing-sm);
+            border-bottom: 1px solid var(--border-primary);
+        }
+        
+        .section-icon {
+            font-size: 1.8rem;
+            margin-right: var(--spacing-sm);
+            color: var(--text-accent);
+        }
+        
+        .section-title {
+            font-size: 1.8rem;
+            color: var(--text-accent);
+        }
+        
+        .section-subtitle {
+            font-size: 1.1rem;
+            color: var(--text-secondary);
+            margin-top: var(--spacing-xs);
+        }
+        
+        /* Цветовая палитра */
+        .color-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+            gap: var(--spacing-md);
+            margin-top: var(--spacing-md);
+        }
+        
+        .color-card {
+            border-radius: var(--border-radius);
+            overflow: hidden;
+            border: 1px solid var(--border-primary);
+        }
+        
+        .color-preview {
+            height: 80px;
+        }
+        
+        .color-info {
+            padding: var(--spacing-sm);
+            background-color: var(--background-tertiary);
+        }
+        
+        .color-name {
+            font-weight: 500;
+            margin-bottom: 4px;
+        }
+        
+        .color-value {
+            font-family: monospace;
+            font-size: 0.9rem;
+            color: var(--text-secondary);
+        }
+        
+        /* Типографика */
+        .typography-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: var(--spacing-md);
+            margin-top: var(--spacing-md);
+        }
+        
+        .typography-item {
+            padding: var(--spacing-md);
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+            border: 1px solid var(--border-primary);
+        }
+        
+        .typography-example {
+            margin-bottom: var(--spacing-sm);
+        }
+        
+        .typography-details {
+            font-family: monospace;
+            font-size: 0.9rem;
+            color: var(--text-secondary);
+        }
+        
+        /* Компоненты */
+        .components-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+            gap: var(--spacing-md);
+            margin-top: var(--spacing-md);
+        }
+        
+        .component-card {
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+            border: 1px solid var(--border-primary);
+            overflow: hidden;
+        }
+        
+        .component-header {
+            padding: var(--spacing-sm);
+            background-color: var(--background-secondary);
+            border-bottom: 1px solid var(--border-primary);
+        }
+        
+        .component-title {
+            font-weight: 500;
+        }
+        
+        .component-content {
+            padding: var(--spacing-md);
+        }
+        
+        .component-description {
+            margin-top: var(--spacing-md);
+            font-size: 0.95rem;
+            color: var(--text-secondary);
+        }
+        
+        /* Кнопки */
+        .buttons-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+            gap: var(--spacing-md);
+        }
+        
+        .button {
+            display: inline-block;
+            padding: 8px 16px;
+            border-radius: var(--border-radius);
+            border: none;
+            font-weight: 500;
+            cursor: pointer;
+            text-align: center;
+            transition: all 0.3s;
+        }
+        
+        .button-primary {
+            background-color: var(--accent-animator);
+            color: white;
+        }
+        
+        .button-primary:hover {
+            background-color: #00a5bb;
+        }
+        
+        .button-secondary {
+            background-color: var(--background-tertiary);
+            color: var(--text-primary);
+            border: 1px solid var(--border-primary);
+        }
+        
+        .button-secondary:hover {
+            background-color: #3a3a5a;
+        }
+        
+        /* Вкладки */
+        .tabs-container {
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+            border: 1px solid var(--border-primary);
+            overflow: hidden;
+        }
+        
+        .tabs-header {
+            display: flex;
+            background-color: var(--background-secondary);
+            border-bottom: 1px solid var(--border-primary);
+        }
+        
+        .tab {
+            padding: var(--spacing-sm) var(--spacing-md);
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+        
+        .tab.active {
+            background-color: var(--background-tertiary);
+            color: var(--text-accent);
+            border-bottom: 2px solid var(--text-accent);
+        }
+        
+        .tab:hover:not(.active) {
+            background-color: #3a3a5a;
+        }
+        
+        .tab-content {
+            padding: var(--spacing-md);
+            display: none;
+        }
+        
+        .tab-content.active {
+            display: block;
+        }
+        
+        /* Карточки */
+        .card {
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+            border: 1px solid var(--border-primary);
+            padding: var(--spacing-md);
+            transition: all 0.3s;
+        }
+        
+        .card:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 20px rgba(0, 0, 0, 0.4);
+            border-color: var(--text-accent);
+        }
+        
+        /* Макетная система */
+        .layout-example {
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+            border: 1px solid var(--border-primary);
+            padding: var(--spacing-md);
+            margin-top: var(--spacing-md);
+            position: relative;
+            min-height: 400px;
+        }
+        
+        .layout-region {
+            border: 1px dashed var(--border-primary);
+            padding: var(--spacing-md);
+            border-radius: var(--border-radius);
+            background-color: rgba(255, 255, 255, 0.05);
+        }
+        
+        .layout-header {
+            background-color: var(--background-secondary);
+            height: 60px;
+            margin-bottom: var(--spacing-md);
+        }
+        
+        .layout-main {
+            display: flex;
+            gap: var(--spacing-md);
+            height: 300px;
+            margin-bottom: var(--spacing-md);
+        }
+        
+        .layout-sidebar {
+            width: 25%;
+            background-color: var(--background-secondary);
+        }
+        
+        .layout-content {
+            flex: 1;
+            background-color: var(--background-secondary);
+        }
+        
+        .layout-footer {
+            background-color: var(--background-secondary);
+            height: 40px;
+        }
+        
+        /* Анимации */
+        .animation-examples {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+            gap: var(--spacing-md);
+            margin-top: var(--spacing-md);
+        }
+        
+        .animation-box {
+            width: 100px;
+            height: 100px;
+            background-color: var(--accent-animator);
+            border-radius: var(--border-radius);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin: 0 auto;
+            cursor: pointer;
+        }
+        
+        .animation-name {
+            text-align: center;
+            margin-top: var(--spacing-sm);
+            font-weight: 500;
+        }
+        
+        /* Иконки */
+        .icons-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+            gap: var(--spacing-md);
+            margin-top: var(--spacing-md);
+        }
+        
+        .icon-item {
+            text-align: center;
+            padding: var(--spacing-sm);
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+            border: 1px solid var(--border-primary);
+            transition: all 0.3s;
+        }
+        
+        .icon-item:hover {
+            background-color: #3a3a5a;
+            border-color: var(--text-accent);
+        }
+        
+        .icon-preview {
+            font-size: 2rem;
+            margin-bottom: var(--spacing-xs);
+            color: var(--text-accent);
+        }
+        
+        .icon-name {
+            font-size: 0.9rem;
+        }
+        
+        /* Адаптивность */
+        .responsive-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: var(--spacing-md);
+            margin-top: var(--spacing-md);
+        }
+        
+        .responsive-device {
+            background-color: var(--background-tertiary);
+            border-radius: var(--border-radius);
+            border: 1px solid var(--border-primary);
+            padding: var(--spacing-md);
+            text-align: center;
+        }
+        
+        .device-icon {
+            font-size: 3rem;
+            margin-bottom: var(--spacing-sm);
+            color: var(--text-accent);
+        }
+        
+        .device-name {
+            font-weight: 500;
+            margin-bottom: var(--spacing-xs);
+        }
+        
+        /* Футер */
+        .docs-footer {
+            background-color: var(--background-secondary);
+            padding: var(--spacing-xl) 0;
+            margin-top: var(--spacing-xl);
+            border-top: 1px solid var(--border-primary);
+            text-align: center;
+        }
+        
+        .footer-links {
+            display: flex;
+            justify-content: center;
+            gap: var(--spacing-lg);
+            margin-bottom: var(--spacing-md);
+        }
+        
+        .footer-link {
+            color: var(--text-secondary);
+            text-decoration: none;
+        }
+        
+        .footer-link:hover {
+            color: var(--text-accent);
+        }
+        
+        .footer-copyright {
+            color: var(--text-secondary);
+            font-size: 0.9rem;
+        }
+        
+        /* Утилитарные классы */
+        .grid {
+            display: grid;
+            gap: var(--spacing-md);
+        }
+        
+        .flex {
+            display: flex;
+            gap: var(--spacing-md);
+        }
+        
+        .mt-sm { margin-top: var(--spacing-sm); }
+        .mt-md { margin-top: var(--spacing-md); }
+        .mt-lg { margin-top: var(--spacing-lg); }
+        .mt-xl { margin-top: var(--spacing-xl); }
+        
+        .text-center { text-align: center; }
+        
+        /* Примеры кода */
+        .code-block {
+            background-color: #1a1a2a;
+            padding: var(--spacing-md);
+            border-radius: var(--border-radius);
+            margin-top: var(--spacing-md);
+            font-family: monospace;
+            font-size: 0.9rem;
+            overflow-x: auto;
+            white-space: pre;
+        }
+    </style>
+</head>
+<body>
+    <!-- Шапка документации -->
+    <header class="docs-header">
+        <div class="container">
+            <h1 class="docs-title">ХудПром - Дизайн-система</h1>
+            <p class="docs-subtitle">Полная система компонентов и стилей для разработки интерфейсов пакета ХудПром</p>
+        </div>
+    </header>
+    
+    <!-- Навигация -->
+    <nav class="docs-nav">
+        <div class="container">
+            <div class="nav-links">
+                <a href="#colors" class="nav-link">Цвета</a>
+                <a href="#typography" class="nav-link">Типографика</a>
+                <a href="#components" class="nav-link">Компоненты</a>
+                <a href="#layout" class="nav-link">Макеты</a>
+                <a href="#animations" class="nav-link">Анимации</a>
+                <a href="#icons" class="nav-link">Иконки</a>
+                <a href="#responsive" class="nav-link">Адаптивность</a>
+                <a href="#themes" class="nav-link">Темы</a>
+            </div>
+        </div>
+    </nav>
+    
+    <div class="container">
+        <!-- Цветовая палитра -->
+        <section id="colors" class="section">
+            <div class="section-header">
+                <i class="fas fa-palette section-icon"></i>
+                <div>
+                    <h2 class="section-title">Цветовая палитра</h2>
+                    <p class="section-subtitle">Основные и акцентные цвета для интерфейсов</p>
+                </div>
+            </div>
+            
+            <h3>Основные цвета</h3>
+            <div class="color-grid">
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--background-primary);"></div>
+                    <div class="color-info">
+                        <div class="color-name">Основной фон</div>
+                        <div class="color-value">--background-primary</div>
+                    </div>
+                </div>
+                
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--background-secondary);"></div>
+                    <div class="color-info">
+                        <div class="color-name">Вторичный фон</div>
+                        <div class="color-value">--background-secondary</div>
+                    </div>
+                </div>
+                
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--background-tertiary);"></div>
+                    <div class="color-info">
+                        <div class="color-name">Третичный фон</div>
+                        <div class="color-value">--background-tertiary</div>
+                    </div>
+                </div>
+                
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--text-primary);"></div>
+                    <div class="color-info">
+                        <div class="color-name">Основной текст</div>
+                        <div class="color-value">--text-primary</div>
+                    </div>
+                </div>
+                
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--text-secondary);"></div>
+                    <div class="color-info">
+                        <div class="color-name">Вторичный текст</div>
+                        <div class="color-value">--text-secondary</div>
+                    </div>
+                </div>
+            </div>
+            
+            <h3 class="mt-lg">Акцентные цвета инструментов</h3>
+            <div class="color-grid">
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--accent-scenarist);"></div>
+                    <div class="color-info">
+                        <div class="color-name">СЦЕНАРИСТ</div>
+                        <div class="color-value">--accent-scenarist</div>
+                    </div>
+                </div>
+                
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--accent-painter);"></div>
+                    <div class="color-info">
+                        <div class="color-name">ЖИВОПИСЕЦ</div>
+                        <div class="color-value">--accent-painter</div>
+                    </div>
+                </div>
+                
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--accent-monter);"></div>
+                    <div class="color-info">
+                        <div class="color-name">МОНТАЖЁР</div>
+                        <div class="color-value">--accent-monter</div>
+                    </div>
+                </div>
+                
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--accent-zvukar);"></div>
+                    <div class="color-info">
+                        <div class="color-name">ЗВУКАРЬ</div>
+                        <div class="color-value">--accent-zvukar</div>
+                    </div>
+                </div>
+                
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--accent-animator);"></div>
+                    <div class="color-info">
+                        <div class="color-name">АНИМАТОР</div>
+                        <div class="color-value">--accent-animator</div>
+                    </div>
+                </div>
+                
+                <div class="color-card">
+                    <div class="color-preview" style="background-color: var(--accent-decorator);"></div>
+                    <div class="color-info">
+                        <div class="color-name">ДЕКОРАТОР</div>
+                        <div class="color-value">--accent-decorator</div>
+                    </div>
+                </div>
+            </div>
+        </section>
+        
+        <!-- Типографика -->
+        <section id="typography" class="section">
+            <div class="section-header">
+                <i class="fas fa-font section-icon"></i>
+                <div>
+                    <h2 class="section-title">Типографика</h2>
+                    <p class="section-subtitle">Шрифты, размеры и стили текста</p>
+                </div>
+            </div>
+            
+            <div class="typography-grid">
+                <div class="typography-item">
+                    <div class="typography-example" style="font-size: 2rem; font-weight: 700;">Заголовок 1</div>
+                    <div class="typography-details">font-size: 2rem (32px)<br>font-weight: 700</div>
+                </div>
+                
+                <div class="typography-item">
+                    <div class="typography-example" style="font-size: 1.75rem; font-weight: 600;">Заголовок 2</div>
+                    <div class="typography-details">font-size: 1.75rem (28px)<br>font-weight: 600</div>
+                </div>
+                
+                <div class="typography-item">
+                    <div class="typography-example" style="font-size: 1.5rem; font-weight: 600;">Заголовок 3</div>
+                    <div class="typography-details">font-size: 1.5rem (24px)<br>font-weight: 600</div>
+                </div>
+                
+                <div class="typography-item">
+                    <div class="typography-example" style="font-size: 1.25rem; font-weight: 500;">Заголовок 4</div>
+                    <div class="typography-details">font-size: 1.25rem (20px)<br>font-weight: 500</div>
+                </div>
+                
+                <div class="typography-item">
+                    <div class="typography-example" style="font-size: 1rem; line-height: 1.6;">Основной текст. Пример длинного абзаца для демонстрации высоты строки и читаемости текста в интерфейсе.</div>
+                    <div class="typography-details">font-size: 1rem (16px)<br>line-height: 1.6</div>
+                </div>
+                
+                <div class="typography-item">
+                    <div class="typography-example" style="font-size: 0.875rem; color: var(--text-secondary);">Вспомогательный текст</div>
+                    <div class="typography-details">font-size: 0.875rem (14px)<br>color: --text-secondary</div>
+                </div>
+            </div>
+        </section>
+        
+        <!-- Компоненты -->
+        <section id="components" class="section">
+            <div class="section-header">
+                <i class="fas fa-cube section-icon"></i>
+                <div>
+                    <h2 class="section-title">Компоненты интерфейса</h2>
+                    <p class="section-subtitle">Переиспользуемые элементы UI</p>
+                </div>
+            </div>
+            
+            <h3>Кнопки</h3>
+            <div class="buttons-grid">
+                <button class="button button-primary">Основная кнопка</button>
+                <button class="button button-secondary">Вторичная кнопка</button>
+                <button class="button button-primary" disabled>Неактивная</button>
+                <button class="button button-primary">
+                    <i class="fas fa-download"></i> С иконкой
+                </button>
+            </div>
+            
+            <div class="code-block mt-md">
+/* QSS для кнопок */
+QPushButton {
+    background-color: #3a3a5a;
+    color: var(--text-primary);
+    border: none;
+    border-radius: 4px;
+    padding: 8px 16px;
+    min-height: 32px;
+}
+
+QPushButton:hover {
+    background-color: #4a4a6a;
+}
+
+QPushButton[accent="true"] {
+    background-color: var(--accent-color);
+    color: white;
+}
+            </div>
+            
+            <h3 class="mt-lg">Вкладки</h3>
+            <div class="tabs-container">
+                <div class="tabs-header">
+                    <div class="tab active">Основное</div>
+                    <div class="tab">Настройки</div>
+                    <div class="tab">История</div>
+                </div>
+                <div class="tab-content active">
+                    <p>Содержимое основной вкладки</p>
+                </div>
+                <div class="tab-content">
+                    <p>Содержимое настроек</p>
+                </div>
+                <div class="tab-content">
+                    <p>История изменений</p>
+                </div>
+            </div>
+            
+            <div class="code-block mt-md">
+/* QSS для вкладок */
+QTabBar::tab {
+    padding: 12px 20px;
+    background: var(--background-secondary);
+    color: var(--text-secondary);
+}
+
+QTabBar::tab:selected {
+    background: var(--background-tertiary);
+    color: var(--text-primary);
+    border-bottom: 2px solid var(--accent-color);
+}
+            </div>
+            
+            <h3 class="mt-lg">Карточки</h3>
+            <div class="grid" style="grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));">
+                <div class="card">
+                    <h4>Заголовок карточки</h4>
+                    <p>Содержимое карточки с описанием элемента интерфейса или функции</p>
+                </div>
+                
+                <div class="card">
+                    <h4>Карточка с иконкой</h4>
+                    <div class="flex">
+                        <i class="fas fa-paint-brush" style="font-size: 2rem; color: var(--accent-painter);"></i>
+                        <p>Пример карточки с иконкой для раздела ЖИВОПИСЕЦ</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+        
+        <!-- Макетная система -->
+        <section id="layout" class="section">
+            <div class="section-header">
+                <i class="fas fa-th-large section-icon"></i>
+                <div>
+                    <h2 class="section-title">Макетная система</h2>
+                    <p class="section-subtitle">Типовые структуры интерфейсов</p>
+                </div>
+            </div>
+            
+            <h3>Стандартный макет приложения</h3>
+            <div class="layout-example">
+                <div class="layout-header">Шапка приложения</div>
+                <div class="layout-main">
+                    <div class="layout-sidebar">Боковая панель (25%)</div>
+                    <div class="layout-content">Основное рабочее пространство</div>
+                </div>
+                <div class="layout-footer">Статус бар</div>
+            </div>
+            
+            <h3 class="mt-lg">Рекомендации по реализации в Qt</h3>
+            <div class="code-block">
+// Пример структуры главного окна
+class MainWindow : public QMainWindow {
+public:
+    MainWindow(QWidget *parent = nullptr) {
+        // 1. Верхняя панель инструментов
+        createToolbar();
+        
+        // 2. Центральный виджет с разделяемыми панелями
+        QSplitter *mainSplitter = new QSplitter(Qt::Horizontal);
+        
+        // Левая панель (15-25% ширины)
+        leftDock = new QDockWidget("Навигация", this);
+        leftDock->setWidget(createNavigationPanel());
+        addDockWidget(Qt::LeftDockWidgetArea, leftDock);
+        
+        // Центральная рабочая область (60-70%)
+        QSplitter *centerSplitter = new QSplitter(Qt::Vertical);
+        centerSplitter->addWidget(createMainWorkspace());
+        centerSplitter->addWidget(createEditorPanel()); // Для редакторов
+        
+        mainSplitter->addWidget(centerSplitter);
+        
+        // Правая панель (15-25%)
+        rightDock = new QDockWidget("Свойства", this);
+        rightDock->setWidget(createPropertiesPanel());
+        addDockWidget(Qt::RightDockWidgetArea, rightDock);
+        
+        // 3. Статус бар
+        statusBar()->addWidget(createStatusPanel());
+    }
+};
+            </div>
+        </section>
+        
+        <!-- Анимации -->
+        <section id="animations" class="section">
+            <div class="section-header">
+                <i class="fas fa-film section-icon"></i>
+                <div>
+                    <h2 class="section-title">Анимации и переходы</h2>
+                    <p class="section-subtitle">Плавные эффекты для улучшения UX</p>
+                </div>
+            </div>
+            
+            <div class="animation-examples">
+                <div>
+                    <div class="animation-box" id="fade-box">
+                        <i class="fas fa-eye"></i>
+                    </div>
+                    <div class="animation-name">Плавное появление</div>
+                </div>
+                
+                <div>
+                    <div class="animation-box" id="slide-box">
+                        <i class="fas fa-arrow-right"></i>
+                    </div>
+                    <div class="animation-name">Скольжение</div>
+                </div>
+                
+                <div>
+                    <div class="animation-box" id="scale-box">
+                        <i class="fas fa-expand"></i>
+                    </div>
+                    <div class="animation-name">Увеличение</div>
+                </div>
+            </div>
+            
+            <div class="code-block mt-md">
+// Реализация плавного появления в Qt
+void fadeIn(QWidget *widget) {
+    QGraphicsOpacityEffect *effect = new QGraphicsOpacityEffect(widget);
+    widget->setGraphicsEffect(effect);
+    
+    QPropertyAnimation *animation = new QPropertyAnimation(effect, "opacity");
+    animation->setDuration(300);
+    animation->setStartValue(0);
+    animation->setEndValue(1);
+    animation->start(QPropertyAnimation::DeleteWhenStopped);
+}
+
+// Пример использования
+fadeIn(newWidget);
+            </div>
+        </section>
+        
+        <!-- Иконки -->
+        <section id="icons" class="section">
+            <div class="section-header">
+                <i class="fas fa-icons section-icon"></i>
+                <div>
+                    <h2 class="section-title">Иконки</h2>
+                    <p class="section-subtitle">Библиотека иконок для инструментов</p>
+                </div>
+            </div>
+            
+            <div class="icons-grid">
+                <div class="icon-item">
+                    <div class="icon-preview"><i class="fas fa-film"></i></div>
+                    <div class="icon-name">Монтажёр</div>
+                </div>
+                
+                <div class="icon-item">
+                    <div class="icon-preview"><i class="fas fa-scroll"></i></div>
+                    <div class="icon-name">Сценарист</div>
+                </div>
+                
+                <div class="icon-item">
+                    <div class="icon-preview"><i class="fas fa-paint-brush"></i></div>
+                    <div class="icon-name">Живописец</div>
+                </div>
+                
+                <div class="icon-item">
+                    <div class="icon-preview"><i class="fas fa-wave-square"></i></div>
+                    <div class="icon-name">Звукарь</div>
+                </div>
+                
+                <div class="icon-item">
+                    <div class="icon-preview"><i class="fas fa-play-circle"></i></div>
+                    <div class="icon-name">Аниматор</div>
+                </div>
+                
+                <div class="icon-item">
+                    <div class="icon-preview"><i class="fas fa-cube"></i></div>
+                    <div class="icon-name">Декоратор</div>
+                </div>
+            </div>
+            
+            <div class="code-block mt-md">
+/* QSS для иконок */
+QToolButton {
+    qproperty-icon: url(:/icons/tool.svg);
+    qproperty-iconSize: 24px;
+}
+
+QToolButton:hover {
+    qproperty-icon: url(:/icons/tool_hover.svg);
+}
+            </div>
+        </section>
+        
+        <!-- Адаптивность -->
+        <section id="responsive" class="section">
+            <div class="section-header">
+                <i class="fas fa-mobile-alt section-icon"></i>
+                <div>
+                    <h2 class="section-title">Адаптивность</h2>
+                    <p class="section-subtitle">Поддержка разных размеров экранов</p>
+                </div>
+            </div>
+            
+            <div class="responsive-grid">
+                <div class="responsive-device">
+                    <i class="fas fa-desktop device-icon"></i>
+                    <div class="device-name">Десктоп</div>
+                    <p>Полноразмерные интерфейсы для рабочих станций</p>
+                </div>
+                
+                <div class="responsive-device">
+                    <i class="fas fa-laptop device-icon"></i>
+                    <div class="device-name">Ноутбук</div>
+                    <p>Адаптированные интерфейсы для экранов 13-16"</p>
+                </div>
+                
+                <div class="responsive-device">
+                    <i class="fas fa-tablet-alt device-icon"></i>
+                    <div class="device-name">Планшет</div>
+                    <p>Упрощенные интерфейсы для сенсорных экранов</p>
+                </div>
+            </div>
+            
+            <div class="code-block mt-md">
+/* Адаптивные стили в QSS */
+/* Мобильные устройства (ширина < 768px) */
+@media (max-width: 768px) {
+    QDockWidget {
+        position: absolute;
+        z-index: 1000;
+        width: 80% !important;
+    }
+    
+    QTabBar {
+        font-size: 8pt;
+    }
+}
+
+/* Планшеты (768px - 1024px) */
+@media (min-width: 768px) and (max-width: 1024px) {
+    QMainWindow {
+        padding: 5px;
+    }
+}
+            </div>
+        </section>
+        
+        <!-- Темы оформления -->
+        <section id="themes" class="section">
+            <div class="section-header">
+                <i class="fas fa-adjust section-icon"></i>
+                <div>
+                    <h2 class="section-title">Темы оформления</h2>
+                    <p class="section-subtitle">Поддержка светлой и темной темы</p>
+                </div>
+            </div>
+            
+            <div class="flex">
+                <div class="card" style="text-align: center; flex: 1;">
+                    <div style="background-color: #1e1e2e; height: 100px; border-radius: var(--border-radius);"></div>
+                    <h4 class="mt-sm">Темная тема</h4>
+                    <p>Основная тема для профессиональной работы</p>
+                </div>
+                
+                <div class="card" style="text-align: center; flex: 1;">
+                    <div style="background-color: #f0f0f0; height: 100px; border-radius: var(--border-radius);"></div>
+                    <h4 class="mt-sm">Светлая тема</h4>
+                    <p>Альтернативный вариант для пользователей</p>
+                </div>
+            </div>
+            
+            <div class="code-block mt-md">
+// Менеджер тем в Qt
+class ThemeManager : public QObject {
+public:
+    enum Theme { Dark, Light, HighContrast };
+    
+    static void applyTheme(Theme theme) {
+        QString styleSheet;
+        
+        switch(theme) {
+            case Dark:
+                styleSheet = loadStyleSheet(":/themes/dark.qss");
+                break;
+            case Light:
+                styleSheet = loadStyleSheet(":/themes/light.qss");
+                break;
+            case HighContrast:
+                styleSheet = loadStyleSheet(":/themes/highcontrast.qss");
+                break;
+        }
+        
+        qApp->setStyleSheet(styleSheet);
+    }
+    
+private:
+    static QString loadStyleSheet(const QString &path) {
+        QFile file(path);
+        file.open(QFile::ReadOnly);
+        return QLatin1String(file.readAll());
+    }
+};
+            </div>
+        </section>
+    </div>
+    
+    <!-- Футер -->
+    <footer class="docs-footer">
+        <div class="container">
+            <div class="footer-links">
+                <a href="#" class="footer-link">Документация</a>
+                <a href="#" class="footer-link">GitHub</a>
+                <a href="#" class="footer-link">Контакты</a>
+                <a href="#" class="footer-link">Поддержка</a>
+            </div>
+            <p class="footer-copyright">© 2025 ХудПром. Все права защищены. Версия дизайн-системы 1.0</p>
+        </div>
+    </footer>
+    
+    <script>
+        // Анимация для демонстрации
+        document.getElementById('fade-box').addEventListener('click', function() {
+            this.style.opacity = '0';
+            setTimeout(() => {
+                this.style.transition = 'opacity 0.5s';
+                this.style.opacity = '1';
+            }, 300);
+        });
+        
+        document.getElementById('slide-box').addEventListener('click', function() {
+            this.style.transform = 'translateX(-20px)';
+            setTimeout(() => {
+                this.style.transition = 'transform 0.4s';
+                this.style.transform = 'translateX(0)';
+            }, 300);
+        });
+        
+        document.getElementById('scale-box').addEventListener('click', function() {
+            this.style.transform = 'scale(0.8)';
+            setTimeout(() => {
+                this.style.transition = 'transform 0.3s';
+                this.style.transform = 'scale(1)';
+            }, 300);
+        });
+        
+        // Переключение вкладок
+        document.querySelectorAll('.tab').forEach(tab => {
+            tab.addEventListener('click', function() {
+                // Убираем активный класс у всех вкладок
+                this.parentElement.querySelectorAll('.tab').forEach(t => {
+                    t.classList.remove('active');
+                });
+                
+                // Добавляем активный класс текущей вкладке
+                this.classList.add('active');
+                
+                // Переключаем содержимое
+                const tabContents = this.closest('.tabs-container').querySelectorAll('.tab-content');
+                tabContents.forEach(content => {
+                    content.classList.remove('active');
+                });
+                
+                // Активируем соответствующий контент
+                const tabIndex = Array.from(this.parentElement.children).indexOf(this);
+                tabContents[tabIndex].classList.add('active');
+            });
+        });
+        
+        // Плавная прокрутка для навигации
+        document.querySelectorAll('.nav-link').forEach(link => {
+            link.addEventListener('click', function(e) {
+                e.preventDefault();
+                
+                const targetId = this.getAttribute('href');
+                const targetElement = document.querySelector(targetId);
+                
+                if (targetElement) {
+                    window.scrollTo({
+                        top: targetElement.offsetTop - 80,
+                        behavior: 'smooth'
+                    });
+                }
+            });
+        });
+    </script>
+</body>
+</html>

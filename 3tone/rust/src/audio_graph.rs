@@ -15,17 +15,25 @@
 //! [`AudioGraph::prepare`]; [`AudioGraph::process_block`] performs only slice arithmetic
 //! and processor calls.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
 
 use crate::audio::{AudioBuffer, AudioError, AudioSpec};
 use crate::audio_asset::{AudioAsset, AudioAssetError};
 use crate::audio_nodes::{
-    AudioClipSource, AudioNodeError, AudioProcessor, BiquadProcessor, Gain, MixerProcessor, Panner,
+    AudioClipSource, AudioNodeError, AudioProcessor, BiquadProcessor, CompressorProcessor,
+    DelayProcessor, Gain, LimiterProcessor, MixerProcessor, Panner, ReverbProcessor,
     SineOscillator, WhiteNoise,
 };
 use crate::dsp::BiquadType;
 use crate::json;
+use crate::ogon::{OgonDocument, OgonError, OgonMetadata, OgonNode, OgonValue};
+use crate::platform::PlatformError;
+#[cfg(target_os = "windows")]
+use crate::profile::AudioStats;
 use crate::spatial::{SpatialError, SpatialProcessor, Spatializer};
 
 #[derive(Debug)]
@@ -47,6 +55,17 @@ pub enum AudioGraphError {
     Serialization(String),
     /// Preset validation failed.
     Preset(String),
+    /// OGON parsing or serialization failed.
+    Ogon(OgonError),
+    /// JSON input was passed to an OGON-only preset entry point.
+    JsonNotAllowed,
+    /// Serialized OGON preset exceeds the configured byte limit.
+    OgonTooLarge {
+        /// Actual UTF-8 byte length.
+        size: usize,
+        /// Maximum allowed byte length.
+        limit: usize,
+    },
     /// Graph must be prepared before processing.
     NotPrepared,
     /// Rendered duration is not finite or is negative.
@@ -102,6 +121,14 @@ impl fmt::Display for AudioGraphError {
                 write!(f, "ошибка сериализации аудиопресета: {message}")
             }
             Self::Preset(message) => write!(f, "некорректный аудиопресет: {message}"),
+            Self::Ogon(error) => write!(f, "ошибка OGON пресета аудио: {error}"),
+            Self::JsonNotAllowed => {
+                f.write_str("JSON не принимается для AudioPreset: используйте OGON")
+            }
+            Self::OgonTooLarge { size, limit } => write!(
+                f,
+                "OGON пресет аудио слишком большой: {size} байт (лимит {limit})"
+            ),
             Self::NotPrepared => f.write_str("аудиограф не подготовлен"),
             Self::InvalidDuration => {
                 f.write_str("длительность аудиографа должна быть конечной и неотрицательной")
@@ -167,6 +194,11 @@ impl From<SpatialError> for AudioGraphError {
 impl From<std::io::Error> for AudioGraphError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
+    }
+}
+impl From<OgonError> for AudioGraphError {
+    fn from(value: OgonError) -> Self {
+        Self::Ogon(value)
     }
 }
 
@@ -616,6 +648,610 @@ impl AudioGraph {
     }
 }
 
+/// Maximum logical transport position/loop boundary in frames (2^40 frames covers
+/// several years at 192 kHz and prevents unchecked `u64` arithmetic).
+pub const MAX_TRANSPORT_FRAMES: u64 = 1_u64 << 40;
+
+const TRANSPORT_STOPPED: u8 = 0;
+const TRANSPORT_PLAYING: u8 = 1;
+const TRANSPORT_PAUSED: u8 = 2;
+const SEEK_NONE: u64 = u64::MAX;
+
+/// Transport state of a [`RealtimeTransport`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportState {
+    /// Playback is stopped; `process` emits silence, resets position to zero and resets the
+    /// underlying audio graph when the transition is observed.
+    Stopped,
+    /// Playback is active; `process` renders the graph and advances the playhead.
+    Playing,
+    /// Playback is paused; `process` emits silence without advancing the playhead.
+    Paused,
+}
+
+impl TransportState {
+    fn from_byte(value: u8) -> Self {
+        match value {
+            TRANSPORT_PLAYING => Self::Playing,
+            TRANSPORT_PAUSED => Self::Paused,
+            _ => Self::Stopped,
+        }
+    }
+}
+
+/// Typed errors returned by real-time transport control operations.
+#[derive(Debug)]
+pub enum TransportError {
+    /// Underlying audio graph preparation error.
+    Graph(AudioGraphError),
+    /// Loop range is invalid (`end <= start` or above [`MAX_TRANSPORT_FRAMES`]).
+    InvalidLoopRange {
+        /// Requested start frame.
+        start: u64,
+        /// Requested end frame (exclusive).
+        end: u64,
+    },
+    /// Loop bounds in seconds are non-finite, negative, or overflow the frame limit.
+    InvalidLoopSeconds(&'static str),
+    /// Seek target exceeds [`MAX_TRANSPORT_FRAMES`].
+    SeekOutOfRange {
+        /// Requested target frame.
+        target: u64,
+        /// Maximum accepted frame.
+        max: u64,
+    },
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Graph(error) => write!(f, "ошибка графа транспорта: {error}"),
+            Self::InvalidLoopRange { start, end } => write!(
+                f,
+                "некорректный диапазон петли транспорта: start={start}, end={end} (нужно start < end <= {MAX_TRANSPORT_FRAMES})"
+            ),
+            Self::InvalidLoopSeconds(reason) => {
+                write!(f, "некорректный диапазон петли транспорта в секундах: {reason}")
+            }
+            Self::SeekOutOfRange { target, max } => write!(
+                f,
+                "позиция перемотки транспорта {target} вне диапазона 0..={max}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+impl From<AudioGraphError> for TransportError {
+    fn from(value: AudioGraphError) -> Self {
+        Self::Graph(value)
+    }
+}
+
+/// Snapshot of lock-free transport counters (safe to read from any thread).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransportStats {
+    /// Current transport state.
+    pub state: TransportState,
+    /// Logical playhead position in frames.
+    pub position_frames: u64,
+    /// Logical playhead position in seconds.
+    pub position_seconds: f64,
+    /// Total frames successfully rendered while playing.
+    pub processed_frames: u64,
+    /// Process invocations that emitted silence because of a graph/configuration error or
+    /// because the caller provided an invalid/oversized buffer.
+    pub underruns: u64,
+    /// Number of loop wrap events (blocks that crossed the loop end boundary).
+    pub overruns: u64,
+}
+
+struct TransportShared {
+    spec: AudioSpec,
+    state: AtomicU8,
+    position: AtomicU64,
+    processed_frames: AtomicU64,
+    underruns: AtomicU64,
+    overruns: AtomicU64,
+    loop_enabled: AtomicBool,
+    loop_start: AtomicU64,
+    loop_end: AtomicU64,
+    pending_seek: AtomicU64,
+    reset_request: AtomicBool,
+}
+
+/// Thread-safe, lock-free control handle for a [`RealtimeTransport`].
+///
+/// All mutating operations are atomic stores/loads with no allocation or blocking, so the
+/// handle may be called from UI/control threads while the audio thread executes
+/// [`AudioProcessor::process`].
+#[derive(Clone)]
+pub struct TransportHandle {
+    shared: Arc<TransportShared>,
+}
+
+impl TransportHandle {
+    fn new(spec: AudioSpec) -> Self {
+        Self {
+            shared: Arc::new(TransportShared {
+                spec,
+                state: AtomicU8::new(TRANSPORT_STOPPED),
+                position: AtomicU64::new(0),
+                processed_frames: AtomicU64::new(0),
+                underruns: AtomicU64::new(0),
+                overruns: AtomicU64::new(0),
+                loop_enabled: AtomicBool::new(false),
+                loop_start: AtomicU64::new(0),
+                loop_end: AtomicU64::new(0),
+                pending_seek: AtomicU64::new(SEEK_NONE),
+                reset_request: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Return the audio specification driven by this transport.
+    pub fn spec(&self) -> AudioSpec {
+        self.shared.spec
+    }
+
+    /// Start/resume playback. Playback begins from the current position and graph state.
+    pub fn play(&self) {
+        self.shared
+            .state
+            .store(TRANSPORT_PLAYING, Ordering::Release);
+    }
+
+    /// Pause playback. The playhead does not advance and `process` emits silence.
+    pub fn pause(&self) {
+        self.shared.state.store(TRANSPORT_PAUSED, Ordering::Release);
+    }
+
+    /// Stop playback: the playhead returns to zero and the graph resets when the audio
+    /// thread next observes the stop transition.
+    pub fn stop(&self) {
+        self.shared.position.store(0, Ordering::Release);
+        self.shared.reset_request.store(true, Ordering::Release);
+        self.shared
+            .state
+            .store(TRANSPORT_STOPPED, Ordering::Release);
+    }
+
+    /// Current transport state.
+    pub fn state(&self) -> TransportState {
+        TransportState::from_byte(self.shared.state.load(Ordering::Acquire))
+    }
+
+    /// Whether playback is currently playing.
+    pub fn is_playing(&self) -> bool {
+        self.state() == TransportState::Playing
+    }
+
+    /// Current playhead position in frames.
+    pub fn position_frames(&self) -> u64 {
+        self.shared.position.load(Ordering::Acquire)
+    }
+
+    /// Current playhead position in seconds.
+    pub fn position_seconds(&self) -> f64 {
+        self.position_frames() as f64 / f64::from(self.shared.spec.sample_rate)
+    }
+
+    /// Total frames rendered while playing.
+    pub fn processed_frames(&self) -> u64 {
+        self.shared.processed_frames.load(Ordering::Relaxed)
+    }
+
+    /// Number of underrun/silence events recorded by the audio thread.
+    pub fn underruns(&self) -> u64 {
+        self.shared.underruns.load(Ordering::Relaxed)
+    }
+
+    /// Number of loop wrap events recorded by the audio thread.
+    pub fn overruns(&self) -> u64 {
+        self.shared.overruns.load(Ordering::Relaxed)
+    }
+
+    /// Take a consistent-enough lock-free snapshot of transport counters.
+    pub fn stats(&self) -> TransportStats {
+        let position_frames = self.position_frames();
+        TransportStats {
+            state: self.state(),
+            position_frames,
+            position_seconds: position_frames as f64 / f64::from(self.shared.spec.sample_rate),
+            processed_frames: self.processed_frames(),
+            underruns: self.underruns(),
+            overruns: self.overruns(),
+        }
+    }
+
+    /// Request a seek to `target` frames. The audio thread resets the graph so playback
+    /// restarts deterministically from the processors' initial state at the new playhead.
+    pub fn seek(&self, target: u64) -> Result<(), TransportError> {
+        if target > MAX_TRANSPORT_FRAMES {
+            return Err(TransportError::SeekOutOfRange {
+                target,
+                max: MAX_TRANSPORT_FRAMES,
+            });
+        }
+        self.shared.pending_seek.store(target, Ordering::Release);
+        self.shared.position.store(target, Ordering::Release);
+        Ok(())
+    }
+
+    /// Request a seek to a non-finite or out-of-range position in seconds.
+    pub fn seek_seconds(&self, seconds: f64) -> Result<(), TransportError> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(TransportError::InvalidLoopSeconds(
+                "позиция должна быть конечной и неотрицательной",
+            ));
+        }
+        let frames = seconds * f64::from(self.shared.spec.sample_rate);
+        if !frames.is_finite() || frames > MAX_TRANSPORT_FRAMES as f64 {
+            return Err(TransportError::SeekOutOfRange {
+                target: MAX_TRANSPORT_FRAMES.saturating_add(1),
+                max: MAX_TRANSPORT_FRAMES,
+            });
+        }
+        self.seek(frames.round() as u64)
+    }
+
+    /// Set an active loop range `[start, end)` in frames (`start < end`).
+    pub fn set_loop(&self, start: u64, end: u64) -> Result<(), TransportError> {
+        if start >= end || end > MAX_TRANSPORT_FRAMES {
+            return Err(TransportError::InvalidLoopRange { start, end });
+        }
+        self.shared.loop_start.store(start, Ordering::Relaxed);
+        self.shared.loop_end.store(end, Ordering::Relaxed);
+        self.shared.loop_enabled.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Set an active loop range in seconds. Both values must be finite, non-negative, and
+    /// produce a non-empty frame range within [`MAX_TRANSPORT_FRAMES`].
+    pub fn set_loop_seconds(&self, start: f64, end: f64) -> Result<(), TransportError> {
+        if !start.is_finite() || !end.is_finite() || start < 0.0 || end < 0.0 {
+            return Err(TransportError::InvalidLoopSeconds(
+                "границы должны быть конечными и неотрицательными",
+            ));
+        }
+        let rate = f64::from(self.shared.spec.sample_rate);
+        let start_frames = start * rate;
+        let end_frames = end * rate;
+        if !start_frames.is_finite()
+            || !end_frames.is_finite()
+            || start_frames > MAX_TRANSPORT_FRAMES as f64
+            || end_frames > MAX_TRANSPORT_FRAMES as f64
+        {
+            return Err(TransportError::InvalidLoopSeconds(
+                "границы превышают предел позиции транспорта",
+            ));
+        }
+        self.set_loop(start_frames.round() as u64, end_frames.round() as u64)
+    }
+
+    /// Disable the loop range. The playhead stays at its current position.
+    pub fn clear_loop(&self) {
+        self.shared.loop_enabled.store(false, Ordering::Release);
+    }
+
+    /// Active loop range in frames, if loop playback is enabled.
+    pub fn loop_range(&self) -> Option<(u64, u64)> {
+        if self.shared.loop_enabled.load(Ordering::Acquire) {
+            Some((
+                self.shared.loop_start.load(Ordering::Relaxed),
+                self.shared.loop_end.load(Ordering::Relaxed),
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+fn saturating_add_atomic(cell: &AtomicU64, value: u64) {
+    let _ = cell.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(value))
+    });
+}
+
+/// Real-time [`AudioProcessor`] transport wrapping a prepared [`AudioGraph`].
+///
+/// # Contract
+/// * `prepare` validates the spec, prepares the graph, and preallocates a scratch buffer.
+/// * `process` performs no allocation, locking, logging, or panicking. It reads control
+///   state from atomics only.
+/// * Default state is [`TransportState::Stopped`] (silence). `Paused` emits silence without
+///   advancing the playhead. `Stopped` resets the graph and playhead to zero on transition.
+/// * While `Playing`, the graph renders continuously and the playhead advances by the
+///   number of frames written.
+/// * `seek` and loop wraps reset the graph so the restart is deterministic; the graph has
+///   no random-access sample offset, so audio restarts from the processors' initial state
+///   and the logical playhead is positioned at the requested/loop-start frame.
+/// * With an active loop `[start, end)`, blocks are rendered frame-accurately in chunks:
+///   when the playhead reaches `end` it wraps to `start`, the graph resets, `overruns`
+///   increments, and rendering continues with the remaining frames of the block.
+/// * Configuration errors (not prepared, spec mismatch, oversized block) silence the
+///   buffer, increment `underruns`, and return an error. Processor/graph errors during
+///   playback silence the buffer, increment `underruns`, and return `Ok(())` so the audio
+///   stream can continue.
+pub struct RealtimeTransport {
+    graph: AudioGraph,
+    spec: AudioSpec,
+    shared: Arc<TransportShared>,
+    scratch: Option<AudioBuffer>,
+    prepared: bool,
+    last_state: u8,
+}
+
+impl RealtimeTransport {
+    /// Wrap a graph in a stopped transport. Call `prepare` (via the processor contract) or
+    /// start it through [`start_wasapi`] before processing.
+    pub fn new(graph: AudioGraph) -> Result<Self, TransportError> {
+        let spec = graph.spec();
+        let handle = TransportHandle::new(spec);
+        Ok(Self {
+            graph,
+            spec,
+            shared: Arc::clone(&handle.shared),
+            scratch: None,
+            prepared: false,
+            last_state: TRANSPORT_STOPPED,
+        })
+    }
+
+    /// Create a shareable lock-free control handle for this transport.
+    pub fn handle(&self) -> TransportHandle {
+        TransportHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Return the wrapped graph specification.
+    pub fn spec(&self) -> AudioSpec {
+        self.spec
+    }
+
+    fn apply_pending_control(&mut self) {
+        let pending = self.shared.pending_seek.swap(SEEK_NONE, Ordering::AcqRel);
+        if pending != SEEK_NONE {
+            self.graph.reset();
+            self.shared.position.store(pending, Ordering::Release);
+        }
+        if self.shared.reset_request.swap(false, Ordering::AcqRel) {
+            self.graph.reset();
+        }
+    }
+
+    fn render_loop_chunks(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        let channels = usize::from(self.spec.channels);
+        let total_frames = buffer.frames();
+        let mut written = 0_usize;
+        while written < total_frames {
+            let loop_enabled = self.shared.loop_enabled.load(Ordering::Acquire);
+            let mut position = self.shared.position.load(Ordering::Relaxed);
+            let chunk_frames;
+            if loop_enabled {
+                let start = self.shared.loop_start.load(Ordering::Relaxed);
+                let end = self.shared.loop_end.load(Ordering::Relaxed);
+                if end <= start || end > MAX_TRANSPORT_FRAMES {
+                    // Defensive: invalid atomic snapshot (only possible on torn write).
+                    buffer.clear();
+                    saturating_add_atomic(&self.shared.underruns, 1);
+                    return Ok(());
+                }
+                let length = end - start;
+                if position >= end {
+                    let wrapped = start + (position - start) % length;
+                    position = wrapped;
+                    self.shared.position.store(position, Ordering::Release);
+                    saturating_add_atomic(&self.shared.overruns, 1);
+                    self.graph.reset();
+                }
+                let to_end = end - position;
+                let remaining = total_frames - written;
+                chunk_frames =
+                    usize::try_from(to_end).map_or(remaining, |frames| frames.min(remaining));
+            } else {
+                chunk_frames = total_frames - written;
+            }
+            if chunk_frames == 0 {
+                continue;
+            }
+            let Some(scratch) = self.scratch.as_mut() else {
+                buffer.clear();
+                saturating_add_atomic(&self.shared.underruns, 1);
+                return Err(AudioNodeError::NotPrepared);
+            };
+            scratch.set_frames_realtime(chunk_frames)?;
+            scratch.clear();
+            if self.graph.process_block(scratch).is_err() {
+                buffer.clear();
+                saturating_add_atomic(&self.shared.underruns, 1);
+                return Ok(());
+            }
+            let sample_start = written * channels;
+            let sample_count = chunk_frames * channels;
+            let sample_end = sample_start + sample_count;
+            if sample_end > buffer.samples().len() || sample_count > scratch.samples().len() {
+                buffer.clear();
+                saturating_add_atomic(&self.shared.underruns, 1);
+                return Err(AudioNodeError::SpecMismatch);
+            }
+            buffer.samples_mut()[sample_start..sample_end]
+                .copy_from_slice(&scratch.samples()[..sample_count]);
+            written += chunk_frames;
+            saturating_add_atomic(&self.shared.processed_frames, chunk_frames as u64);
+            let mut next_position = position.saturating_add(chunk_frames as u64);
+            let loop_still_enabled = self.shared.loop_enabled.load(Ordering::Acquire);
+            let start = self.shared.loop_start.load(Ordering::Relaxed);
+            let end = self.shared.loop_end.load(Ordering::Relaxed);
+            if loop_still_enabled && end > start && next_position >= end {
+                let length = end - start;
+                next_position = start + (next_position - start) % length;
+                saturating_add_atomic(&self.shared.overruns, 1);
+                self.graph.reset();
+            }
+            self.shared.position.store(next_position, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+impl AudioProcessor for RealtimeTransport {
+    fn prepare(&mut self, spec: AudioSpec) -> Result<(), AudioNodeError> {
+        if spec != self.spec {
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        match self.graph.prepare() {
+            Ok(()) => {}
+            Err(AudioGraphError::Node(error)) => return Err(error),
+            Err(AudioGraphError::Audio(error)) => return Err(AudioNodeError::Audio(error)),
+            Err(_) => return Err(AudioNodeError::NotPrepared),
+        }
+        self.scratch = Some(
+            AudioBuffer::new(spec, usize::from(spec.block_size)).map_err(AudioNodeError::Audio)?,
+        );
+        self.prepared = true;
+        Ok(())
+    }
+
+    fn process(&mut self, buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+        if !self.prepared {
+            buffer.clear();
+            saturating_add_atomic(&self.shared.underruns, 1);
+            return Err(AudioNodeError::NotPrepared);
+        }
+        if buffer.spec() != self.spec {
+            buffer.clear();
+            saturating_add_atomic(&self.shared.underruns, 1);
+            return Err(AudioNodeError::SpecMismatch);
+        }
+        if buffer.frames() > usize::from(self.spec.block_size) {
+            buffer.clear();
+            saturating_add_atomic(&self.shared.underruns, 1);
+            return Err(AudioNodeError::SpecMismatch);
+        }
+
+        self.apply_pending_control();
+
+        let state = self.shared.state.load(Ordering::Acquire);
+        if state != TRANSPORT_PLAYING {
+            if state != self.last_state {
+                if state == TRANSPORT_STOPPED {
+                    self.graph.reset();
+                    self.shared.position.store(0, Ordering::Release);
+                }
+                self.last_state = state;
+            }
+            buffer.clear();
+            return Ok(());
+        }
+        self.last_state = state;
+
+        if buffer.frames() == 0 {
+            return Ok(());
+        }
+
+        let loop_enabled = self.shared.loop_enabled.load(Ordering::Acquire);
+        if loop_enabled {
+            self.render_loop_chunks(buffer)?;
+            return Ok(());
+        }
+
+        let frames = buffer.frames();
+        if self.graph.process_block(buffer).is_err() {
+            buffer.clear();
+            saturating_add_atomic(&self.shared.underruns, 1);
+            return Ok(());
+        }
+        saturating_add_atomic(&self.shared.processed_frames, frames as u64);
+        let position = self.shared.position.load(Ordering::Relaxed);
+        let next = position.saturating_add(frames as u64);
+        self.shared.position.store(next, Ordering::Release);
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.graph.reset();
+        self.shared.processed_frames.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Started WASAPI real-time output bound to a [`RealtimeTransport`] on Windows.
+#[cfg(target_os = "windows")]
+pub struct WasapiTransport {
+    output: crate::platform_wasapi::WasapiOutput,
+    handle: TransportHandle,
+}
+
+#[cfg(target_os = "windows")]
+impl WasapiTransport {
+    /// Lock-free control handle for play/pause/stop/seek/loop/position/stats.
+    pub fn handle(&self) -> &TransportHandle {
+        &self.handle
+    }
+
+    /// Prepare and start the WASAPI render worker. The transport starts in `Stopped`
+    /// state; call `handle().play()` before or after starting to produce sound.
+    pub fn start(&mut self) -> Result<(), PlatformError> {
+        use crate::platform::AudioOutput;
+        self.output.start()
+    }
+
+    /// Stop the WASAPI render worker and return the processor to the device object.
+    pub fn stop(&mut self) -> Result<(), PlatformError> {
+        use crate::platform::AudioOutput;
+        self.output.stop()
+    }
+
+    /// Backend callback statistics (`callbacks`, `rendered_frames`, timings).
+    pub fn stats(&self) -> Option<AudioStats> {
+        use crate::platform::AudioOutput;
+        self.output.stats()
+    }
+
+    /// Last error reported by the render thread, if any.
+    pub fn last_error(&self) -> Option<String> {
+        self.output.last_error()
+    }
+
+    /// Number of empty-buffer polling observations after playback began (device underrun
+    /// estimate reported by the WASAPI pump).
+    pub fn device_underruns(&self) -> u64 {
+        self.output.underruns()
+    }
+
+    /// Snapshot of transport counters (state/position/processed/underruns/overruns).
+    pub fn transport_stats(&self) -> TransportStats {
+        self.handle.stats()
+    }
+}
+
+/// Create a real-time WASAPI output wrapping `graph` with a [`RealtimeTransport`].
+///
+/// Returns a started-ready handle pair; call [`WasapiTransport::start`] to open the default
+/// render endpoint. On non-Windows targets returns [`PlatformError::Unsupported`].
+#[cfg(target_os = "windows")]
+pub fn start_wasapi(graph: AudioGraph, spec: AudioSpec) -> Result<WasapiTransport, PlatformError> {
+    if spec != graph.spec() {
+        return Err(PlatformError::InvalidConfig);
+    }
+    let spec = spec
+        .validate()
+        .map_err(|error| PlatformError::Backend(error.to_string()))?;
+    let transport =
+        RealtimeTransport::new(graph).map_err(|error| PlatformError::Backend(error.to_string()))?;
+    let handle = transport.handle();
+    let output = crate::platform_wasapi::WasapiOutput::new(spec, Box::new(transport))?;
+    Ok(WasapiTransport { output, handle })
+}
+
+/// Non-Windows fallback: WASAPI is unavailable.
+#[cfg(not(target_os = "windows"))]
+pub fn start_wasapi(_graph: AudioGraph, _spec: AudioSpec) -> Result<(), PlatformError> {
+    Err(PlatformError::Unsupported("Windows WASAPI"))
+}
+
 fn mix_into_output(
     output: &mut AudioBuffer,
     source: &AudioBuffer,
@@ -776,6 +1412,50 @@ pub enum AudioStage {
         /// Stage routed to the bus.
         stage: Box<AudioStage>,
     },
+    /// Delay/echo stage with feedback and wet mix.
+    Delay {
+        /// Delay time in seconds (`0..=10`).
+        delay_seconds: f32,
+        /// Feedback coefficient (`0..<1`).
+        feedback: f32,
+        /// Wet mix level (`0..=1`).
+        mix: f32,
+    },
+    /// Simple deterministic Schroeder reverb stage.
+    Reverb {
+        /// Room size (`0..=1`).
+        room_size: f32,
+        /// Decay time in seconds (`>0`, `<=20`).
+        decay: f32,
+        /// Damping (`0..=1`).
+        damping: f32,
+        /// Wet mix level (`0..=1`).
+        mix: f32,
+    },
+    /// Dynamic-range compressor stage.
+    Compressor {
+        /// Threshold in dB (`-120..=0`).
+        threshold_db: f32,
+        /// Compression ratio (`>=1`, `<=20`).
+        ratio: f32,
+        /// Attack time in milliseconds (`0..=5000`).
+        attack_ms: f32,
+        /// Release time in milliseconds (`0..=10000`).
+        release_ms: f32,
+        /// Soft-knee width in dB (`0..=48`).
+        knee_db: f32,
+        /// Makeup gain in dB (`0..=60`).
+        makeup_gain_db: f32,
+        /// Whether stereo channels share one detector envelope.
+        stereo_link: bool,
+    },
+    /// Brickwall limiter stage.
+    Limiter {
+        /// Output ceiling in dB (`-60..=0`).
+        ceiling_db: f32,
+        /// Release time in milliseconds (`0..=10000`).
+        release_ms: f32,
+    },
 }
 
 /// Source stage accepted inside an [`AudioStage::Mixer`].
@@ -823,6 +1503,12 @@ pub struct AudioPreset {
 }
 
 const PRESET_SCHEMA_VERSION: u64 = 1;
+/// OGON format identifier for [`AudioPreset`].
+pub const AUDIO_PRESET_OGON_FORMAT: &str = "3tone.audio.preset";
+/// OGON schema version for [`AudioPreset`].
+pub const AUDIO_PRESET_OGON_SCHEMA: &str = "1";
+/// Maximum UTF-8 byte length of an OGON audio preset source or serialized output.
+pub const MAX_AUDIO_PRESET_OGON_BYTES: usize = 1024 * 1024;
 /// Maximum number of stages in one audio preset.
 pub const MAX_AUDIO_PRESET_STAGES: usize = 1024;
 /// Maximum number of generator sources in one mixer stage.
@@ -1024,6 +1710,7 @@ fn push_processor(
     }
 }
 
+#[allow(clippy::too_many_lines)] // Exhaustive AudioStage dispatch keeps processor construction in one place.
 fn build_stage_into(
     graph: &mut AudioGraph,
     stage: &AudioStage,
@@ -1103,10 +1790,223 @@ fn build_stage_into(
             }
             push_processor(graph, bus, mixer)
         }
+        AudioStage::Delay {
+            delay_seconds,
+            feedback,
+            mix,
+        } => push_processor(
+            graph,
+            bus,
+            DelayProcessor::new(*delay_seconds, *feedback, *mix)?,
+        ),
+        AudioStage::Reverb {
+            room_size,
+            decay,
+            damping,
+            mix,
+        } => push_processor(
+            graph,
+            bus,
+            ReverbProcessor::new(*room_size, *decay, *damping, *mix)?,
+        ),
+        AudioStage::Compressor {
+            threshold_db,
+            ratio,
+            attack_ms,
+            release_ms,
+            knee_db,
+            makeup_gain_db,
+            stereo_link,
+        } => push_processor(
+            graph,
+            bus,
+            CompressorProcessor::new(
+                *threshold_db,
+                *ratio,
+                *attack_ms,
+                *release_ms,
+                *knee_db,
+                *makeup_gain_db,
+                *stereo_link,
+            )?,
+        ),
+        AudioStage::Limiter {
+            ceiling_db,
+            release_ms,
+        } => push_processor(graph, bus, LimiterProcessor::new(*ceiling_db, *release_ms)?),
     }
 }
 
 impl AudioPreset {
+    fn validate_for_serialization(&self) -> Result<(), AudioGraphError> {
+        self.spec.validate()?;
+        if self.stages.len() > MAX_AUDIO_PRESET_STAGES {
+            return Err(preset_error(format!(
+                "preset.stages: too many stages ({} > {MAX_AUDIO_PRESET_STAGES})",
+                self.stages.len()
+            )));
+        }
+        for (index, stage) in self.stages.iter().enumerate() {
+            let context = format!("stages[{index}]");
+            validate_stage_values(stage, &context)?;
+        }
+        validate_preset_buses(&self.stages)?;
+        Ok(())
+    }
+
+    /// Serialize the preset to a canonical deterministic schema-1 OGON [`OgonDocument`].
+    ///
+    /// The document has `#!ogon version 1.0`, `#!format "3tone.audio.preset"`,
+    /// `#!schema "1"`, and exactly one `@AudioPreset preset` node with `spec`
+    /// and `stages` attributes. Invalid in-memory state is rejected before any
+    /// document is produced.
+    pub fn to_ogon_document(&self) -> Result<OgonDocument, AudioGraphError> {
+        self.validate_for_serialization()?;
+        let mut custom = BTreeMap::new();
+        custom.insert("format".to_owned(), AUDIO_PRESET_OGON_FORMAT.to_owned());
+        custom.insert("schema".to_owned(), AUDIO_PRESET_OGON_SCHEMA.to_owned());
+        let metadata = OgonMetadata {
+            version: Some("1.0".to_owned()),
+            author: None,
+            description: None,
+            custom,
+        };
+
+        let mut node = OgonNode::new("AudioPreset", "preset");
+        node.attributes
+            .insert("spec".to_owned(), spec_to_ogon(self.spec)?);
+        let stages = self
+            .stages
+            .iter()
+            .map(stage_to_ogon)
+            .collect::<Result<Vec<_>, _>>()?;
+        node.attributes
+            .insert("stages".to_owned(), OgonValue::Array(stages));
+
+        let mut document = OgonDocument::new();
+        document.metadata = metadata;
+        document
+            .graph
+            .add_node(node)
+            .map_err(AudioGraphError::Ogon)?;
+        Ok(document)
+    }
+
+    /// Parse a strict schema-1 OGON [`OgonDocument`] into a new audio preset.
+    ///
+    /// Metadata, node shape, attribute keys, stage entries, and all nested values
+    /// are validated; unknown or missing fields, extra graph content, invalid
+    /// numeric values, and exceeded limits are rejected without returning a
+    /// partial preset.
+    pub fn from_ogon_document(document: &OgonDocument) -> Result<Self, AudioGraphError> {
+        validate_audio_preset_ogon_metadata(&document.metadata)?;
+        if !document.schemas.is_empty() {
+            return Err(serialization_error(
+                "audio preset OGON document must not contain schemas",
+            ));
+        }
+        if !document.graph.edges.is_empty() {
+            return Err(serialization_error(
+                "audio preset OGON document must not contain edges",
+            ));
+        }
+        if !document.graph.data_blocks.is_empty()
+            || !document.graph.tables.is_empty()
+            || !document.graph.templates.is_empty()
+        {
+            return Err(serialization_error(
+                "audio preset OGON document must not contain data/table/template blocks",
+            ));
+        }
+        if document.graph.nodes.len() != 1 {
+            return Err(serialization_error(
+                "audio preset OGON document must contain exactly one node",
+            ));
+        }
+        let node = document
+            .graph
+            .node_by_id("preset")
+            .ok_or_else(|| serialization_error("audio preset OGON node 'preset' is missing"))?;
+        if node.type_name != "AudioPreset" {
+            return Err(serialization_error(format!(
+                "audio preset OGON node type must be 'AudioPreset', got {:?}",
+                node.type_name
+            )));
+        }
+        if node.id != "preset" {
+            return Err(serialization_error(format!(
+                "audio preset OGON node id must be 'preset', got {:?}",
+                node.id
+            )));
+        }
+        expect_ogon_fields(&node.attributes, &["spec", "stages"], "preset")?;
+
+        let spec = spec_from_ogon(
+            node.attributes
+                .get("spec")
+                .ok_or_else(|| serialization_error("preset.spec: missing field"))?,
+        )?;
+        let stages_value = node
+            .attributes
+            .get("stages")
+            .ok_or_else(|| serialization_error("preset.stages: missing field"))?;
+        let OgonValue::Array(stage_values) = stages_value else {
+            return Err(serialization_error("preset.stages: expected array"));
+        };
+        if stage_values.len() > MAX_AUDIO_PRESET_STAGES {
+            return Err(preset_error(format!(
+                "preset.stages: too many stages ({} > {MAX_AUDIO_PRESET_STAGES})",
+                stage_values.len()
+            )));
+        }
+        let mut stages = Vec::with_capacity(stage_values.len());
+        for (index, stage_value) in stage_values.iter().enumerate() {
+            let context = format!("stages[{index}]");
+            let stage = stage_from_ogon(stage_value, &context)?;
+            validate_stage_values(&stage, &context)?;
+            stages.push(stage);
+        }
+        validate_preset_buses(&stages)?;
+        Ok(Self { spec, stages })
+    }
+
+    /// Serialize the preset to a canonical deterministic schema-1 OGON string.
+    ///
+    /// The serialized text size is checked against [`MAX_AUDIO_PRESET_OGON_BYTES`].
+    pub fn to_ogon_string(&self) -> Result<String, AudioGraphError> {
+        let document = self.to_ogon_document()?;
+        let text = document.to_ogon().map_err(AudioGraphError::Ogon)?;
+        if text.len() > MAX_AUDIO_PRESET_OGON_BYTES {
+            return Err(AudioGraphError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_AUDIO_PRESET_OGON_BYTES,
+            });
+        }
+        Ok(text)
+    }
+
+    /// Parse a strict schema-1 OGON string into a new audio preset.
+    ///
+    /// JSON input, empty input, oversized input, malformed OGON, unknown/extra
+    /// fields, invalid values, and exceeded limits are rejected with typed errors.
+    pub fn from_ogon_string(text: &str) -> Result<Self, AudioGraphError> {
+        if text.len() > MAX_AUDIO_PRESET_OGON_BYTES {
+            return Err(AudioGraphError::OgonTooLarge {
+                size: text.len(),
+                limit: MAX_AUDIO_PRESET_OGON_BYTES,
+            });
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(serialization_error("audio preset OGON is empty"));
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Err(AudioGraphError::JsonNotAllowed);
+        }
+        let document = OgonDocument::parse(text).map_err(AudioGraphError::Ogon)?;
+        Self::from_ogon_document(&document)
+    }
+
     /// Serialize the preset as pretty-printed JSON with `schema_version: 1`.
     ///
     /// Bus declarations/sends are additive stage kinds (`bus` and `bus_send`) in the same
@@ -1219,6 +2119,724 @@ impl AudioPreset {
         graph.prepare()?;
         Ok(graph)
     }
+}
+
+fn source_stage_to_ogon(
+    stage: &AudioSourceStage,
+) -> Result<BTreeMap<String, OgonValue>, AudioGraphError> {
+    let mut object = BTreeMap::new();
+    match stage {
+        AudioSourceStage::Sine {
+            frequency,
+            amplitude,
+        } => {
+            object.insert("type".to_owned(), OgonValue::String("sine".to_owned()));
+            object.insert("frequency".to_owned(), ogon_f32_value(*frequency)?);
+            object.insert("amplitude".to_owned(), ogon_f32_value(*amplitude)?);
+        }
+        AudioSourceStage::WhiteNoise { amplitude, seed } => {
+            object.insert(
+                "type".to_owned(),
+                OgonValue::String("white_noise".to_owned()),
+            );
+            object.insert("amplitude".to_owned(), ogon_f32_value(*amplitude)?);
+            object.insert(
+                "seed".to_owned(),
+                OgonValue::Int(
+                    i64::try_from(*seed).map_err(|_| {
+                        serialization_error("white noise seed out of OGON int range")
+                    })?,
+                ),
+            );
+        }
+        AudioSourceStage::Clip { path, looping } => {
+            object.insert("type".to_owned(), OgonValue::String("clip".to_owned()));
+            object.insert("path".to_owned(), OgonValue::String(path.clone()));
+            object.insert("looping".to_owned(), OgonValue::Bool(*looping));
+        }
+    }
+    Ok(object)
+}
+
+fn mixer_source_to_ogon(source: &AudioMixerSource) -> Result<OgonValue, AudioGraphError> {
+    let mut object = source_stage_to_ogon(&source.stage)?;
+    object.insert("gain".to_owned(), ogon_f32_value(source.gain)?);
+    Ok(OgonValue::Object(object))
+}
+
+#[allow(clippy::too_many_lines)] // Exhaustive AudioStage match keeps the OGON schema field mapping co-located.
+fn stage_to_ogon(stage: &AudioStage) -> Result<OgonValue, AudioGraphError> {
+    let mut object = BTreeMap::new();
+    match stage {
+        AudioStage::Sine {
+            frequency,
+            amplitude,
+        } => {
+            object.insert("type".to_owned(), OgonValue::String("sine".to_owned()));
+            object.insert("frequency".to_owned(), ogon_f32_value(*frequency)?);
+            object.insert("amplitude".to_owned(), ogon_f32_value(*amplitude)?);
+        }
+        AudioStage::WhiteNoise { amplitude, seed } => {
+            object.insert(
+                "type".to_owned(),
+                OgonValue::String("white_noise".to_owned()),
+            );
+            object.insert("amplitude".to_owned(), ogon_f32_value(*amplitude)?);
+            object.insert(
+                "seed".to_owned(),
+                OgonValue::Int(
+                    i64::try_from(*seed).map_err(|_| {
+                        serialization_error("white noise seed out of OGON int range")
+                    })?,
+                ),
+            );
+        }
+        AudioStage::Gain { gain } => {
+            object.insert("type".to_owned(), OgonValue::String("gain".to_owned()));
+            object.insert("gain".to_owned(), ogon_f32_value(*gain)?);
+        }
+        AudioStage::Panner { pan } => {
+            object.insert("type".to_owned(), OgonValue::String("panner".to_owned()));
+            object.insert("pan".to_owned(), ogon_f32_value(*pan)?);
+        }
+        AudioStage::Biquad {
+            filter,
+            frequency,
+            q,
+            gain_db,
+        } => {
+            object.insert("type".to_owned(), OgonValue::String("biquad".to_owned()));
+            object.insert(
+                "filter".to_owned(),
+                OgonValue::String(biquad_type_name(*filter).to_owned()),
+            );
+            object.insert("frequency".to_owned(), ogon_f32_value(*frequency)?);
+            object.insert("q".to_owned(), ogon_f32_value(*q)?);
+            object.insert("gain_db".to_owned(), ogon_f32_value(*gain_db)?);
+        }
+        AudioStage::Spatial {
+            listener_position,
+            listener_forward,
+            listener_up,
+            source_position,
+        } => {
+            object.insert("type".to_owned(), OgonValue::String("spatial".to_owned()));
+            object.insert(
+                "listener_position".to_owned(),
+                point_to_ogon(*listener_position)?,
+            );
+            object.insert(
+                "listener_forward".to_owned(),
+                point_to_ogon(*listener_forward)?,
+            );
+            object.insert("listener_up".to_owned(), point_to_ogon(*listener_up)?);
+            object.insert(
+                "source_position".to_owned(),
+                point_to_ogon(*source_position)?,
+            );
+        }
+        AudioStage::Clip { path, looping } => {
+            object.insert("type".to_owned(), OgonValue::String("clip".to_owned()));
+            object.insert("path".to_owned(), OgonValue::String(path.clone()));
+            object.insert("looping".to_owned(), OgonValue::Bool(*looping));
+        }
+        AudioStage::Mixer { sources } => {
+            object.insert("type".to_owned(), OgonValue::String("mixer".to_owned()));
+            let sources = sources
+                .iter()
+                .map(mixer_source_to_ogon)
+                .collect::<Result<Vec<_>, _>>()?;
+            object.insert("sources".to_owned(), OgonValue::Array(sources));
+        }
+        AudioStage::Delay {
+            delay_seconds,
+            feedback,
+            mix,
+        } => {
+            object.insert("type".to_owned(), OgonValue::String("delay".to_owned()));
+            object.insert("delay_seconds".to_owned(), ogon_f32_value(*delay_seconds)?);
+            object.insert("feedback".to_owned(), ogon_f32_value(*feedback)?);
+            object.insert("mix".to_owned(), ogon_f32_value(*mix)?);
+        }
+        AudioStage::Reverb {
+            room_size,
+            decay,
+            damping,
+            mix,
+        } => {
+            object.insert("type".to_owned(), OgonValue::String("reverb".to_owned()));
+            object.insert("room_size".to_owned(), ogon_f32_value(*room_size)?);
+            object.insert("decay".to_owned(), ogon_f32_value(*decay)?);
+            object.insert("damping".to_owned(), ogon_f32_value(*damping)?);
+            object.insert("mix".to_owned(), ogon_f32_value(*mix)?);
+        }
+        AudioStage::Compressor {
+            threshold_db,
+            ratio,
+            attack_ms,
+            release_ms,
+            knee_db,
+            makeup_gain_db,
+            stereo_link,
+        } => {
+            object.insert(
+                "type".to_owned(),
+                OgonValue::String("compressor".to_owned()),
+            );
+            object.insert("threshold_db".to_owned(), ogon_f32_value(*threshold_db)?);
+            object.insert("ratio".to_owned(), ogon_f32_value(*ratio)?);
+            object.insert("attack_ms".to_owned(), ogon_f32_value(*attack_ms)?);
+            object.insert("release_ms".to_owned(), ogon_f32_value(*release_ms)?);
+            object.insert("knee_db".to_owned(), ogon_f32_value(*knee_db)?);
+            object.insert(
+                "makeup_gain_db".to_owned(),
+                ogon_f32_value(*makeup_gain_db)?,
+            );
+            object.insert("stereo_link".to_owned(), OgonValue::Bool(*stereo_link));
+        }
+        AudioStage::Limiter {
+            ceiling_db,
+            release_ms,
+        } => {
+            object.insert("type".to_owned(), OgonValue::String("limiter".to_owned()));
+            object.insert("ceiling_db".to_owned(), ogon_f32_value(*ceiling_db)?);
+            object.insert("release_ms".to_owned(), ogon_f32_value(*release_ms)?);
+        }
+        AudioStage::Bus {
+            name,
+            parent,
+            gain,
+            muted,
+            solo,
+        } => {
+            object.insert("type".to_owned(), OgonValue::String("bus".to_owned()));
+            object.insert("name".to_owned(), OgonValue::String(name.clone()));
+            let parent_value = match parent {
+                Some(parent) => OgonValue::String(parent.clone()),
+                None => OgonValue::Null,
+            };
+            object.insert("parent".to_owned(), parent_value);
+            object.insert("gain".to_owned(), ogon_f32_value(*gain)?);
+            object.insert("muted".to_owned(), OgonValue::Bool(*muted));
+            object.insert("solo".to_owned(), OgonValue::Bool(*solo));
+        }
+        AudioStage::BusSend { bus, stage } => {
+            object.insert("type".to_owned(), OgonValue::String("bus_send".to_owned()));
+            object.insert("bus".to_owned(), OgonValue::String(bus.clone()));
+            object.insert("stage".to_owned(), stage_to_ogon(stage)?);
+        }
+    }
+    Ok(OgonValue::Object(object))
+}
+
+fn mixer_source_from_ogon(
+    value: &OgonValue,
+    context: &str,
+) -> Result<AudioMixerSource, AudioGraphError> {
+    let object = ogon_object(value, context)?;
+    let kind = ogon_string_attr(object, "type", context)?;
+    match kind.as_str() {
+        "sine" => {
+            expect_ogon_fields(object, &["type", "frequency", "amplitude", "gain"], context)?;
+            Ok(AudioMixerSource {
+                stage: AudioSourceStage::Sine {
+                    frequency: ogon_f32_attr(object, "frequency", context)?,
+                    amplitude: ogon_f32_attr(object, "amplitude", context)?,
+                },
+                gain: ogon_f32_attr(object, "gain", context)?,
+            })
+        }
+        "white_noise" => {
+            expect_ogon_fields(object, &["type", "amplitude", "seed", "gain"], context)?;
+            Ok(AudioMixerSource {
+                stage: AudioSourceStage::WhiteNoise {
+                    amplitude: ogon_f32_attr(object, "amplitude", context)?,
+                    seed: ogon_u64_attr(object, "seed", context)?,
+                },
+                gain: ogon_f32_attr(object, "gain", context)?,
+            })
+        }
+        "clip" => {
+            expect_ogon_fields(object, &["type", "path", "looping", "gain"], context)?;
+            Ok(AudioMixerSource {
+                stage: AudioSourceStage::Clip {
+                    path: ogon_string_attr(object, "path", context)?,
+                    looping: ogon_bool_attr(object, "looping", context)?,
+                },
+                gain: ogon_f32_attr(object, "gain", context)?,
+            })
+        }
+        "mixer" => Err(preset_error(format!(
+            "{context}: nested mixers are not supported"
+        ))),
+        _ => Err(serialization_error(format!(
+            "{context}: unknown mixer source type {kind}"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Exhaustive AudioStage match keeps strict OGON validation local to each variant.
+fn stage_from_ogon(value: &OgonValue, context: &str) -> Result<AudioStage, AudioGraphError> {
+    let object = ogon_object(value, context)?;
+    let kind = ogon_string_attr(object, "type", context)?;
+    match kind.as_str() {
+        "sine" => {
+            expect_ogon_fields(object, &["type", "frequency", "amplitude"], context)?;
+            Ok(AudioStage::Sine {
+                frequency: ogon_f32_attr(object, "frequency", context)?,
+                amplitude: ogon_f32_attr(object, "amplitude", context)?,
+            })
+        }
+        "white_noise" => {
+            expect_ogon_fields(object, &["type", "amplitude", "seed"], context)?;
+            Ok(AudioStage::WhiteNoise {
+                amplitude: ogon_f32_attr(object, "amplitude", context)?,
+                seed: ogon_u64_attr(object, "seed", context)?,
+            })
+        }
+        "gain" => {
+            expect_ogon_fields(object, &["type", "gain"], context)?;
+            Ok(AudioStage::Gain {
+                gain: ogon_f32_attr(object, "gain", context)?,
+            })
+        }
+        "panner" => {
+            expect_ogon_fields(object, &["type", "pan"], context)?;
+            Ok(AudioStage::Panner {
+                pan: ogon_f32_attr(object, "pan", context)?,
+            })
+        }
+        "biquad" => {
+            expect_ogon_fields(
+                object,
+                &["type", "filter", "frequency", "q", "gain_db"],
+                context,
+            )?;
+            let filter_name = ogon_string_attr(object, "filter", context)?;
+            let filter = biquad_type_from_name(&filter_name).ok_or_else(|| {
+                serialization_error(format!("{context}: unknown filter type {filter_name}"))
+            })?;
+            Ok(AudioStage::Biquad {
+                filter,
+                frequency: ogon_f32_attr(object, "frequency", context)?,
+                q: ogon_f32_attr(object, "q", context)?,
+                gain_db: ogon_f32_attr(object, "gain_db", context)?,
+            })
+        }
+        "spatial" => {
+            expect_ogon_fields(
+                object,
+                &[
+                    "type",
+                    "listener_position",
+                    "listener_forward",
+                    "listener_up",
+                    "source_position",
+                ],
+                context,
+            )?;
+            Ok(AudioStage::Spatial {
+                listener_position: point_from_ogon(
+                    object.get("listener_position").ok_or_else(|| {
+                        serialization_error(format!("{context}: missing field listener_position"))
+                    })?,
+                    &format!("{context}.listener_position"),
+                )?,
+                listener_forward: point_from_ogon(
+                    object.get("listener_forward").ok_or_else(|| {
+                        serialization_error(format!("{context}: missing field listener_forward"))
+                    })?,
+                    &format!("{context}.listener_forward"),
+                )?,
+                listener_up: point_from_ogon(
+                    object.get("listener_up").ok_or_else(|| {
+                        serialization_error(format!("{context}: missing field listener_up"))
+                    })?,
+                    &format!("{context}.listener_up"),
+                )?,
+                source_position: point_from_ogon(
+                    object.get("source_position").ok_or_else(|| {
+                        serialization_error(format!("{context}: missing field source_position"))
+                    })?,
+                    &format!("{context}.source_position"),
+                )?,
+            })
+        }
+        "clip" => {
+            expect_ogon_fields(object, &["type", "path", "looping"], context)?;
+            Ok(AudioStage::Clip {
+                path: ogon_string_attr(object, "path", context)?,
+                looping: ogon_bool_attr(object, "looping", context)?,
+            })
+        }
+        "mixer" => {
+            expect_ogon_fields(object, &["type", "sources"], context)?;
+            let source_values = ogon_array(
+                object.get("sources").ok_or_else(|| {
+                    serialization_error(format!("{context}: missing field sources"))
+                })?,
+                &format!("{context}.sources"),
+            )?;
+            let mut sources = Vec::with_capacity(source_values.len());
+            for (index, source_value) in source_values.iter().enumerate() {
+                sources.push(mixer_source_from_ogon(
+                    source_value,
+                    &format!("{context}.sources[{index}]"),
+                )?);
+            }
+            Ok(AudioStage::Mixer { sources })
+        }
+        "delay" => {
+            expect_ogon_fields(
+                object,
+                &["type", "delay_seconds", "feedback", "mix"],
+                context,
+            )?;
+            Ok(AudioStage::Delay {
+                delay_seconds: ogon_f32_attr(object, "delay_seconds", context)?,
+                feedback: ogon_f32_attr(object, "feedback", context)?,
+                mix: ogon_f32_attr(object, "mix", context)?,
+            })
+        }
+        "reverb" => {
+            expect_ogon_fields(
+                object,
+                &["type", "room_size", "decay", "damping", "mix"],
+                context,
+            )?;
+            Ok(AudioStage::Reverb {
+                room_size: ogon_f32_attr(object, "room_size", context)?,
+                decay: ogon_f32_attr(object, "decay", context)?,
+                damping: ogon_f32_attr(object, "damping", context)?,
+                mix: ogon_f32_attr(object, "mix", context)?,
+            })
+        }
+        "compressor" => {
+            expect_ogon_fields(
+                object,
+                &[
+                    "type",
+                    "threshold_db",
+                    "ratio",
+                    "attack_ms",
+                    "release_ms",
+                    "knee_db",
+                    "makeup_gain_db",
+                    "stereo_link",
+                ],
+                context,
+            )?;
+            Ok(AudioStage::Compressor {
+                threshold_db: ogon_f32_attr(object, "threshold_db", context)?,
+                ratio: ogon_f32_attr(object, "ratio", context)?,
+                attack_ms: ogon_f32_attr(object, "attack_ms", context)?,
+                release_ms: ogon_f32_attr(object, "release_ms", context)?,
+                knee_db: ogon_f32_attr(object, "knee_db", context)?,
+                makeup_gain_db: ogon_f32_attr(object, "makeup_gain_db", context)?,
+                stereo_link: ogon_bool_attr(object, "stereo_link", context)?,
+            })
+        }
+        "limiter" => {
+            expect_ogon_fields(object, &["type", "ceiling_db", "release_ms"], context)?;
+            Ok(AudioStage::Limiter {
+                ceiling_db: ogon_f32_attr(object, "ceiling_db", context)?,
+                release_ms: ogon_f32_attr(object, "release_ms", context)?,
+            })
+        }
+        "bus" => {
+            expect_ogon_fields(
+                object,
+                &["type", "name", "parent", "gain", "muted", "solo"],
+                context,
+            )?;
+            Ok(AudioStage::Bus {
+                name: ogon_string_attr(object, "name", context)?,
+                parent: ogon_optional_string_attr(object, "parent", context)?,
+                gain: ogon_f32_attr(object, "gain", context)?,
+                muted: ogon_bool_attr(object, "muted", context)?,
+                solo: ogon_bool_attr(object, "solo", context)?,
+            })
+        }
+        "bus_send" => {
+            expect_ogon_fields(object, &["type", "bus", "stage"], context)?;
+            let bus = ogon_string_attr(object, "bus", context)?;
+            let nested_value = object
+                .get("stage")
+                .ok_or_else(|| serialization_error(format!("{context}: missing field stage")))?;
+            let nested = stage_from_ogon(nested_value, &format!("{context}.stage"))?;
+            match nested {
+                AudioStage::Bus { .. } | AudioStage::BusSend { .. } => {
+                    Err(AudioGraphError::InvalidBusRoute(format!(
+                        "{context}: nested bus stages are not allowed in bus_send"
+                    )))
+                }
+                stage => Ok(AudioStage::BusSend {
+                    bus,
+                    stage: Box::new(stage),
+                }),
+            }
+        }
+        _ => Err(serialization_error(format!(
+            "{context}: unknown stage type {kind}"
+        ))),
+    }
+}
+
+fn validate_audio_preset_ogon_metadata(metadata: &OgonMetadata) -> Result<(), AudioGraphError> {
+    match metadata.version.as_deref() {
+        Some("1.0") => {}
+        Some(other) => {
+            return Err(serialization_error(format!(
+                "audio preset OGON version must be \"1.0\", got {other:?}"
+            )))
+        }
+        None => {
+            return Err(serialization_error(
+                "audio preset OGON metadata is missing #!ogon version 1.0",
+            ))
+        }
+    }
+    let format = metadata
+        .custom
+        .get("format")
+        .ok_or_else(|| serialization_error("audio preset OGON metadata is missing #!format"))?;
+    if format != AUDIO_PRESET_OGON_FORMAT {
+        return Err(serialization_error(format!(
+            "audio preset OGON format must be {AUDIO_PRESET_OGON_FORMAT:?}, got {format:?}"
+        )));
+    }
+    let schema = metadata
+        .custom
+        .get("schema")
+        .ok_or_else(|| serialization_error("audio preset OGON metadata is missing #!schema"))?;
+    if schema != AUDIO_PRESET_OGON_SCHEMA {
+        return Err(serialization_error(format!(
+            "audio preset OGON schema must be {AUDIO_PRESET_OGON_SCHEMA:?}, got {schema:?}"
+        )));
+    }
+    let allowed_custom = ["format", "schema"];
+    for key in metadata.custom.keys() {
+        if !allowed_custom.iter().any(|name| name == &key.as_str()) {
+            return Err(serialization_error(format!(
+                "audio preset OGON metadata has unsupported field #!{key}"
+            )));
+        }
+    }
+    if metadata.author.is_some() {
+        return Err(serialization_error(
+            "audio preset OGON metadata must not contain #!author",
+        ));
+    }
+    if metadata.description.is_some() {
+        return Err(serialization_error(
+            "audio preset OGON metadata must not contain #!description",
+        ));
+    }
+    Ok(())
+}
+
+fn expect_ogon_fields(
+    attributes: &BTreeMap<String, OgonValue>,
+    fields: &[&str],
+    context: &str,
+) -> Result<(), AudioGraphError> {
+    for key in attributes.keys() {
+        if !fields.contains(&key.as_str()) {
+            return Err(serialization_error(format!(
+                "{context}: unknown field {key}"
+            )));
+        }
+    }
+    for name in fields {
+        if !attributes.contains_key(*name) {
+            return Err(serialization_error(format!(
+                "{context}: missing field {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ogon_f32(value: &OgonValue, context: &str) -> Result<f32, AudioGraphError> {
+    let number = match value {
+        OgonValue::Float(number) => *number,
+        OgonValue::Int(number) => *number as f64,
+        _ => return Err(serialization_error(format!("{context}: expected number"))),
+    };
+    if !number.is_finite() {
+        return Err(serialization_error(format!("{context}: non-finite number")));
+    }
+    let converted = number as f32;
+    if !converted.is_finite() {
+        return Err(serialization_error(format!(
+            "{context}: number out of range"
+        )));
+    }
+    Ok(converted)
+}
+
+fn ogon_u64(value: &OgonValue, context: &str) -> Result<u64, AudioGraphError> {
+    match value {
+        OgonValue::Int(number) if *number >= 0 => Ok(*number as u64),
+        _ => Err(serialization_error(format!(
+            "{context}: expected non-negative integer"
+        ))),
+    }
+}
+
+fn ogon_bool(value: &OgonValue, context: &str) -> Result<bool, AudioGraphError> {
+    match value {
+        OgonValue::Bool(flag) => Ok(*flag),
+        _ => Err(serialization_error(format!("{context}: expected boolean"))),
+    }
+}
+
+fn ogon_string<'a>(value: &'a OgonValue, context: &str) -> Result<&'a str, AudioGraphError> {
+    match value {
+        OgonValue::String(text) => Ok(text),
+        _ => Err(serialization_error(format!("{context}: expected string"))),
+    }
+}
+
+fn ogon_object<'a>(
+    value: &'a OgonValue,
+    context: &str,
+) -> Result<&'a BTreeMap<String, OgonValue>, AudioGraphError> {
+    match value {
+        OgonValue::Object(entries) => Ok(entries),
+        _ => Err(serialization_error(format!("{context}: expected object"))),
+    }
+}
+
+fn ogon_array<'a>(value: &'a OgonValue, context: &str) -> Result<&'a [OgonValue], AudioGraphError> {
+    match value {
+        OgonValue::Array(values) => Ok(values.as_slice()),
+        _ => Err(serialization_error(format!("{context}: expected array"))),
+    }
+}
+
+fn ogon_f32_attr(
+    attributes: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<f32, AudioGraphError> {
+    let value = attributes
+        .get(key)
+        .ok_or_else(|| serialization_error(format!("{context}: missing field {key}")))?;
+    ogon_f32(value, &format!("{context}.{key}"))
+}
+
+fn ogon_u64_attr(
+    attributes: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<u64, AudioGraphError> {
+    let value = attributes
+        .get(key)
+        .ok_or_else(|| serialization_error(format!("{context}: missing field {key}")))?;
+    ogon_u64(value, &format!("{context}.{key}"))
+}
+
+fn ogon_bool_attr(
+    attributes: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<bool, AudioGraphError> {
+    let value = attributes
+        .get(key)
+        .ok_or_else(|| serialization_error(format!("{context}: missing field {key}")))?;
+    ogon_bool(value, &format!("{context}.{key}"))
+}
+
+fn ogon_string_attr(
+    attributes: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<String, AudioGraphError> {
+    let value = attributes
+        .get(key)
+        .ok_or_else(|| serialization_error(format!("{context}: missing field {key}")))?;
+    Ok(ogon_string(value, &format!("{context}.{key}"))?.to_owned())
+}
+
+fn ogon_optional_string_attr(
+    attributes: &BTreeMap<String, OgonValue>,
+    key: &str,
+    context: &str,
+) -> Result<Option<String>, AudioGraphError> {
+    let value = attributes
+        .get(key)
+        .ok_or_else(|| serialization_error(format!("{context}: missing field {key}")))?;
+    match value {
+        OgonValue::Null => Ok(None),
+        OgonValue::String(text) => Ok(Some(text.clone())),
+        _ => Err(serialization_error(format!(
+            "{context}.{key}: expected string or null"
+        ))),
+    }
+}
+
+fn ogon_f32_value(value: f32) -> Result<OgonValue, AudioGraphError> {
+    if !value.is_finite() {
+        return Err(serialization_error("non-finite f32 value"));
+    }
+    Ok(OgonValue::Float(f64::from(value)))
+}
+
+fn spec_to_ogon(spec: AudioSpec) -> Result<OgonValue, AudioGraphError> {
+    let mut object = BTreeMap::new();
+    object.insert(
+        "sample_rate".to_owned(),
+        OgonValue::Int(i64::from(spec.sample_rate)),
+    );
+    object.insert(
+        "channels".to_owned(),
+        OgonValue::Int(i64::from(spec.channels)),
+    );
+    object.insert(
+        "block_size".to_owned(),
+        OgonValue::Int(i64::from(spec.block_size)),
+    );
+    Ok(OgonValue::Object(object))
+}
+
+fn spec_from_ogon(value: &OgonValue) -> Result<AudioSpec, AudioGraphError> {
+    let object = ogon_object(value, "spec")?;
+    expect_ogon_fields(object, &["sample_rate", "channels", "block_size"], "spec")?;
+    let sample_rate = u32::try_from(ogon_u64_attr(object, "sample_rate", "spec")?)
+        .map_err(|_| serialization_error("spec.sample_rate out of range"))?;
+    let channels = u16::try_from(ogon_u64_attr(object, "channels", "spec")?)
+        .map_err(|_| serialization_error("spec.channels out of range"))?;
+    let block_size = u16::try_from(ogon_u64_attr(object, "block_size", "spec")?)
+        .map_err(|_| serialization_error("spec.block_size out of range"))?;
+    let spec = AudioSpec {
+        sample_rate,
+        channels,
+        block_size,
+    };
+    Ok(spec.validate()?)
+}
+
+fn point_to_ogon(point: [f32; 3]) -> Result<OgonValue, AudioGraphError> {
+    Ok(OgonValue::Array(vec![
+        ogon_f32_value(point[0])?,
+        ogon_f32_value(point[1])?,
+        ogon_f32_value(point[2])?,
+    ]))
+}
+
+fn point_from_ogon(value: &OgonValue, context: &str) -> Result<[f32; 3], AudioGraphError> {
+    let values = ogon_array(value, context)?;
+    if values.len() != 3 {
+        return Err(serialization_error(format!(
+            "{context}: expected array of 3 numbers"
+        )));
+    }
+    Ok([
+        ogon_f32(&values[0], context)?,
+        ogon_f32(&values[1], context)?,
+        ogon_f32(&values[2], context)?,
+    ])
 }
 
 fn json_error(error: json::JsonError) -> AudioGraphError {
@@ -1371,6 +2989,7 @@ fn mixer_source_to_json(source: &AudioMixerSource) -> Result<json::Value, AudioG
     Ok(object)
 }
 
+#[allow(clippy::too_many_lines)] // Exhaustive AudioStage match keeps the JSON schema field mapping co-located.
 fn stage_to_json(stage: &AudioStage) -> Result<json::Value, AudioGraphError> {
     let mut object = json::Value::object();
     match stage {
@@ -1439,6 +3058,54 @@ fn stage_to_json(stage: &AudioStage) -> Result<json::Value, AudioGraphError> {
                 .map(mixer_source_to_json)
                 .collect::<Result<Vec<_>, _>>()?;
             insert_json(&mut object, "sources", json::Value::Array(sources))?;
+        }
+        AudioStage::Delay {
+            delay_seconds,
+            feedback,
+            mix,
+        } => {
+            insert_json(&mut object, "type", json::Value::string("delay"))?;
+            insert_json(&mut object, "delay_seconds", f32_json(*delay_seconds)?)?;
+            insert_json(&mut object, "feedback", f32_json(*feedback)?)?;
+            insert_json(&mut object, "mix", f32_json(*mix)?)?;
+        }
+        AudioStage::Reverb {
+            room_size,
+            decay,
+            damping,
+            mix,
+        } => {
+            insert_json(&mut object, "type", json::Value::string("reverb"))?;
+            insert_json(&mut object, "room_size", f32_json(*room_size)?)?;
+            insert_json(&mut object, "decay", f32_json(*decay)?)?;
+            insert_json(&mut object, "damping", f32_json(*damping)?)?;
+            insert_json(&mut object, "mix", f32_json(*mix)?)?;
+        }
+        AudioStage::Compressor {
+            threshold_db,
+            ratio,
+            attack_ms,
+            release_ms,
+            knee_db,
+            makeup_gain_db,
+            stereo_link,
+        } => {
+            insert_json(&mut object, "type", json::Value::string("compressor"))?;
+            insert_json(&mut object, "threshold_db", f32_json(*threshold_db)?)?;
+            insert_json(&mut object, "ratio", f32_json(*ratio)?)?;
+            insert_json(&mut object, "attack_ms", f32_json(*attack_ms)?)?;
+            insert_json(&mut object, "release_ms", f32_json(*release_ms)?)?;
+            insert_json(&mut object, "knee_db", f32_json(*knee_db)?)?;
+            insert_json(&mut object, "makeup_gain_db", f32_json(*makeup_gain_db)?)?;
+            insert_json(&mut object, "stereo_link", json::Value::Bool(*stereo_link))?;
+        }
+        AudioStage::Limiter {
+            ceiling_db,
+            release_ms,
+        } => {
+            insert_json(&mut object, "type", json::Value::string("limiter"))?;
+            insert_json(&mut object, "ceiling_db", f32_json(*ceiling_db)?)?;
+            insert_json(&mut object, "release_ms", f32_json(*release_ms)?)?;
         }
         AudioStage::Bus {
             name,
@@ -1628,6 +3295,7 @@ fn mixer_source_from_json(
     }
 }
 
+#[allow(clippy::too_many_lines)] // Exhaustive AudioStage match keeps strict JSON validation local to each variant.
 fn stage_from_json(value: &json::Value, context: &str) -> Result<AudioStage, AudioGraphError> {
     if value.as_object().is_none() {
         return Err(serialization_error(format!("{context}: expected object")));
@@ -1717,6 +3385,63 @@ fn stage_from_json(value: &json::Value, context: &str) -> Result<AudioStage, Aud
             }
             Ok(AudioStage::Mixer { sources })
         }
+        "delay" => {
+            expect_fields(
+                value,
+                &["type", "delay_seconds", "feedback", "mix"],
+                context,
+            )?;
+            Ok(AudioStage::Delay {
+                delay_seconds: f32_field(value, "delay_seconds", context)?,
+                feedback: f32_field(value, "feedback", context)?,
+                mix: f32_field(value, "mix", context)?,
+            })
+        }
+        "reverb" => {
+            expect_fields(
+                value,
+                &["type", "room_size", "decay", "damping", "mix"],
+                context,
+            )?;
+            Ok(AudioStage::Reverb {
+                room_size: f32_field(value, "room_size", context)?,
+                decay: f32_field(value, "decay", context)?,
+                damping: f32_field(value, "damping", context)?,
+                mix: f32_field(value, "mix", context)?,
+            })
+        }
+        "compressor" => {
+            expect_fields(
+                value,
+                &[
+                    "type",
+                    "threshold_db",
+                    "ratio",
+                    "attack_ms",
+                    "release_ms",
+                    "knee_db",
+                    "makeup_gain_db",
+                    "stereo_link",
+                ],
+                context,
+            )?;
+            Ok(AudioStage::Compressor {
+                threshold_db: f32_field(value, "threshold_db", context)?,
+                ratio: f32_field(value, "ratio", context)?,
+                attack_ms: f32_field(value, "attack_ms", context)?,
+                release_ms: f32_field(value, "release_ms", context)?,
+                knee_db: f32_field(value, "knee_db", context)?,
+                makeup_gain_db: f32_field(value, "makeup_gain_db", context)?,
+                stereo_link: bool_field(value, "stereo_link", context)?,
+            })
+        }
+        "limiter" => {
+            expect_fields(value, &["type", "ceiling_db", "release_ms"], context)?;
+            Ok(AudioStage::Limiter {
+                ceiling_db: f32_field(value, "ceiling_db", context)?,
+                release_ms: f32_field(value, "release_ms", context)?,
+            })
+        }
         "bus" => bus_declaration_from_json(value, context),
         "bus_send" => bus_send_from_json(value, context),
         _ => Err(serialization_error(format!(
@@ -1799,6 +3524,7 @@ fn validate_source_stage_values(
     }
 }
 
+#[allow(clippy::too_many_lines)] // Exhaustive AudioStage match keeps per-variant numeric bounds and errors together.
 fn validate_stage_values(stage: &AudioStage, context: &str) -> Result<(), AudioGraphError> {
     match stage {
         AudioStage::Sine {
@@ -1882,6 +3608,113 @@ fn validate_stage_values(stage: &AudioStage, context: &str) -> Result<(), AudioG
                     return Err(preset_error(format!("{source_context}: invalid gain")));
                 }
                 validate_source_stage_values(&source.stage, &source_context)?;
+            }
+            Ok(())
+        }
+        AudioStage::Delay {
+            delay_seconds,
+            feedback,
+            mix,
+        } => {
+            if !delay_seconds.is_finite() || !(0.0..=10.0).contains(delay_seconds) {
+                return Err(preset_error(format!(
+                    "{context}: invalid delay_seconds (expected finite 0..=10)"
+                )));
+            }
+            if !feedback.is_finite() || !(0.0..1.0).contains(feedback) {
+                return Err(preset_error(format!(
+                    "{context}: invalid feedback (expected finite 0..<1)"
+                )));
+            }
+            if !mix.is_finite() || !(0.0..=1.0).contains(mix) {
+                return Err(preset_error(format!(
+                    "{context}: invalid mix (expected finite 0..=1)"
+                )));
+            }
+            Ok(())
+        }
+        AudioStage::Reverb {
+            room_size,
+            decay,
+            damping,
+            mix,
+        } => {
+            if !room_size.is_finite() || !(0.0..=1.0).contains(room_size) {
+                return Err(preset_error(format!(
+                    "{context}: invalid room_size (expected finite 0..=1)"
+                )));
+            }
+            if !decay.is_finite() || *decay <= 0.0 || *decay > 20.0 {
+                return Err(preset_error(format!(
+                    "{context}: invalid decay (expected finite >0 and <=20)"
+                )));
+            }
+            if !damping.is_finite() || !(0.0..=1.0).contains(damping) {
+                return Err(preset_error(format!(
+                    "{context}: invalid damping (expected finite 0..=1)"
+                )));
+            }
+            if !mix.is_finite() || !(0.0..=1.0).contains(mix) {
+                return Err(preset_error(format!(
+                    "{context}: invalid mix (expected finite 0..=1)"
+                )));
+            }
+            Ok(())
+        }
+        AudioStage::Compressor {
+            threshold_db,
+            ratio,
+            attack_ms,
+            release_ms,
+            knee_db,
+            makeup_gain_db,
+            stereo_link: _,
+        } => {
+            if !threshold_db.is_finite() || !(-120.0..=0.0).contains(threshold_db) {
+                return Err(preset_error(format!(
+                    "{context}: invalid threshold_db (expected finite -120..=0)"
+                )));
+            }
+            if !ratio.is_finite() || !(1.0..=20.0).contains(ratio) {
+                return Err(preset_error(format!(
+                    "{context}: invalid ratio (expected finite 1..=20)"
+                )));
+            }
+            if !attack_ms.is_finite() || !(0.0..=5000.0).contains(attack_ms) {
+                return Err(preset_error(format!(
+                    "{context}: invalid attack_ms (expected finite 0..=5000)"
+                )));
+            }
+            if !release_ms.is_finite() || !(0.0..=10_000.0).contains(release_ms) {
+                return Err(preset_error(format!(
+                    "{context}: invalid release_ms (expected finite 0..=10000)"
+                )));
+            }
+            if !knee_db.is_finite() || !(0.0..=48.0).contains(knee_db) {
+                return Err(preset_error(format!(
+                    "{context}: invalid knee_db (expected finite 0..=48)"
+                )));
+            }
+            if !makeup_gain_db.is_finite() || !(0.0..=60.0).contains(makeup_gain_db) {
+                return Err(preset_error(format!(
+                    "{context}: invalid makeup_gain_db (expected finite 0..=60)"
+                )));
+            }
+            Ok(())
+        }
+        AudioStage::Limiter {
+            ceiling_db,
+            release_ms,
+        } => {
+            if !ceiling_db.is_finite() || !(-60.0..=0.0).contains(ceiling_db) {
+                return Err(preset_error(format!(
+                    "{context}: invalid ceiling_db (expected finite -60..=0)"
+                )));
+            }
+            if !release_ms.is_finite() || !(0.0..=10_000.0).contains(release_ms) {
+                return Err(preset_error(format!(
+                    "{context}: invalid release_ms (expected finite 0..=10000)"
+                )));
             }
             Ok(())
         }
@@ -3491,5 +5324,687 @@ mod tests {
         let second = run_once();
         assert!(first.1 > 0);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn preset_ogon_round_trips_all_stages_without_buses() {
+        let preset = sample_preset();
+        let first = preset.to_ogon_string().unwrap();
+        let second = preset.to_ogon_string().unwrap();
+        assert_eq!(first, second);
+        assert!(
+            first.starts_with("#!ogon"),
+            "unexpected prefix: {}",
+            &first[..first.len().min(32)]
+        );
+        assert!(first.contains("format"));
+        let restored = AudioPreset::from_ogon_string(&first).unwrap();
+        assert_eq!(restored, preset);
+        assert_eq!(restored.to_ogon_string().unwrap(), first);
+    }
+
+    #[test]
+    fn preset_ogon_round_trips_buses_and_bus_sends() {
+        let preset = AudioPreset {
+            spec: spec(),
+            stages: vec![
+                AudioStage::Bus {
+                    name: "music".into(),
+                    parent: Some("master".into()),
+                    gain: 0.75,
+                    muted: false,
+                    solo: true,
+                },
+                AudioStage::Bus {
+                    name: "master".into(),
+                    parent: None,
+                    gain: 1.0,
+                    muted: true,
+                    solo: false,
+                },
+                AudioStage::BusSend {
+                    bus: "music".into(),
+                    stage: Box::new(AudioStage::Sine {
+                        frequency: 220.0,
+                        amplitude: 0.4,
+                    }),
+                },
+                AudioStage::Gain { gain: 0.5 },
+            ],
+        };
+        let text = preset.to_ogon_string().unwrap();
+        assert_eq!(AudioPreset::from_ogon_string(&text).unwrap(), preset);
+    }
+
+    #[test]
+    fn preset_ogon_rejects_json_malformed_and_oversized_documents() {
+        let valid = AudioPreset {
+            spec: spec(),
+            stages: vec![AudioStage::Gain { gain: 0.5 }],
+        }
+        .to_ogon_string()
+        .unwrap();
+        assert!(AudioPreset::from_ogon_string(&valid).is_ok());
+        assert!(matches!(
+            AudioPreset::from_ogon_string(r#"{"schema_version":1}"#),
+            Err(AudioGraphError::JsonNotAllowed)
+        ));
+        assert!(AudioPreset::from_ogon_string("").is_err());
+        assert!(AudioPreset::from_ogon_string("   ").is_err());
+        assert!(AudioPreset::from_ogon_string("@AudioPreset preset (schema_version=1)").is_err());
+        assert!(
+            AudioPreset::from_ogon_string(&valid.replace("3tone.audio.preset", "bad")).is_err()
+        );
+        assert!(
+            AudioPreset::from_ogon_string(&valid.replace("#!schema \"1\"", "#!schema \"2\""))
+                .is_err()
+        );
+        assert!(AudioPreset::from_ogon_string(
+            &valid.replace("@AudioPreset preset", "@AudioPreset other")
+        )
+        .is_err());
+        let oversized = format!("{valid}{}", " ".repeat(MAX_AUDIO_PRESET_OGON_BYTES));
+        assert!(matches!(
+            AudioPreset::from_ogon_string(&oversized),
+            Err(AudioGraphError::OgonTooLarge { .. })
+        ));
+    }
+
+    fn transport_fixture() -> (RealtimeTransport, TransportHandle) {
+        let mut graph = AudioGraph::new(spec()).unwrap();
+        graph.push(SineOscillator::new(100.0, 0.8).unwrap());
+        graph.push(Gain::new(0.5).unwrap());
+        let transport = RealtimeTransport::new(graph).unwrap();
+        let handle = transport.handle();
+        (transport, handle)
+    }
+
+    fn block(frames: usize) -> AudioBuffer {
+        AudioBuffer::new(spec(), frames).unwrap()
+    }
+
+    #[test]
+    fn transport_state_machine_silences_and_deterministic_restart() {
+        let (mut transport, handle) = transport_fixture();
+        let mut buffer = block(16);
+        assert!(matches!(
+            transport.process(&mut buffer),
+            Err(AudioNodeError::NotPrepared)
+        ));
+        assert!(buffer.samples().iter().all(|s| *s == 0.0));
+        assert_eq!(handle.underruns(), 1);
+        transport.prepare(spec()).unwrap();
+        assert!(transport.prepare(spec()).is_ok());
+        assert_eq!(handle.state(), TransportState::Stopped);
+        assert_eq!(handle.position_frames(), 0);
+
+        // Stopped default emits silence.
+        buffer.fill_finite(0.25).unwrap();
+        transport.process(&mut buffer).unwrap();
+        assert!(buffer.samples().iter().all(|s| *s == 0.0));
+
+        handle.play();
+        assert!(handle.is_playing());
+        transport.process(&mut buffer).unwrap();
+        let first = buffer.samples().to_vec();
+        assert!(first.iter().any(|s| *s != 0.0));
+        assert_eq!(handle.position_frames(), 16);
+        assert_eq!(handle.processed_frames(), 16);
+        assert!(handle.position_seconds() > 0.0);
+
+        handle.pause();
+        buffer.fill_finite(0.5).unwrap();
+        transport.process(&mut buffer).unwrap();
+        assert!(buffer.samples().iter().all(|s| *s == 0.0));
+        assert_eq!(handle.position_frames(), 16);
+        assert_eq!(handle.processed_frames(), 16);
+
+        handle.play();
+        transport.process(&mut buffer).unwrap();
+        assert!(buffer.samples().iter().any(|s| *s != 0.0));
+        assert_eq!(handle.position_frames(), 32);
+        assert_eq!(handle.processed_frames(), 32);
+
+        handle.stop();
+        buffer.fill_finite(0.75).unwrap();
+        transport.process(&mut buffer).unwrap();
+        assert!(buffer.samples().iter().all(|s| *s == 0.0));
+        assert_eq!(handle.state(), TransportState::Stopped);
+        assert_eq!(handle.position_frames(), 0);
+
+        // Restart from stopped resets the graph, so the first block repeats bit-exact.
+        handle.play();
+        transport.process(&mut buffer).unwrap();
+        assert_eq!(buffer.samples(), first.as_slice());
+    }
+
+    #[test]
+    fn transport_seek_loop_validation_and_wrap_semantics() {
+        let (mut transport, handle) = transport_fixture();
+        transport.prepare(spec()).unwrap();
+        assert!(matches!(
+            handle.seek(MAX_TRANSPORT_FRAMES + 1),
+            Err(TransportError::SeekOutOfRange { .. })
+        ));
+        assert!(matches!(
+            handle.set_loop(10, 10),
+            Err(TransportError::InvalidLoopRange { .. })
+        ));
+        assert!(matches!(
+            handle.set_loop(20, 10),
+            Err(TransportError::InvalidLoopRange { .. })
+        ));
+        assert!(matches!(
+            handle.set_loop(0, MAX_TRANSPORT_FRAMES + 1),
+            Err(TransportError::InvalidLoopRange { .. })
+        ));
+        assert!(matches!(
+            handle.set_loop_seconds(f64::NAN, 1.0),
+            Err(TransportError::InvalidLoopSeconds(_))
+        ));
+        assert!(matches!(
+            handle.set_loop_seconds(0.0, f64::INFINITY),
+            Err(TransportError::InvalidLoopSeconds(_))
+        ));
+        assert!(matches!(
+            handle.set_loop_seconds(-1.0, 1.0),
+            Err(TransportError::InvalidLoopSeconds(_))
+        ));
+        assert!(matches!(
+            handle.seek_seconds(f64::NAN),
+            Err(TransportError::InvalidLoopSeconds(_))
+        ));
+        assert_eq!(handle.loop_range(), None);
+
+        handle
+            .set_loop_seconds(16.0 / 8000.0, 32.0 / 8000.0)
+            .unwrap();
+        assert_eq!(handle.loop_range(), Some((16, 32)));
+        handle.play();
+        let mut buffer = block(16);
+        transport.process(&mut buffer).unwrap();
+        assert_eq!(handle.position_frames(), 16);
+        assert_eq!(handle.overruns(), 0);
+        transport.process(&mut buffer).unwrap();
+        assert_eq!(handle.position_frames(), 16);
+        assert_eq!(handle.overruns(), 1);
+        transport.process(&mut buffer).unwrap();
+        assert_eq!(handle.position_frames(), 16);
+        assert_eq!(handle.overruns(), 2);
+        assert_eq!(handle.processed_frames(), 48);
+
+        // Frame-accurate split: loop length 8 inside a 16-frame block resets mid-block.
+        handle.clear_loop();
+        assert_eq!(handle.loop_range(), None);
+        handle.stop();
+        transport.process(&mut buffer).unwrap();
+        handle.set_loop(0, 8).unwrap();
+        handle.play();
+        transport.process(&mut buffer).unwrap();
+        let channels = usize::from(spec().channels);
+        let first_half = buffer.samples()[..8 * channels].to_vec();
+        let second_half = buffer.samples()[8 * channels..16 * channels].to_vec();
+        assert_eq!(first_half, second_half);
+        assert_eq!(handle.position_frames(), 0);
+        assert_eq!(handle.overruns(), 4);
+
+        // Seek resets the graph and playhead deterministically.
+        handle.seek(0).unwrap();
+        assert_eq!(handle.position_frames(), 0);
+        buffer.clear();
+        transport.process(&mut buffer).unwrap();
+        let after_seek = buffer.samples().to_vec();
+        handle.seek(0).unwrap();
+        buffer.clear();
+        transport.process(&mut buffer).unwrap();
+        assert_eq!(buffer.samples(), after_seek.as_slice());
+    }
+
+    #[test]
+    fn transport_rejects_wrong_and_oversized_blocks() {
+        let (mut transport, handle) = transport_fixture();
+        transport.prepare(spec()).unwrap();
+        handle.play();
+        let mono = AudioSpec {
+            channels: 1,
+            ..spec()
+        };
+        let mut wrong = AudioBuffer::new(mono, 16).unwrap();
+        assert!(matches!(
+            transport.process(&mut wrong),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+        assert!(wrong.samples().iter().all(|s| *s == 0.0));
+        let mut oversized = block(17);
+        assert!(matches!(
+            transport.process(&mut oversized),
+            Err(AudioNodeError::SpecMismatch)
+        ));
+        assert!(oversized.samples().iter().all(|s| *s == 0.0));
+        assert_eq!(handle.underruns(), 2);
+        assert!(transport.prepare(mono).is_err());
+    }
+
+    struct FailingProcessor;
+    impl AudioProcessor for FailingProcessor {
+        fn prepare(&mut self, _spec: AudioSpec) -> Result<(), AudioNodeError> {
+            Ok(())
+        }
+        fn process(&mut self, _buffer: &mut AudioBuffer) -> Result<(), AudioNodeError> {
+            Err(AudioNodeError::InvalidParameter)
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn transport_counts_processor_errors_as_underruns_without_aborting() {
+        let mut graph = AudioGraph::new(spec()).unwrap();
+        graph.push(FailingProcessor);
+        let mut transport = RealtimeTransport::new(graph).unwrap();
+        let handle = transport.handle();
+        transport.prepare(spec()).unwrap();
+        handle.play();
+        let mut buffer = block(16);
+        buffer.fill_finite(0.1).unwrap();
+        assert!(transport.process(&mut buffer).is_ok());
+        assert!(buffer.samples().iter().all(|s| *s == 0.0));
+        assert_eq!(handle.underruns(), 1);
+        assert_eq!(handle.processed_frames(), 0);
+        assert_eq!(handle.position_frames(), 0);
+    }
+
+    #[test]
+    fn transport_reamains_deterministic_across_two_runs_and_buffer_reuse() {
+        fn run_once(loop_enabled: bool) -> Vec<f32> {
+            let (mut transport, handle) = transport_fixture();
+            transport.prepare(spec()).unwrap();
+            if loop_enabled {
+                handle.set_loop(8, 24).unwrap();
+            }
+            handle.play();
+            let mut buffer = block(16);
+            let mut samples = Vec::new();
+            for _ in 0..8 {
+                buffer.clear();
+                transport.process(&mut buffer).unwrap();
+                samples.extend_from_slice(buffer.samples());
+            }
+            assert_eq!(buffer.samples().len(), 16 * usize::from(spec().channels));
+            samples
+        }
+        let plain_a = run_once(false);
+        let plain_b = run_once(false);
+        assert_eq!(plain_a, plain_b);
+        assert!(plain_a.iter().any(|s| *s != 0.0));
+        let loop_a = run_once(true);
+        let loop_b = run_once(true);
+        assert_eq!(loop_a, loop_b);
+        assert!(loop_a.iter().any(|s| *s != 0.0));
+    }
+
+    fn effect_preset() -> AudioPreset {
+        AudioPreset {
+            spec: AudioSpec {
+                sample_rate: 48_000,
+                channels: 2,
+                block_size: 256,
+            },
+            stages: vec![
+                AudioStage::Bus {
+                    name: "music".to_owned(),
+                    parent: None,
+                    gain: 1.0,
+                    muted: false,
+                    solo: false,
+                },
+                AudioStage::BusSend {
+                    bus: "music".to_owned(),
+                    stage: Box::new(AudioStage::Sine {
+                        frequency: 440.0,
+                        amplitude: 0.4,
+                    }),
+                },
+                AudioStage::BusSend {
+                    bus: "music".to_owned(),
+                    stage: Box::new(AudioStage::Delay {
+                        delay_seconds: 0.1,
+                        feedback: 0.25,
+                        mix: 0.3,
+                    }),
+                },
+                AudioStage::BusSend {
+                    bus: "music".to_owned(),
+                    stage: Box::new(AudioStage::Reverb {
+                        room_size: 0.6,
+                        decay: 1.2,
+                        damping: 0.3,
+                        mix: 0.2,
+                    }),
+                },
+                AudioStage::BusSend {
+                    bus: "music".to_owned(),
+                    stage: Box::new(AudioStage::Compressor {
+                        threshold_db: -18.0,
+                        ratio: 3.0,
+                        attack_ms: 5.0,
+                        release_ms: 80.0,
+                        knee_db: 6.0,
+                        makeup_gain_db: 2.0,
+                        stereo_link: true,
+                    }),
+                },
+                AudioStage::BusSend {
+                    bus: "music".to_owned(),
+                    stage: Box::new(AudioStage::Limiter {
+                        ceiling_db: -1.0,
+                        release_ms: 50.0,
+                    }),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn audio_preset_ogon_round_trip_with_effects() {
+        let preset = effect_preset();
+        let text = preset.to_ogon_string().unwrap();
+        assert!(text.contains("#!format \"3tone.audio.preset\""));
+        assert!(text.contains("#!schema \"1\""));
+        let decoded = AudioPreset::from_ogon_string(&text).unwrap();
+        assert_eq!(decoded, preset);
+
+        let document = preset.to_ogon_document().unwrap();
+        let decoded_doc = AudioPreset::from_ogon_document(&document).unwrap();
+        assert_eq!(decoded_doc, preset);
+    }
+
+    #[test]
+    fn audio_preset_ogon_round_trip_each_effect_stage() {
+        let spec = AudioSpec {
+            sample_rate: 48_000,
+            channels: 2,
+            block_size: 128,
+        };
+        let cases = vec![
+            AudioStage::Delay {
+                delay_seconds: 0.02,
+                feedback: 0.4,
+                mix: 0.5,
+            },
+            AudioStage::Reverb {
+                room_size: 0.3,
+                decay: 0.8,
+                damping: 0.4,
+                mix: 0.25,
+            },
+            AudioStage::Compressor {
+                threshold_db: -12.0,
+                ratio: 4.0,
+                attack_ms: 1.0,
+                release_ms: 100.0,
+                knee_db: 3.0,
+                makeup_gain_db: 0.0,
+                stereo_link: false,
+            },
+            AudioStage::Limiter {
+                ceiling_db: -3.0,
+                release_ms: 20.0,
+            },
+        ];
+        for stage in cases {
+            let preset = AudioPreset {
+                spec,
+                stages: vec![stage.clone()],
+            };
+            let text = preset.to_ogon_string().unwrap();
+            let decoded = AudioPreset::from_ogon_string(&text).unwrap();
+            assert_eq!(decoded, preset);
+            let json = preset.to_json().unwrap();
+            let decoded_json = AudioPreset::from_json(&json).unwrap();
+            assert_eq!(decoded_json, preset);
+        }
+    }
+
+    #[test]
+    fn audio_preset_ogon_is_canonical_and_deterministic() {
+        let preset = effect_preset();
+        let a = preset.to_ogon_string().unwrap();
+        let b = preset.to_ogon_string().unwrap();
+        assert_eq!(a, b);
+        let reparsed = AudioPreset::from_ogon_string(&a).unwrap();
+        let c = reparsed.to_ogon_string().unwrap();
+        assert_eq!(a, c);
+    }
+
+    #[test]
+    fn audio_preset_ogon_rejects_invalid_input() {
+        let valid = effect_preset().to_ogon_string().unwrap();
+
+        let json = effect_preset().to_json().unwrap();
+        assert!(matches!(
+            AudioPreset::from_ogon_string(&json),
+            Err(AudioGraphError::JsonNotAllowed)
+        ));
+
+        let broken = valid.replace("@AudioPreset preset", "@Broken nope");
+        assert!(AudioPreset::from_ogon_string(&broken).is_err());
+
+        let unknown = valid.replace("stages=", "oops=1, stages=");
+        assert!(AudioPreset::from_ogon_string(&unknown).is_err());
+
+        let missing = valid.replace("mix=0.3", "oops=0.3");
+        assert!(AudioPreset::from_ogon_string(&missing).is_err());
+
+        let nan = valid.replace("mix=0.3", "mix=NaN");
+        assert!(AudioPreset::from_ogon_string(&nan).is_err());
+
+        let inf = valid.replace("mix=0.3", "mix=Infinity");
+        assert!(AudioPreset::from_ogon_string(&inf).is_err());
+
+        let bad_limit = valid.replace("delay_seconds=0.1", "delay_seconds=999");
+        assert!(AudioPreset::from_ogon_string(&bad_limit).is_err());
+
+        let oversized = "x".repeat(MAX_AUDIO_PRESET_OGON_BYTES + 1);
+        assert!(matches!(
+            AudioPreset::from_ogon_string(&oversized),
+            Err(AudioGraphError::OgonTooLarge { .. })
+        ));
+
+        let wrong_schema = valid.replace("#!schema \"1\"", "#!schema \"2\"");
+        assert!(AudioPreset::from_ogon_string(&wrong_schema).is_err());
+    }
+
+    #[test]
+    fn audio_preset_effects_build_and_render_delay_changes_signal() {
+        let preset = AudioPreset {
+            spec: AudioSpec {
+                sample_rate: 8_000,
+                channels: 1,
+                block_size: 64,
+            },
+            stages: vec![
+                AudioStage::Sine {
+                    frequency: 100.0,
+                    amplitude: 0.5,
+                },
+                AudioStage::Delay {
+                    delay_seconds: 0.01, // 80 samples at 8 kHz
+                    feedback: 0.0,
+                    mix: 1.0,
+                },
+            ],
+        };
+        let mut graph = preset.build().unwrap();
+        let wet = graph.render_to_asset(0.05).unwrap();
+        let mut graph_dry = AudioPreset {
+            spec: preset.spec,
+            stages: vec![AudioStage::Sine {
+                frequency: 100.0,
+                amplitude: 0.5,
+            }],
+        }
+        .build()
+        .unwrap();
+        let dry = graph_dry.render_to_asset(0.05).unwrap();
+        assert!(wet.buffer().samples().iter().all(|s| s.is_finite()));
+        assert!(wet.buffer().samples().iter().any(|s| s.abs() > 1.0e-4));
+        // Wet-only delay shifts the signal: first frame differs from dry.
+        let dry0 = dry.buffer().channel_sample(0, 0).unwrap();
+        let wet0 = wet.buffer().channel_sample(0, 0).unwrap();
+        assert!((dry0 - 0.0).abs() < 1.0e-6);
+        assert!(wet0.abs() < 1.0e-4);
+        // Later samples should carry delayed energy.
+        let wet_late = wet.buffer().channel_sample(0, 90).unwrap();
+        assert!(wet_late.abs() > 1.0e-3);
+    }
+
+    #[test]
+    fn audio_preset_effects_limiter_limits_peak_and_compressor_reduces_loud() {
+        let spec = AudioSpec {
+            sample_rate: 8_000,
+            channels: 1,
+            block_size: 64,
+        };
+        let mut limited = AudioPreset {
+            spec,
+            stages: vec![
+                AudioStage::Sine {
+                    frequency: 100.0,
+                    amplitude: 1.0,
+                },
+                AudioStage::Limiter {
+                    ceiling_db: -6.0,
+                    release_ms: 50.0,
+                },
+            ],
+        }
+        .build()
+        .unwrap();
+        let limited_asset = limited.render_to_asset(0.2).unwrap();
+        let ceiling = 10.0_f32.powf(-6.0 / 20.0);
+        let peak = limited_asset
+            .buffer()
+            .samples()
+            .iter()
+            .fold(0.0_f32, |acc, s| acc.max(s.abs()));
+        assert!(peak <= ceiling + 0.02);
+
+        let mut dry = AudioPreset {
+            spec,
+            stages: vec![AudioStage::Sine {
+                frequency: 100.0,
+                amplitude: 0.9,
+            }],
+        }
+        .build()
+        .unwrap();
+        let dry_asset = dry.render_to_asset(0.2).unwrap();
+        let mut compressed = AudioPreset {
+            spec,
+            stages: vec![
+                AudioStage::Sine {
+                    frequency: 100.0,
+                    amplitude: 0.9,
+                },
+                AudioStage::Compressor {
+                    threshold_db: -24.0,
+                    ratio: 8.0,
+                    attack_ms: 1.0,
+                    release_ms: 80.0,
+                    knee_db: 0.0,
+                    makeup_gain_db: 0.0,
+                    stereo_link: false,
+                },
+            ],
+        }
+        .build()
+        .unwrap();
+        let compressed_asset = compressed.render_to_asset(0.2).unwrap();
+        let dry_rms = (dry_asset
+            .buffer()
+            .samples()
+            .iter()
+            .map(|s| s * s)
+            .sum::<f32>()
+            / dry_asset.buffer().samples().len() as f32)
+            .sqrt();
+        let comp_rms = (compressed_asset
+            .buffer()
+            .samples()
+            .iter()
+            .map(|s| s * s)
+            .sum::<f32>()
+            / compressed_asset.buffer().samples().len() as f32)
+            .sqrt();
+        assert!(comp_rms < dry_rms * 0.8);
+    }
+
+    #[test]
+    fn audio_preset_reverb_produces_tail_and_render_to_wav() {
+        let spec = AudioSpec {
+            sample_rate: 8_000,
+            channels: 1,
+            block_size: 64,
+        };
+        let preset = AudioPreset {
+            spec,
+            stages: vec![
+                AudioStage::Sine {
+                    frequency: 200.0,
+                    amplitude: 0.6,
+                },
+                AudioStage::Gain { gain: 1.0 },
+                AudioStage::Reverb {
+                    room_size: 0.8,
+                    decay: 1.5,
+                    damping: 0.2,
+                    mix: 0.5,
+                },
+            ],
+        };
+        let mut graph = preset.build().unwrap();
+        let asset = graph.render_to_asset(1.0).unwrap();
+        assert!(asset.buffer().samples().iter().all(|s| s.is_finite()));
+        let energy: f32 = asset.buffer().samples().iter().map(|s| s * s).sum();
+        assert!(energy > 0.01);
+
+        let mut graph2 = preset.build().unwrap();
+        let path = temp_path("wav");
+        graph2.render_to_wav(&path, 0.25).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert!(meta.len() > 44);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn audio_preset_effects_reject_invalid_build_params() {
+        let spec = AudioSpec {
+            sample_rate: 8_000,
+            channels: 1,
+            block_size: 64,
+        };
+        let bad_delay = AudioPreset {
+            spec,
+            stages: vec![AudioStage::Delay {
+                delay_seconds: 20.0,
+                feedback: 0.2,
+                mix: 0.5,
+            }],
+        };
+        assert!(bad_delay.build().is_err());
+
+        let bad_comp = AudioPreset {
+            spec,
+            stages: vec![AudioStage::Compressor {
+                threshold_db: 1.0,
+                ratio: 2.0,
+                attack_ms: 1.0,
+                release_ms: 1.0,
+                knee_db: 0.0,
+                makeup_gain_db: 0.0,
+                stereo_link: false,
+            }],
+        };
+        assert!(bad_comp.build().is_err());
     }
 }
