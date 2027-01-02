@@ -640,7 +640,8 @@ impl EditorApp {
                     | Panel::TimelineLog
                     | Panel::Story
                     | Panel::Dcc
-                    | Panel::Animation => {}
+                    | Panel::Animation
+                    | Panel::Materials => {}
                 }
             }
         }
@@ -699,7 +700,8 @@ impl EditorApp {
                     | Panel::TimelineLog
                     | Panel::Story
                     | Panel::Dcc
-                    | Panel::Animation => {}
+                    | Panel::Animation
+                    | Panel::Materials => {}
                 }
             }
         }
@@ -863,7 +865,8 @@ impl EditorApp {
                     | Panel::Location
                     | Panel::Story
                     | Panel::Dcc
-                    | Panel::Animation => {}
+                    | Panel::Animation
+                    | Panel::Materials => {}
                 }
             }
         }
@@ -2960,6 +2963,7 @@ fn draw_panel(
             Panel::Story => draw_story_panel(ctx, content),
             Panel::Dcc => draw_dcc_panel(ctx, content),
             Panel::Animation => draw_animation_panel(ctx, content),
+            Panel::Materials => draw_materials_panel(ctx, content),
             Panel::Outliner => draw_outliner_panel(ctx, content),
             Panel::TimelineLog => draw_timeline_log_panel(ctx, content),
         }?;
@@ -9371,6 +9375,849 @@ fn draw_content_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), Strin
     Ok(())
 }
 
+fn draw_materials_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
+    let lang = ctx.model.lang;
+    let s = lang.s();
+    let theme = ctx.theme.clone();
+    let ppp = ctx.ppp;
+
+    let mut x = content.min.x + 8.0;
+    let y = content.min.y + 5.0;
+    let btn_h = 22.0;
+    let gap = 6.0;
+    let buttons: [(&str, &str); 7] = [
+        ("materials.new", s.materials_new),
+        ("materials.save", s.materials_save),
+        ("materials.load", s.materials_load),
+        ("materials.delete", s.materials_delete),
+        ("materials.duplicate", s.materials_duplicate),
+        ("materials.validate", s.materials_validate),
+        ("materials.refresh", s.assets_refresh),
+    ];
+    for (id, label) in buttons {
+        let w = (approx_text_width(label, 10.5) + 16.0).max(58.0);
+        let rect = make_rect(x, y, (x + w).min(content.max.x - 8.0), y + btn_h, content);
+        if rect.width() > 0.0
+            && ui_button(
+                ctx.ui,
+                ctx.text,
+                ppp,
+                id,
+                rect,
+                label,
+                true,
+                theme.colors.text,
+            )?
+        {
+            match id {
+                "materials.new" => crate::materials_ui::materials_new(ctx.model),
+                "materials.save" => crate::materials_ui::materials_save(ctx.model),
+                "materials.load" => crate::materials_ui::materials_load(ctx.model),
+                "materials.delete" => crate::materials_ui::materials_delete(ctx.model),
+                "materials.duplicate" => crate::materials_ui::materials_duplicate(ctx.model),
+                "materials.validate" => crate::materials_ui::materials_validate(ctx.model),
+                "materials.refresh" => crate::materials_ui::materials_refresh_files(ctx.model),
+                _ => {}
+            }
+        }
+        x += w + gap;
+        if x > content.max.x - 80.0 {
+            x = content.min.x + 8.0;
+        }
+    }
+
+    let top = y + btn_h + 10.0;
+    let left_w = ((content.width() * 0.28).clamp(180.0, 320.0)).min(content.width() - 120.0);
+    let list_rect = make_rect(
+        content.min.x + 8.0,
+        top,
+        content.min.x + 8.0 + left_w,
+        content.max.y - 8.0,
+        content,
+    );
+    let right_rect = make_rect(
+        list_rect.max.x + 8.0,
+        top,
+        content.max.x - 8.0,
+        content.max.y - 8.0,
+        content,
+    );
+    fill_rect(ctx.ui, ppp, list_rect, Color::new(18, 21, 27, 255))?;
+    fill_rect(ctx.ui, ppp, right_rect, Color::new(18, 21, 27, 255))?;
+
+    // Materials list
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        s.materials_title,
+        list_rect.min.x + 8.0,
+        list_rect.min.y + 6.0,
+        12.0,
+        theme.colors.accent,
+    )?;
+    let mut row_y = list_rect.min.y + 26.0;
+    let row_h = 20.0;
+    let mats_len = ctx.model.materials.materials.len();
+    let selected = ctx.model.materials.selected;
+    for i in 0..mats_len {
+        if row_y + row_h > list_rect.max.y - 120.0 {
+            break;
+        }
+        let row = make_rect(
+            list_rect.min.x + 4.0,
+            row_y,
+            list_rect.max.x - 4.0,
+            row_y + row_h,
+            list_rect,
+        );
+        let is_sel = selected == Some(i);
+        let bg = if is_sel {
+            Color::new(52, 62, 82, 255)
+        } else {
+            Color::new(28, 32, 40, 255)
+        };
+        fill_rect(ctx.ui, ppp, row, bg)?;
+        let (name, dirty) = {
+            let Some(mat) = ctx.model.materials.materials.get(i) else {
+                continue;
+            };
+            let mut n = mat.desc.name().to_owned();
+            if mat.dirty {
+                n.push('*');
+            }
+            (n, mat.dirty)
+        };
+        if ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &format!("materials.sel.{i}"),
+            row,
+            &name,
+            true,
+            if dirty {
+                theme.colors.warning
+            } else {
+                theme.colors.text
+            },
+        )? {
+            ctx.model.materials.select(i);
+        }
+        row_y += row_h + 2.0;
+    }
+
+    // Files list
+    let files_top = (list_rect.max.y - 112.0).max(list_rect.min.y + 70.0);
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        s.materials_files,
+        list_rect.min.x + 8.0,
+        files_top,
+        11.0,
+        theme.colors.text_muted,
+    )?;
+    let mut fy = files_top + 16.0;
+    let files_len = ctx.model.materials.files.len();
+    let selected_file = ctx.model.materials.selected_file;
+    for i in 0..files_len {
+        if fy + 18.0 > list_rect.max.y - 4.0 {
+            break;
+        }
+        let row = make_rect(
+            list_rect.min.x + 4.0,
+            fy,
+            list_rect.max.x - 4.0,
+            fy + 18.0,
+            list_rect,
+        );
+        let is_sel = selected_file == Some(i);
+        let bg = if is_sel {
+            Color::new(46, 56, 74, 255)
+        } else {
+            Color::new(24, 28, 36, 255)
+        };
+        fill_rect(ctx.ui, ppp, row, bg)?;
+        let label = ctx
+            .model
+            .materials
+            .files
+            .get(i)
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("<invalid>")
+            .to_owned();
+        if ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &format!("materials.file.{i}"),
+            row,
+            &label,
+            true,
+            theme.colors.text,
+        )? {
+            ctx.model.materials.select_file(i);
+        }
+        fy += 20.0;
+    }
+
+    // Right side: selected material editor
+    let Some(sel) = ctx.model.materials.selected else {
+        draw_text(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            s.materials_none,
+            right_rect.min.x + 10.0,
+            right_rect.min.y + 10.0,
+            12.0,
+            theme.colors.text_muted,
+        )?;
+        return Ok(());
+    };
+    let Some(mat) = ctx.model.materials.materials.get(sel).cloned() else {
+        draw_text(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            s.materials_none,
+            right_rect.min.x + 10.0,
+            right_rect.min.y + 10.0,
+            12.0,
+            theme.colors.text_muted,
+        )?;
+        return Ok(());
+    };
+
+    let mut ry = right_rect.min.y + 8.0;
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        &format!("{}: {}", s.materials_name, mat.desc.name()),
+        right_rect.min.x + 8.0,
+        ry,
+        12.0,
+        theme.colors.text,
+    )?;
+    ry += 18.0;
+    // Name edit / apply-pbr / add texture
+    let name_btn = make_rect(
+        right_rect.min.x + 8.0,
+        ry,
+        right_rect.min.x + 118.0,
+        ry + 20.0,
+        right_rect,
+    );
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "materials.edit_name",
+        name_btn,
+        s.materials_rename,
+        true,
+        theme.colors.text,
+    )? {
+        ctx.model.materials.begin_edit(
+            crate::materials_ui::MaterialEditField::Name,
+            mat.desc.name().to_owned(),
+        );
+    }
+    let pbr_btn = make_rect(
+        right_rect.min.x + 124.0,
+        ry,
+        right_rect.min.x + 234.0,
+        ry + 20.0,
+        right_rect,
+    );
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "materials.apply_pbr",
+        pbr_btn,
+        s.materials_apply_pbr,
+        true,
+        theme.colors.text,
+    )? {
+        crate::materials_ui::materials_apply_pbr(ctx.model);
+    }
+    let add_tex_btn = make_rect(
+        right_rect.min.x + 240.0,
+        ry,
+        right_rect.min.x + 340.0,
+        ry + 20.0,
+        right_rect,
+    );
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "materials.add_tex",
+        add_tex_btn,
+        s.materials_add_texture,
+        true,
+        theme.colors.text,
+    )? {
+        crate::materials_ui::materials_add_texture(ctx.model);
+    }
+    let rem_tex_btn = make_rect(
+        right_rect.min.x + 346.0,
+        ry,
+        right_rect.min.x + 456.0,
+        ry + 20.0,
+        right_rect,
+    );
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "materials.rem_tex",
+        rem_tex_btn,
+        s.materials_remove_texture,
+        true,
+        theme.colors.text,
+    )? {
+        crate::materials_ui::materials_remove_texture(ctx.model);
+    }
+    ry += 28.0;
+
+    // Edit buffer display
+    let edit_label = if let Some(field) = &ctx.model.materials.edit_field {
+        format!("EDIT {:?}: {}", field, ctx.model.materials.edit_buffer)
+    } else {
+        format!("{}: {}", s.materials_status, ctx.model.materials.status)
+    };
+    let status_color = if ctx.model.materials.last_error.is_some() {
+        theme.colors.danger
+    } else {
+        theme.colors.text_muted
+    };
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        &edit_label,
+        right_rect.min.x + 8.0,
+        ry,
+        10.5,
+        status_color,
+    )?;
+    ry += 18.0;
+
+    // PBR preview swatches
+    let albedo = mat.pbr.base_color;
+    let emissive = mat.pbr.emissive;
+    let swatch_w = 56.0;
+    let swatch_h = 28.0;
+    let albedo_rect = make_rect(
+        right_rect.min.x + 8.0,
+        ry,
+        right_rect.min.x + 8.0 + swatch_w,
+        ry + swatch_h,
+        right_rect,
+    );
+    let emissive_rect = make_rect(
+        right_rect.min.x + 72.0,
+        ry,
+        right_rect.min.x + 72.0 + swatch_w,
+        ry + swatch_h,
+        right_rect,
+    );
+    fill_rect(
+        ctx.ui,
+        ppp,
+        albedo_rect,
+        Color::new(
+            (albedo[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (albedo[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (albedo[2].clamp(0.0, 1.0) * 255.0) as u8,
+            255,
+        ),
+    )?;
+    fill_rect(
+        ctx.ui,
+        ppp,
+        emissive_rect,
+        Color::new(
+            (emissive[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (emissive[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (emissive[2].clamp(0.0, 1.0) * 255.0) as u8,
+            255,
+        ),
+    )?;
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        s.materials_albedo_swatch,
+        albedo_rect.min.x + 2.0,
+        albedo_rect.max.y + 2.0,
+        9.0,
+        theme.colors.text_muted,
+    )?;
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        s.materials_emissive_swatch,
+        emissive_rect.min.x + 2.0,
+        emissive_rect.max.y + 2.0,
+        9.0,
+        theme.colors.text_muted,
+    )?;
+    let info = format!(
+        "{}  m={:.3} r={:.3}  {}={:.3},{:.3},{:.3}",
+        s.materials_pbr,
+        mat.pbr.metallic,
+        mat.pbr.roughness,
+        s.materials_emissive,
+        mat.pbr.emissive[0],
+        mat.pbr.emissive[1],
+        mat.pbr.emissive[2]
+    );
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        &info,
+        right_rect.min.x + 140.0,
+        ry + 6.0,
+        10.5,
+        theme.colors.text,
+    )?;
+    ry += swatch_h + 22.0;
+
+    // PBR numeric rows
+    let rows: [(&str, crate::materials_ui::PbrComponent, f32); 9] = [
+        (
+            "albedo.r",
+            crate::materials_ui::PbrComponent::AlbedoR,
+            mat.pbr.base_color[0],
+        ),
+        (
+            "albedo.g",
+            crate::materials_ui::PbrComponent::AlbedoG,
+            mat.pbr.base_color[1],
+        ),
+        (
+            "albedo.b",
+            crate::materials_ui::PbrComponent::AlbedoB,
+            mat.pbr.base_color[2],
+        ),
+        (
+            "albedo.a",
+            crate::materials_ui::PbrComponent::AlbedoA,
+            mat.pbr.base_color[3],
+        ),
+        (
+            "metallic",
+            crate::materials_ui::PbrComponent::Metallic,
+            mat.pbr.metallic,
+        ),
+        (
+            "roughness",
+            crate::materials_ui::PbrComponent::Roughness,
+            mat.pbr.roughness,
+        ),
+        (
+            "emissive.r",
+            crate::materials_ui::PbrComponent::EmissiveR,
+            mat.pbr.emissive[0],
+        ),
+        (
+            "emissive.g",
+            crate::materials_ui::PbrComponent::EmissiveG,
+            mat.pbr.emissive[1],
+        ),
+        (
+            "emissive.b",
+            crate::materials_ui::PbrComponent::EmissiveB,
+            mat.pbr.emissive[2],
+        ),
+    ];
+    for (label, component, value) in rows {
+        if ry + 20.0 > right_rect.max.y - 120.0 {
+            break;
+        }
+        draw_text(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            label,
+            right_rect.min.x + 8.0,
+            ry + 3.0,
+            10.0,
+            theme.colors.text_muted,
+        )?;
+        let minus = make_rect(
+            right_rect.min.x + 90.0,
+            ry,
+            right_rect.min.x + 112.0,
+            ry + 18.0,
+            right_rect,
+        );
+        let plus = make_rect(
+            right_rect.min.x + 116.0,
+            ry,
+            right_rect.min.x + 138.0,
+            ry + 18.0,
+            right_rect,
+        );
+        let val_rect = make_rect(
+            right_rect.min.x + 142.0,
+            ry,
+            right_rect.min.x + 220.0,
+            ry + 18.0,
+            right_rect,
+        );
+        if ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &format!("mat.{label}.-"),
+            minus,
+            "-",
+            true,
+            theme.colors.text,
+        )? {
+            let _ = ctx.model.materials.nudge_pbr(component, -0.05);
+        }
+        if ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &format!("mat.{label}.+"),
+            plus,
+            "+",
+            true,
+            theme.colors.text,
+        )? {
+            let _ = ctx.model.materials.nudge_pbr(component, 0.05);
+        }
+        let val_label = format!("{value:.3}");
+        if ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &format!("mat.{label}.edit"),
+            val_rect,
+            &val_label,
+            true,
+            theme.colors.text,
+        )? {
+            let field = match component {
+                crate::materials_ui::PbrComponent::AlbedoR => {
+                    crate::materials_ui::MaterialEditField::AlbedoR
+                }
+                crate::materials_ui::PbrComponent::AlbedoG => {
+                    crate::materials_ui::MaterialEditField::AlbedoG
+                }
+                crate::materials_ui::PbrComponent::AlbedoB => {
+                    crate::materials_ui::MaterialEditField::AlbedoB
+                }
+                crate::materials_ui::PbrComponent::AlbedoA => {
+                    crate::materials_ui::MaterialEditField::AlbedoA
+                }
+                crate::materials_ui::PbrComponent::Metallic => {
+                    crate::materials_ui::MaterialEditField::Metallic
+                }
+                crate::materials_ui::PbrComponent::Roughness => {
+                    crate::materials_ui::MaterialEditField::Roughness
+                }
+                crate::materials_ui::PbrComponent::EmissiveR => {
+                    crate::materials_ui::MaterialEditField::EmissiveR
+                }
+                crate::materials_ui::PbrComponent::EmissiveG => {
+                    crate::materials_ui::MaterialEditField::EmissiveG
+                }
+                crate::materials_ui::PbrComponent::EmissiveB => {
+                    crate::materials_ui::MaterialEditField::EmissiveB
+                }
+            };
+            ctx.model.materials.begin_edit(field, format!("{value:.3}"));
+        }
+        ry += 22.0;
+    }
+
+    // Texture slots
+    ry += 4.0;
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        s.materials_texture,
+        right_rect.min.x + 8.0,
+        ry,
+        11.0,
+        theme.colors.accent,
+    )?;
+    ry += 16.0;
+    let textures: Vec<(String, String)> = mat
+        .desc
+        .textures()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (i, (sampler, slot)) in textures.iter().enumerate() {
+        if ry + 20.0 > right_rect.max.y - 40.0 {
+            break;
+        }
+        let is_sel = ctx.model.materials.selected_texture == i;
+        let row = make_rect(
+            right_rect.min.x + 8.0,
+            ry,
+            right_rect.max.x - 8.0,
+            ry + 18.0,
+            right_rect,
+        );
+        fill_rect(
+            ctx.ui,
+            ppp,
+            row,
+            if is_sel {
+                Color::new(46, 56, 74, 255)
+            } else {
+                Color::new(24, 28, 36, 255)
+            },
+        )?;
+        let label = format!("{sampler} = {slot}");
+        if ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &format!("materials.tex.{i}"),
+            row,
+            &label,
+            true,
+            theme.colors.text,
+        )? {
+            ctx.model.materials.select_texture(i);
+        }
+        let edit_s = make_rect(
+            right_rect.max.x - 170.0,
+            ry,
+            right_rect.max.x - 92.0,
+            ry + 18.0,
+            right_rect,
+        );
+        let edit_v = make_rect(
+            right_rect.max.x - 88.0,
+            ry,
+            right_rect.max.x - 10.0,
+            ry + 18.0,
+            right_rect,
+        );
+        if ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &format!("materials.texs.{i}"),
+            edit_s,
+            "sampler",
+            true,
+            theme.colors.text_muted,
+        )? {
+            ctx.model.materials.begin_edit(
+                crate::materials_ui::MaterialEditField::TextureSampler(i),
+                sampler.clone(),
+            );
+            ctx.model.materials.select_texture(i);
+        }
+        if ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &format!("materials.texv.{i}"),
+            edit_v,
+            "slot",
+            true,
+            theme.colors.text_muted,
+        )? {
+            ctx.model.materials.begin_edit(
+                crate::materials_ui::MaterialEditField::TextureSlot(i),
+                slot.clone(),
+            );
+            ctx.model.materials.select_texture(i);
+        }
+        ry += 20.0;
+    }
+
+    // Extra params (read-only list + remove/add)
+    ry += 4.0;
+    draw_text(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        s.materials_params,
+        right_rect.min.x + 8.0,
+        ry,
+        11.0,
+        theme.colors.accent,
+    )?;
+    let add_p = make_rect(
+        right_rect.min.x + 120.0,
+        ry - 2.0,
+        right_rect.min.x + 210.0,
+        ry + 16.0,
+        right_rect,
+    );
+    let rem_p = make_rect(
+        right_rect.min.x + 214.0,
+        ry - 2.0,
+        right_rect.min.x + 304.0,
+        ry + 16.0,
+        right_rect,
+    );
+    let kind_p = make_rect(
+        right_rect.min.x + 308.0,
+        ry - 2.0,
+        right_rect.min.x + 360.0,
+        ry + 16.0,
+        right_rect,
+    );
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "materials.add_param",
+        add_p,
+        s.materials_add_param,
+        true,
+        theme.colors.text,
+    )? {
+        crate::materials_ui::materials_add_param(ctx.model);
+    }
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "materials.rem_param",
+        rem_p,
+        s.materials_remove_param,
+        true,
+        theme.colors.text,
+    )? {
+        crate::materials_ui::materials_remove_param(ctx.model);
+    }
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "materials.param_kind",
+        kind_p,
+        ctx.model.materials.new_param_kind.label(),
+        true,
+        theme.colors.text,
+    )? {
+        ctx.model.materials.cycle_new_param_kind();
+    }
+    ry += 18.0;
+    let name_rect = make_rect(
+        right_rect.min.x + 8.0,
+        ry,
+        right_rect.min.x + 180.0,
+        ry + 18.0,
+        right_rect,
+    );
+    let val_rect = make_rect(
+        right_rect.min.x + 184.0,
+        ry,
+        right_rect.min.x + 360.0,
+        ry + 18.0,
+        right_rect,
+    );
+    let np_name = if ctx.model.materials.new_param_name.is_empty() {
+        s.materials_param_name.to_owned()
+    } else {
+        ctx.model.materials.new_param_name.clone()
+    };
+    let np_val = if ctx.model.materials.new_param_value.is_empty() {
+        "0".to_owned()
+    } else {
+        ctx.model.materials.new_param_value.clone()
+    };
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "materials.new_param_name",
+        name_rect,
+        &np_name,
+        true,
+        theme.colors.text_muted,
+    )? {
+        let cur = ctx.model.materials.new_param_name.clone();
+        ctx.model
+            .materials
+            .begin_edit(crate::materials_ui::MaterialEditField::NewParamName, cur);
+    }
+    if ui_button(
+        ctx.ui,
+        ctx.text,
+        ppp,
+        "materials.new_param_value",
+        val_rect,
+        &np_val,
+        true,
+        theme.colors.text_muted,
+    )? {
+        let cur = ctx.model.materials.new_param_value.clone();
+        ctx.model
+            .materials
+            .begin_edit(crate::materials_ui::MaterialEditField::NewParamValue, cur);
+    }
+    ry += 22.0;
+
+    let extras = crate::materials_ui::extra_params(&mat);
+    for (i, (name, value)) in extras.iter().enumerate() {
+        if ry + 18.0 > right_rect.max.y - 4.0 {
+            break;
+        }
+        let row = make_rect(
+            right_rect.min.x + 8.0,
+            ry,
+            right_rect.max.x - 8.0,
+            ry + 18.0,
+            right_rect,
+        );
+        let is_sel = ctx.model.materials.selected_param == i;
+        fill_rect(
+            ctx.ui,
+            ppp,
+            row,
+            if is_sel {
+                Color::new(46, 56, 74, 255)
+            } else {
+                Color::new(24, 28, 36, 255)
+            },
+        )?;
+        let line = format!(
+            "{name} = {} ({})",
+            crate::materials_ui::format_material_value(value),
+            value.kind().glsl_name()
+        );
+        if ui_button(
+            ctx.ui,
+            ctx.text,
+            ppp,
+            &format!("materials.param.{i}"),
+            row,
+            &line,
+            true,
+            theme.colors.text,
+        )? {
+            ctx.model.materials.select_param(i);
+        }
+        ry += 20.0;
+    }
+
+    Ok(())
+}
 fn draw_asset_manifest_panel(ctx: &mut FrameCtx<'_>, content: Rect) -> Result<(), String> {
     let lang = ctx.model.lang;
     let s = lang.s();

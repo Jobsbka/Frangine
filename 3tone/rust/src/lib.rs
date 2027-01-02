@@ -53,6 +53,7 @@ pub mod collab;
 /// Deterministic 3D collision primitives, shape queries, and swept TOI tests.
 pub mod collision3d;
 pub mod compress;
+pub mod dcc_bake;
 pub mod dialogue;
 pub mod dsl;
 pub mod dsp;

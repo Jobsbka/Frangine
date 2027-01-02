@@ -27,11 +27,12 @@
 //! * Buffer views and accessors: component types `BYTE` (5120),
 //!   `UNSIGNED_BYTE` (5121), `SHORT` (5122), `UNSIGNED_SHORT` (5123),
 //!   `UNSIGNED_INT` (5125), `FLOAT`
-//!   (5126); types `SCALAR`, `VEC2`, `VEC3`, `VEC4`; interleaved `byteStride`
-//!   (multiple of 4 in `4..=252`) and `normalized` integer-to-float conversion
-//!   (`max(v / 127, -1)`, `v / 255`, `max(v / 32767, -1)`, `v / 65535`,
-//!   `v / 4294967295`). Sparse accessors and `MAT2`/`MAT3`/`MAT4` are rejected
-//!   with typed errors. Accessors without `bufferView` read as all zeros.
+//!   (5126); types `SCALAR`, `VEC2`, `VEC3`, `VEC4`, `MAT4` (16 floats in
+//!   glTF column-major order, used for skin inverse-bind matrices); interleaved
+//!   `byteStride` (multiple of 4 in `4..=252`) and `normalized` integer-to-float
+//!   conversion (`max(v / 127, -1)`, `v / 255`, `max(v / 32767, -1)`, `v / 65535`,
+//!   `v / 4294967295`). Sparse accessors and `MAT2`/`MAT3` are rejected with
+//!   typed errors. Accessors without `bufferView` read as all zeros.
 //! * Meshes and primitives: mode `TRIANGLES` (4, default) is required for the
 //!   primitive kind; `TRIANGLE_STRIP` (5) and `TRIANGLE_FAN` (6) are converted to
 //!   triangle lists (strip winding alternates for odd triangles); all other modes
@@ -84,9 +85,45 @@
 //! * Unknown/extension JSON properties on materials, images, textures, and
 //!   samplers are ignored per glTF extensibility, while the type and range of
 //!   every known property is validated strictly (documented contract).
-//! * Nodes/scenes are summarized deterministically (`node_count`, `scene_count`,
-//!   `default_scene`) with reference-index validation; transforms and hierarchy
-//!   are not applied to geometry in this task.
+//! * Nodes/scenes: `nodes` are imported as [`GltfNode`] entries (name, parent,
+//!   children, optional local transform). A node may specify either `matrix`
+//!   (column-major glTF array, converted to a row-major `[row][col]` matrix
+//!   whose bottom row must be `[0, 0, 0, 1]`) or TRS
+//!   (`translation`/`rotation` (x, y, z, w)/`scale`, defaulting to
+//!   identity); specifying both `matrix` and any TRS property is rejected.
+//!   Children/duplicate-parent/cycle validation uses DFS from root nodes;
+//!   nesting depth is bounded by [`GltfLimits::max_node_depth`] (root depth 0).
+//!   [`GltfAsset::node_world_transforms`] returns deterministic row-major world
+//!   matrices indexed by node (computed in DFS parent-before-child order, in
+//!   `f64` with checked `f32` conversion). Scene roots are validated as
+//!   duplicate-free references to parentless nodes; `node_count`, `scene_count`
+//!   and `default_scene` summarize the document.
+//! * Skins: `skins` entries are imported as [`GltfSkin`] (name, joint node
+//!   indices, optional skeleton node, inverse bind matrices). `joints` is
+//!   required, non-empty, duplicate-free, bounded by
+//!   [`GltfLimits::max_skin_joints`]; `inverseBindMatrices` must be a `MAT4`
+//!   `FLOAT` accessor with one matrix per joint (missing accessor yields
+//!   identity matrices) and all entries must be finite.
+//! * Animations: `animations` entries are imported as [`GltfAnimation`] with
+//!   one [`GltfAnimationChannel`] per glTF channel (sampler `input` is a
+//!   `SCALAR FLOAT` accessor with non-negative strictly increasing finite times;
+//!   `output` is a `VEC3` for translation/scale or `VEC4` for rotation, `FLOAT`
+//!   and non-normalized; `count == times * (3 for CUBICSPLINE else 1)` and all
+//!   values are finite). Sampler interpolation `LINEAR` (default), `STEP`, and
+//!   `CUBICSPLINE` are imported; unknown strings fail with
+//!   [`GltfError::UnsupportedAnimationInterpolation`]. Channels must reference
+//!   existing samplers/nodes, unique `(node, path)` pairs, and a non-empty
+//!   channel/sampler list. Animation counts/keys/values are bounded by
+//!   [`GltfLimits`].
+//! * [`GltfAnimation::to_clip`] converts `LINEAR`/`STEP` translation/rotation
+//!   channels into one `Track::Motor` per target joint (translation + rotation
+//!   merged on the union of their key times; glTF `LINEAR` maps to
+//!   `Interpolation::Slerp`, `STEP` to `Interpolation::Step`; rotation
+//!   quaternions `(x, y, z, w)` become unit motors and translation becomes a
+//!   translation motor composed as `T * R`). `CUBICSPLINE` and `scale` channels
+//!   are rejected with typed [`GltfError::UnsupportedAnimation`]; scalar scale
+//!   tracks are not mapped onto `Track::Scalar` because that target indexes a
+//!   generic scalar buffer, not per-joint scale axes.
 //! * All inputs are bounded by [`GltfLimits`]; errors are typed [`GltfError`].
 //!
 //! # Export contract
@@ -108,7 +145,10 @@
 //! * Export emits one node per mesh, one scene referencing all nodes, and
 //!   `scene: 0`; the input summary fields `node_count`, `scene_count`, and
 //!   `default_scene` are therefore normalized to `meshes.len()`, `1`, and
-//!   `Some(0)` and are not copied verbatim.
+//!   `Some(0)` and are not copied verbatim. The input [`GltfAsset::nodes`]
+//!   table (hierarchy/transforms) is ignored and normalized the same way.
+//!   Export of non-empty [`GltfAsset::skins`] or [`GltfAsset::animations`] is
+//!   not supported and fails with typed [`GltfError::UnsupportedExport`].
 //! * Export requires `asset.version == "2.0"`, at least one mesh, and primitive
 //!   ranges that contiguously cover the entire mesh (triangle lists of at least
 //!   three indices, multiple of three, referencing only their own vertex range).
@@ -138,15 +178,20 @@
 //!   converted directly because its skeleton, skin, animation, and submesh
 //!   model is outside this triangle-mesh interchange subset.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::animation::{AnimationClip, Interpolation, MotorKey, Track};
 use crate::assets::{MeshAsset, TextureAsset, Vertex3};
+use crate::ga::Motor;
 use crate::image::{self, ImageError};
 use crate::json::{self, JsonError, Value as Json};
+use crate::math::Quaternion;
 use crate::ogon;
+use crate::skeleton::{SkeletonAsset, MAX_JOINTS};
 
 const GLB_MAGIC: &[u8; 4] = b"glTF";
 const GLB_HEADER_BYTES: usize = 12;
@@ -235,10 +280,26 @@ pub struct GltfLimits {
     pub max_image_pixels: usize,
     /// Maximum accepted `texCoord` value in material texture references.
     pub max_tex_coord: u32,
-    /// Maximum number of nodes in the summary.
+    /// Maximum number of nodes.
     pub max_nodes: usize,
-    /// Maximum number of scenes in the summary.
+    /// Maximum scene count.
     pub max_scenes: usize,
+    /// Maximum node hierarchy depth (a root node has depth 0).
+    pub max_node_depth: usize,
+    /// Maximum number of entries in `skins`.
+    pub max_skins: usize,
+    /// Maximum number of joints in one skin (aligned with the skeleton limit).
+    pub max_skin_joints: usize,
+    /// Maximum number of entries in `animations`.
+    pub max_animations: usize,
+    /// Maximum number of samplers per animation.
+    pub max_animation_samplers: usize,
+    /// Maximum number of channels per animation.
+    pub max_animation_channels: usize,
+    /// Maximum number of keyframe times in one animation sampler.
+    pub max_animation_keyframes: usize,
+    /// Maximum flattened float values in one animation sampler output.
+    pub max_animation_values: usize,
     /// Maximum merged vertices in one mesh.
     pub max_vertices_per_mesh: usize,
     /// Maximum merged indices in one mesh.
@@ -274,6 +335,14 @@ impl Default for GltfLimits {
             max_tex_coord: 15,
             max_nodes: 65_536,
             max_scenes: 1_024,
+            max_node_depth: 256,
+            max_skins: 1_024,
+            max_skin_joints: MAX_JOINTS,
+            max_animations: 4_096,
+            max_animation_samplers: 16_384,
+            max_animation_channels: 16_384,
+            max_animation_keyframes: 1_048_576,
+            max_animation_values: 16_000_000,
             max_vertices_per_mesh: 2_000_000,
             max_indices_per_mesh: 8_000_000,
             max_total_vertices: 8_000_000,
@@ -404,7 +473,371 @@ pub struct GltfPrimitiveRange {
     pub index_count: usize,
 }
 
-/// Parsed glTF 2.0 asset with geometry, materials, and document summary.
+/// Local transform of a glTF node.
+///
+/// Matrices use row-major layout (`matrix[row][column]`, translation in
+/// `[0][3]`, `[1][3]`, `[2][3]`) even though glTF stores `node.matrix` in
+/// column-major order. TRS values preserve the imported rotation `(x, y, z, w)`
+/// and `scale` defaults; world computation normalizes the rotation quaternion.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GltfNodeTransform {
+    /// Translation, rotation quaternion `(x, y, z, w)`, and scale.
+    Trs {
+        /// Translation vector (`translation`), default `[0, 0, 0]`.
+        translation: [f32; 3],
+        /// Rotation quaternion (`rotation`, x, y, z, w), default `[0, 0, 0, 1]`.
+        rotation: [f32; 4],
+        /// Scale vector (`scale`), default `[1, 1, 1]`.
+        scale: [f32; 3],
+    },
+    /// Row-major affine matrix converted from glTF's column-major `matrix`.
+    Matrix([[f32; 4]; 4]),
+}
+
+/// Imported glTF node (hierarchy entry and optional local transform).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GltfNode {
+    /// Node name (empty when absent).
+    pub name: String,
+    /// Child node indices in declared order.
+    pub children: Vec<usize>,
+    /// Parent node index, filled by the importer; `None` for root nodes.
+    pub parent: Option<usize>,
+    /// Explicit local transform, or `None` for the identity transform.
+    pub transform: Option<GltfNodeTransform>,
+}
+
+impl GltfNode {
+    /// Build this node's row-major local transform matrix.
+    ///
+    /// Returns [`GltfError::NonFinite`] for non-finite matrix entries or when
+    /// the TRS matrix overflows `f32`, and [`GltfError::InvalidGltf`] for a
+    /// degenerate rotation quaternion; missing transforms yield the identity
+    /// matrix.
+    pub fn local_matrix(&self) -> Result<[[f32; 4]; 4], GltfError> {
+        match &self.transform {
+            None => Ok(identity_matrix4()),
+            Some(GltfNodeTransform::Matrix(matrix)) => {
+                validate_matrix4_finite(matrix)?;
+                Ok(*matrix)
+            }
+            Some(GltfNodeTransform::Trs {
+                translation,
+                rotation,
+                scale,
+            }) => trs_to_matrix(*translation, *rotation, *scale),
+        }
+    }
+}
+
+/// Imported glTF skin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfSkin {
+    /// Optional skin name (empty when absent).
+    pub name: String,
+    /// Joint node indices in declared order.
+    pub joints: Vec<usize>,
+    /// Optional skeleton root node index.
+    pub skeleton: Option<usize>,
+    /// Inverse bind matrices, row-major `[row][column]`, one per joint.
+    ///
+    /// When glTF omits `inverseBindMatrices`, this holds one identity matrix per
+    /// joint.
+    pub inverse_bind_matrices: Vec<[[f32; 4]; 4]>,
+}
+
+impl GltfSkin {
+    /// Resolve joint node indices to node names.
+    ///
+    /// Returns [`GltfError::InvalidSkin`] when a joint index is out of range for
+    /// `asset.nodes`.
+    pub fn joint_names<'a>(&self, asset: &'a GltfAsset) -> Result<Vec<&'a str>, GltfError> {
+        let mut names = try_vec_capacity(self.joints.len(), "skin joint names")?;
+        for &joint in &self.joints {
+            let node = asset.nodes.get(joint).ok_or_else(|| {
+                GltfError::InvalidSkin(format!(
+                    "узел сустава {joint} вне диапазона узлов {}",
+                    asset.nodes.len()
+                ))
+            })?;
+            names.push(node.name.as_str());
+        }
+        Ok(names)
+    }
+}
+
+/// Animation channel target property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GltfAnimationPath {
+    /// Node translation channel (`VEC3`).
+    Translation,
+    /// Node rotation channel (`VEC4` quaternion x, y, z, w).
+    Rotation,
+    /// Node scale channel (`VEC3`).
+    Scale,
+}
+
+impl GltfAnimationPath {
+    const fn components(self) -> usize {
+        match self {
+            Self::Translation | Self::Scale => 3,
+            Self::Rotation => 4,
+        }
+    }
+
+    const fn shape(self) -> AccessorShape {
+        match self {
+            Self::Translation | Self::Scale => AccessorShape::Vec3,
+            Self::Rotation => AccessorShape::Vec4,
+        }
+    }
+
+    const fn key_code(self) -> u8 {
+        match self {
+            Self::Translation => 0,
+            Self::Rotation => 1,
+            Self::Scale => 2,
+        }
+    }
+}
+
+/// Interpolation mode of a glTF animation sampler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GltfInterpolation {
+    /// Linear interpolation (`LINEAR`, default).
+    Linear,
+    /// Step/hold interpolation (`STEP`).
+    Step,
+    /// Cubic Hermite spline with in/out tangents (`CUBICSPLINE`).
+    CubicSpline,
+}
+
+impl GltfInterpolation {
+    const fn count_multiplier(self) -> usize {
+        match self {
+            Self::Linear | Self::Step => 1,
+            Self::CubicSpline => 3,
+        }
+    }
+}
+
+/// Imported glTF animation channel with flattened sampler data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfAnimationChannel {
+    /// Target node index validated against `nodes`.
+    pub target_node: usize,
+    /// Animated node property.
+    pub path: GltfAnimationPath,
+    /// Sampler interpolation mode.
+    pub interpolation: GltfInterpolation,
+    /// Keyframe times in seconds (non-negative, finite, strictly increasing).
+    pub times: Vec<f32>,
+    /// Flattened output values (vec3/vec4 components per keyframe; cubic
+    /// spline stores in-tangent, value, out-tangent triplets per keyframe).
+    pub values: Vec<f32>,
+}
+
+/// Imported glTF animation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GltfAnimation {
+    /// Optional animation name (empty when absent).
+    pub name: String,
+    /// Animation channels in document order.
+    pub channels: Vec<GltfAnimationChannel>,
+}
+
+struct ClipMotorChannels<'a> {
+    translation: Option<&'a GltfAnimationChannel>,
+    rotation: Option<&'a GltfAnimationChannel>,
+}
+
+impl GltfAnimation {
+    /// Convert this animation into an [`AnimationClip`] for a skeleton.
+    ///
+    /// Only `LINEAR`/`STEP` translation and rotation channels are supported.
+    /// Channels targeting the same joint are merged onto the union of their key
+    /// times (equal times collapse), with `LINEAR` mapped to
+    /// [`Interpolation::Slerp`] and `STEP` to [`Interpolation::Step`]. Rotation
+    /// quaternions `(x, y, z, w)` become unit motors, translation becomes a
+    /// translation motor, and both compose as `T * R`. Tracks are emitted in
+    /// ascending joint order (deterministic) and the clip duration is the
+    /// largest key time across all channels.
+    ///
+    /// `node_to_joint` maps glTF node indices to skeleton joint indices; a
+    /// missing entry returns [`GltfError::JointMapOutOfRange`], `None` returns
+    /// [`GltfError::MissingJointMapping`], and a joint outside `skeleton`
+    /// returns [`GltfError::InvalidJointMapping`]. When `skeleton` is provided
+    /// the finished clip is validated against it. Unsupported `CUBICSPLINE` or
+    /// `scale` channels return [`GltfError::UnsupportedAnimation`]. Malformed
+    /// channels, duplicate target joints, mixed `LINEAR`/`STEP` channels for one
+    /// joint, non-positive durations, and clip/skeleton validation failures
+    /// return [`GltfError::InvalidAnimation`] or
+    /// [`GltfError::AnimationConversion`].
+    pub fn to_clip(
+        &self,
+        clip_name: &str,
+        node_to_joint: &[Option<u16>],
+        skeleton: Option<&SkeletonAsset>,
+    ) -> Result<AnimationClip, GltfError> {
+        if self.channels.is_empty() {
+            return Err(GltfError::InvalidAnimation(
+                "анимация не содержит каналов".into(),
+            ));
+        }
+        validate_channels_for_clip(&self.channels)?;
+        let groups = map_channels_to_groups(&self.channels, node_to_joint, skeleton)?;
+        let mut tracks = try_vec_capacity(groups.len(), "animation tracks")?;
+        let mut duration = 0.0f64;
+        for (&joint, group) in &groups {
+            tracks.push(build_motor_track(joint, group, &mut duration)?);
+        }
+        if !duration.is_finite() || duration <= 0.0 {
+            return Err(GltfError::AnimationConversion(format!(
+                "длительность анимации {duration} должна быть конечной и положительной"
+            )));
+        }
+        let clip = AnimationClip::new(clip_name, duration, tracks, Vec::new())
+            .map_err(|error| GltfError::AnimationConversion(error.to_string()))?;
+        if let Some(skeleton) = skeleton {
+            clip.validate_skeleton(skeleton)
+                .map_err(|error| GltfError::AnimationConversion(error.to_string()))?;
+        }
+        Ok(clip)
+    }
+}
+
+fn validate_channels_for_clip(channels: &[GltfAnimationChannel]) -> Result<(), GltfError> {
+    for (index, channel) in channels.iter().enumerate() {
+        validate_channel_for_clip(channel, index)?;
+    }
+    Ok(())
+}
+
+fn map_channels_to_groups<'a>(
+    channels: &'a [GltfAnimationChannel],
+    node_to_joint: &[Option<u16>],
+    skeleton: Option<&SkeletonAsset>,
+) -> Result<BTreeMap<u16, ClipMotorChannels<'a>>, GltfError> {
+    let mut groups: BTreeMap<u16, ClipMotorChannels<'a>> = BTreeMap::new();
+    for (channel_index, channel) in channels.iter().enumerate() {
+        let joint = match node_to_joint.get(channel.target_node) {
+            Some(Some(joint)) => *joint,
+            Some(None) => return Err(GltfError::MissingJointMapping(channel.target_node)),
+            None => {
+                return Err(GltfError::JointMapOutOfRange {
+                    node: channel.target_node,
+                    len: node_to_joint.len(),
+                })
+            }
+        };
+        if let Some(skeleton) = skeleton {
+            if usize::from(joint) >= skeleton.len() {
+                return Err(GltfError::InvalidJointMapping {
+                    node: channel.target_node,
+                    joint,
+                    joints: skeleton.len(),
+                });
+            }
+        }
+        let entry = groups.entry(joint).or_insert(ClipMotorChannels {
+            translation: None,
+            rotation: None,
+        });
+        let slot = match channel.path {
+            GltfAnimationPath::Translation => &mut entry.translation,
+            GltfAnimationPath::Rotation => &mut entry.rotation,
+            GltfAnimationPath::Scale => {
+                return Err(GltfError::UnsupportedAnimation(format!(
+                    "канал {channel_index}: scale не поддерживается при конвертации в AnimationClip"
+                )))
+            }
+        };
+        if slot.is_some() {
+            return Err(GltfError::AnimationConversion(format!(
+                "канал {channel_index} дублирует путь {:?} для сустава {joint}",
+                channel.path
+            )));
+        }
+        *slot = Some(channel);
+    }
+    Ok(groups)
+}
+
+fn build_motor_track(
+    joint: u16,
+    group: &ClipMotorChannels<'_>,
+    duration: &mut f64,
+) -> Result<Track, GltfError> {
+    let interpolation = match (group.translation, group.rotation) {
+        (Some(translation), Some(rotation)) => {
+            if translation.interpolation != rotation.interpolation {
+                return Err(GltfError::UnsupportedAnimation(format!(
+                    "сустав {joint}: смешанная интерполяция translation/rotation не поддерживается"
+                )));
+            }
+            translation.interpolation
+        }
+        (Some(translation), None) => translation.interpolation,
+        (None, Some(rotation)) => rotation.interpolation,
+        (None, None) => {
+            return Err(GltfError::AnimationConversion(format!(
+                "сустав {joint}: отсутствуют каналы"
+            )))
+        }
+    };
+    let mut times = try_vec_capacity(
+        group.translation.map_or(0, |channel| channel.times.len())
+            + group.rotation.map_or(0, |channel| channel.times.len()),
+        "animation union times",
+    )?;
+    if let Some(channel) = group.translation {
+        times.extend_from_slice(&channel.times);
+    }
+    if let Some(channel) = group.rotation {
+        times.extend_from_slice(&channel.times);
+    }
+    times.sort_by(f32::total_cmp);
+    times.dedup();
+    let key_interpolation = match interpolation {
+        GltfInterpolation::Linear => Interpolation::Slerp,
+        GltfInterpolation::Step => Interpolation::Step,
+        GltfInterpolation::CubicSpline => {
+            return Err(GltfError::UnsupportedAnimation(
+                "CUBICSPLINE не поддерживается при конвертации в AnimationClip".into(),
+            ))
+        }
+    };
+    let mut keys = try_vec_capacity(times.len(), "animation keys")?;
+    for &time in &times {
+        let translation = match group.translation {
+            Some(channel) => sample_translation(channel, time)?,
+            None => [0.0, 0.0, 0.0],
+        };
+        let rotation = match group.rotation {
+            Some(channel) => sample_rotation(channel, time)?,
+            None => Motor::identity(),
+        };
+        let value = combine_motor(
+            translation,
+            rotation,
+            group.translation.is_some(),
+            group.rotation.is_some(),
+        )?;
+        let key_time = f64::from(time);
+        if key_time > *duration {
+            *duration = key_time;
+        }
+        keys.push(MotorKey {
+            time: key_time,
+            value,
+            interpolation: key_interpolation,
+        });
+    }
+    Ok(Track::Motor { joint, keys })
+}
+
+/// Parsed glTF 2.0 asset with geometry, materials, nodes, skins, animations,
+/// and document summary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GltfAsset {
     /// `asset.version` string of the imported document (always `"2.0"`).
@@ -425,7 +858,13 @@ pub struct GltfAsset {
     pub textures: Vec<GltfTexture>,
     /// Sampler summary table in document order.
     pub samplers: Vec<GltfSampler>,
-    /// Number of entries in `nodes` (summary only, hierarchy not imported).
+    /// Imported node hierarchy in document order.
+    pub nodes: Vec<GltfNode>,
+    /// Imported skins in document order.
+    pub skins: Vec<GltfSkin>,
+    /// Imported animations in document order.
+    pub animations: Vec<GltfAnimation>,
+    /// Number of entries in `nodes` (always equal to `nodes.len()` on import).
     pub node_count: usize,
     /// Number of entries in `scenes` (summary only).
     pub scene_count: usize,
@@ -482,8 +921,38 @@ pub enum GltfError {
         /// Maximum allowed value.
         limit: usize,
     },
-    /// Accessor data contains `NaN` or infinity.
+    /// Accessor data or transform contains `NaN` or infinity.
     NonFinite(String),
+    /// Skin metadata or inverse-bind data is invalid.
+    InvalidSkin(String),
+    /// Animation metadata, sampler, channel, or keyframe data is invalid.
+    InvalidAnimation(String),
+    /// Animation sampler `interpolation` string is not supported.
+    UnsupportedAnimationInterpolation(String),
+    /// Animation feature is not supported by clip conversion.
+    UnsupportedAnimation(String),
+    /// A channel target node has no entry in `node_to_joint`.
+    MissingJointMapping(usize),
+    /// A channel target node lies outside the `node_to_joint` slice.
+    JointMapOutOfRange {
+        /// Target glTF node index.
+        node: usize,
+        /// Length of the supplied `node_to_joint` slice.
+        len: usize,
+    },
+    /// A mapped joint index lies outside the supplied skeleton.
+    InvalidJointMapping {
+        /// Target glTF node index.
+        node: usize,
+        /// Mapped joint index.
+        joint: u16,
+        /// Skeleton joint count.
+        joints: usize,
+    },
+    /// Animation clip construction or skeleton validation failed.
+    AnimationConversion(String),
+    /// Export feature (skins/animations) is not supported.
+    UnsupportedExport(String),
     /// Filesystem I/O failure while reading the main file or external buffer.
     Io(String),
 }
@@ -530,6 +999,34 @@ impl fmt::Display for GltfError {
             }
             Self::NonFinite(message) => {
                 write!(f, "нечисловое значение (NaN/Inf) в данных glTF: {message}")
+            }
+            Self::InvalidSkin(message) => write!(f, "некорректный скин glTF: {message}"),
+            Self::InvalidAnimation(message) => write!(f, "некорректная анимация glTF: {message}"),
+            Self::UnsupportedAnimationInterpolation(name) => {
+                write!(f, "интерполяция анимации glTF {name:?} не поддерживается")
+            }
+            Self::UnsupportedAnimation(message) => {
+                write!(f, "анимация glTF не поддерживается: {message}")
+            }
+            Self::MissingJointMapping(node) => {
+                write!(f, "узел {node} не сопоставлен ни одному суставу")
+            }
+            Self::JointMapOutOfRange { node, len } => {
+                write!(f, "узел {node} вне диапазона карты суставов длиной {len}")
+            }
+            Self::InvalidJointMapping {
+                node,
+                joint,
+                joints,
+            } => write!(
+                f,
+                "узел {node} сопоставлен суставу {joint}, но в скелете {joints} суставов"
+            ),
+            Self::AnimationConversion(message) => {
+                write!(f, "ошибка конвертации анимации glTF: {message}")
+            }
+            Self::UnsupportedExport(message) => {
+                write!(f, "экспорт glTF не поддерживается: {message}")
             }
             Self::Io(message) => write!(f, "ошибка ввода-вывода glTF: {message}"),
         }
@@ -781,6 +1278,7 @@ enum AccessorShape {
     Vec2,
     Vec3,
     Vec4,
+    Mat4,
 }
 
 impl AccessorShape {
@@ -790,6 +1288,7 @@ impl AccessorShape {
             "VEC2" => Ok(Self::Vec2),
             "VEC3" => Ok(Self::Vec3),
             "VEC4" => Ok(Self::Vec4),
+            "MAT4" => Ok(Self::Mat4),
             other => Err(GltfError::UnsupportedAccessorType(other.to_owned())),
         }
     }
@@ -800,6 +1299,7 @@ impl AccessorShape {
             Self::Vec2 => 2,
             Self::Vec3 => 3,
             Self::Vec4 => 4,
+            Self::Mat4 => 16,
         }
     }
 }
@@ -889,8 +1389,11 @@ fn parse_document(
         limits,
     };
     let (meshes, mesh_names, primitive_ranges) = parse_meshes(root, &context, materials.len())?;
-    let node_count = parse_nodes(root, meshes.len(), limits)?;
-    let (scene_count, default_scene) = parse_scenes(root, node_count, limits)?;
+    let nodes = parse_nodes(root, meshes.len(), limits)?;
+    let node_count = nodes.len();
+    let (scene_count, default_scene) = parse_scenes(root, &nodes, limits)?;
+    let skins = parse_skins(root, &context, node_count, limits)?;
+    let animations = parse_animations(root, &context, node_count, limits)?;
     Ok(GltfAsset {
         version,
         generator,
@@ -901,6 +1404,9 @@ fn parse_document(
         images,
         textures,
         samplers,
+        nodes,
+        skins,
+        animations,
         node_count,
         scene_count,
         default_scene,
@@ -3031,13 +3537,22 @@ fn parse_nodes(
     root: &[(String, Json)],
     mesh_count: usize,
     limits: &GltfLimits,
-) -> Result<usize, GltfError> {
+) -> Result<Vec<GltfNode>, GltfError> {
     let entries = optional_array(root, "nodes", "корень")?;
     ensure_count(entries.len(), limits.max_nodes, "nodes")?;
     let node_count = entries.len();
+    let mut nodes = try_vec_capacity(node_count, "nodes")?;
     for (index, entry) in entries.iter().enumerate() {
         let path = format!("nodes[{index}]");
         let object = json_object(entry, &path)?;
+        let name = match json_field(object, "name") {
+            None => String::new(),
+            Some(value) => {
+                let text = json_string(value, &format!("{path}.name"))?;
+                ensure_string_len(text, "node name", limits)?;
+                text.to_owned()
+            }
+        };
         if let Some(mesh_value) = json_field(object, "mesh") {
             let raw = json_u64(mesh_value, &format!("{path}.mesh"))?;
             let mesh_index = usize::try_from(raw)
@@ -3048,12 +3563,14 @@ fn parse_nodes(
                 )));
             }
         }
+        let mut children = Vec::new();
         if let Some(children_value) = json_field(object, "children") {
-            let children = children_value.as_array().ok_or_else(|| {
+            let child_entries = children_value.as_array().ok_or_else(|| {
                 GltfError::InvalidGltf(format!("{path}.children: ожидается массив"))
             })?;
-            ensure_count(children.len(), limits.max_nodes, "node children")?;
-            for (position, child) in children.iter().enumerate() {
+            ensure_count(child_entries.len(), limits.max_nodes, "node children")?;
+            children = try_vec_capacity(child_entries.len(), "node children")?;
+            for (position, child) in child_entries.iter().enumerate() {
                 let raw = json_u64(child, &format!("{path}.children[{position}]"))?;
                 let child_index = usize::try_from(raw).map_err(|_| {
                     GltfError::InvalidGltf(format!("{path}.children[{position}] вне диапазона"))
@@ -3063,38 +3580,234 @@ fn parse_nodes(
                         "{path}.children[{position}] {child_index} вне диапазона узлов {node_count}"
                     )));
                 }
+                children.push(child_index);
             }
         }
+        let transform = parse_node_transform(object, &path)?;
+        nodes.push(GltfNode {
+            name,
+            children,
+            parent: None,
+            transform,
+        });
     }
-    Ok(node_count)
+    link_and_validate_nodes(&mut nodes, limits)?;
+    Ok(nodes)
+}
+
+fn link_and_validate_nodes(nodes: &mut [GltfNode], limits: &GltfLimits) -> Result<(), GltfError> {
+    let node_count = nodes.len();
+    for parent in 0..node_count {
+        let child_count = nodes.get(parent).map_or(0, |node| node.children.len());
+        for position in 0..child_count {
+            let child = nodes
+                .get(parent)
+                .and_then(|node| node.children.get(position))
+                .copied()
+                .ok_or_else(|| {
+                    GltfError::InvalidGltf(format!(
+                        "nodes[{parent}].children[{position}] недоступен"
+                    ))
+                })?;
+            if child == parent {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{parent}]: узел не может быть собственным потомком"
+                )));
+            }
+            let child_node = nodes.get_mut(child).ok_or_else(|| {
+                GltfError::InvalidGltf(format!(
+                    "nodes[{parent}].children[{position}] вне диапазона"
+                ))
+            })?;
+            if child_node.parent.is_some() {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{child}]: узел имеет несколько родителей или повторяется в children"
+                )));
+            }
+            child_node.parent = Some(parent);
+        }
+    }
+    let mut visited = try_vec_capacity(node_count, "nodes visited")?;
+    visited.resize(node_count, false);
+    let mut stack = try_vec_capacity(node_count, "nodes stack")?;
+    for index in (0..node_count).rev() {
+        if nodes.get(index).is_some_and(|node| node.parent.is_none()) {
+            stack.push((index, 0usize));
+        }
+    }
+    let mut visited_count = 0usize;
+    while let Some((index, depth)) = stack.pop() {
+        if depth > limits.max_node_depth {
+            return Err(GltfError::LimitExceeded {
+                what: "node depth",
+                value: depth,
+                limit: limits.max_node_depth,
+            });
+        }
+        let slot = visited.get_mut(index).ok_or_else(|| {
+            GltfError::InvalidGltf(format!("nodes[{index}]: индекс вне диапазона"))
+        })?;
+        if *slot {
+            return Err(GltfError::InvalidGltf(format!(
+                "nodes[{index}]: цикл или повторное посещение"
+            )));
+        }
+        *slot = true;
+        visited_count += 1;
+        let children = &nodes
+            .get(index)
+            .ok_or_else(|| GltfError::InvalidGltf(format!("nodes[{index}] недоступен")))?
+            .children;
+        let child_depth = depth.checked_add(1).ok_or(GltfError::LimitExceeded {
+            what: "node depth",
+            value: usize::MAX,
+            limit: limits.max_node_depth,
+        })?;
+        for child in children.iter().rev() {
+            stack.push((*child, child_depth));
+        }
+    }
+    if visited_count != node_count {
+        return Err(GltfError::InvalidGltf(
+            "иерархия nodes содержит цикл".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_node_transform(
+    object: &[(String, Json)],
+    path: &str,
+) -> Result<Option<GltfNodeTransform>, GltfError> {
+    let matrix_value = json_field(object, "matrix");
+    let has_trs = ["translation", "rotation", "scale"]
+        .iter()
+        .any(|key| json_field(object, key).is_some());
+    if matrix_value.is_some() && has_trs {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: нельзя одновременно задавать matrix и translation/rotation/scale"
+        )));
+    }
+    if let Some(value) = matrix_value {
+        let raw: [f32; 16] = parse_f32_array::<16>(value, &format!("{path}.matrix"))?;
+        if raw[3] != 0.0 || raw[7] != 0.0 || raw[11] != 0.0 || raw[15] != 1.0 {
+            return Err(GltfError::InvalidGltf(format!(
+                "{path}.matrix: нижняя строка аффинной матрицы должна быть [0, 0, 0, 1]"
+            )));
+        }
+        let mut matrix = [[0.0f32; 4]; 4];
+        for column in 0..4 {
+            for row in 0..4 {
+                matrix[row][column] = raw[column * 4 + row];
+            }
+        }
+        return Ok(Some(GltfNodeTransform::Matrix(matrix)));
+    }
+    if !has_trs {
+        return Ok(None);
+    }
+    let translation = match json_field(object, "translation") {
+        None => [0.0f32; 3],
+        Some(value) => parse_f32_array::<3>(value, &format!("{path}.translation"))?,
+    };
+    let rotation = match json_field(object, "rotation") {
+        None => [0.0, 0.0, 0.0, 1.0],
+        Some(value) => parse_f32_array::<4>(value, &format!("{path}.rotation"))?,
+    };
+    let magnitude_squared = rotation
+        .iter()
+        .map(|component| f64::from(*component) * f64::from(*component))
+        .sum::<f64>();
+    if !magnitude_squared.is_finite() || magnitude_squared <= 1.0e-12 {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}.rotation: вырожденный кватернион"
+        )));
+    }
+    let scale = match json_field(object, "scale") {
+        None => [1.0f32; 3],
+        Some(value) => parse_f32_array::<3>(value, &format!("{path}.scale"))?,
+    };
+    Ok(Some(GltfNodeTransform::Trs {
+        translation,
+        rotation,
+        scale,
+    }))
+}
+
+fn parse_f32_array<const N: usize>(value: &Json, path: &str) -> Result<[f32; N], GltfError> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| GltfError::InvalidGltf(format!("{path}: ожидается массив")))?;
+    if items.len() != N {
+        return Err(GltfError::InvalidGltf(format!(
+            "{path}: ожидается {N} чисел, получено {}",
+            items.len()
+        )));
+    }
+    let mut output = [0.0f32; N];
+    for (index, item) in items.iter().enumerate() {
+        let number = match item {
+            Json::Number(number) if number.is_finite() => *number,
+            Json::Number(_) => {
+                return Err(GltfError::NonFinite(format!("{path}[{index}]: NaN/Inf")));
+            }
+            _ => {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}[{index}]: ожидается число"
+                )));
+            }
+        };
+        let converted = number as f32;
+        if !converted.is_finite() {
+            return Err(GltfError::NonFinite(format!(
+                "{path}[{index}]: значение {number} вне диапазона f32"
+            )));
+        }
+        output[index] = converted;
+    }
+    Ok(output)
 }
 
 fn parse_scenes(
     root: &[(String, Json)],
-    node_count: usize,
+    nodes: &[GltfNode],
     limits: &GltfLimits,
 ) -> Result<(usize, Option<usize>), GltfError> {
     let entries = optional_array(root, "scenes", "корень")?;
     ensure_count(entries.len(), limits.max_scenes, "scenes")?;
     let scene_count = entries.len();
+    let node_count = nodes.len();
     for (index, entry) in entries.iter().enumerate() {
         let path = format!("scenes[{index}]");
         let object = json_object(entry, &path)?;
         if let Some(nodes_value) = json_field(object, "nodes") {
-            let nodes = nodes_value
+            let scene_nodes = nodes_value
                 .as_array()
                 .ok_or_else(|| GltfError::InvalidGltf(format!("{path}.nodes: ожидается массив")))?;
-            ensure_count(nodes.len(), limits.max_nodes, "scene nodes")?;
-            for (position, node) in nodes.iter().enumerate() {
+            ensure_count(scene_nodes.len(), limits.max_nodes, "scene nodes")?;
+            let mut roots = try_vec_capacity(scene_nodes.len(), "scene roots")?;
+            for (position, node) in scene_nodes.iter().enumerate() {
                 let raw = json_u64(node, &format!("{path}.nodes[{position}]"))?;
                 let node_index = usize::try_from(raw).map_err(|_| {
                     GltfError::InvalidGltf(format!("{path}.nodes[{position}] вне диапазона"))
                 })?;
-                if node_index >= node_count {
-                    return Err(GltfError::InvalidGltf(format!(
+                let parsed = nodes.get(node_index).ok_or_else(|| {
+                    GltfError::InvalidGltf(format!(
                         "{path}.nodes[{position}] {node_index} вне диапазона узлов {node_count}"
+                    ))
+                })?;
+                if parsed.parent.is_some() {
+                    return Err(GltfError::InvalidGltf(format!(
+                        "{path}.nodes[{position}]: узел {node_index} не является корневым"
                     )));
                 }
+                roots.push(node_index);
+            }
+            roots.sort_unstable();
+            if roots.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(GltfError::InvalidGltf(format!(
+                    "{path}.nodes: повторяющийся корневой узел"
+                )));
             }
         }
     }
@@ -3113,6 +3826,946 @@ fn parse_scenes(
         }
     };
     Ok((scene_count, default_scene))
+}
+
+fn parse_skins(
+    root: &[(String, Json)],
+    context: &GltfContext<'_>,
+    node_count: usize,
+    limits: &GltfLimits,
+) -> Result<Vec<GltfSkin>, GltfError> {
+    let entries = optional_array(root, "skins", "корень")?;
+    ensure_count(entries.len(), limits.max_skins, "skins")?;
+    let mut skins = try_vec_capacity(entries.len(), "skins")?;
+    for (index, entry) in entries.iter().enumerate() {
+        skins.push(parse_skin(entry, index, context, node_count, limits)?);
+    }
+    Ok(skins)
+}
+
+fn parse_skin(
+    value: &Json,
+    index: usize,
+    context: &GltfContext<'_>,
+    node_count: usize,
+    limits: &GltfLimits,
+) -> Result<GltfSkin, GltfError> {
+    let path = format!("skins[{index}]");
+    let object = json_object(value, &path)?;
+    let name = match json_field(object, "name") {
+        None => String::new(),
+        Some(value) => {
+            let text = json_string(value, &format!("{path}.name"))?;
+            ensure_string_len(text, "skin name", limits)?;
+            text.to_owned()
+        }
+    };
+    let joints_value = json_field(object, "joints")
+        .ok_or_else(|| GltfError::InvalidSkin(format!("{path}: отсутствует поле joints")))?;
+    let joint_entries = joints_value
+        .as_array()
+        .ok_or_else(|| GltfError::InvalidSkin(format!("{path}.joints: ожидается массив")))?;
+    if joint_entries.is_empty() {
+        return Err(GltfError::InvalidSkin(format!(
+            "{path}.joints: требуется хотя бы один сустав"
+        )));
+    }
+    ensure_count(joint_entries.len(), limits.max_skin_joints, "skin joints")?;
+    let mut joints = try_vec_capacity(joint_entries.len(), "skin joints")?;
+    let mut seen = try_vec_capacity(node_count, "skin joint flags")?;
+    seen.resize(node_count, false);
+    for (position, entry) in joint_entries.iter().enumerate() {
+        let raw = json_u64(entry, &format!("{path}.joints[{position}]"))?;
+        let joint = usize::try_from(raw).map_err(|_| {
+            GltfError::InvalidSkin(format!("{path}.joints[{position}] вне диапазона"))
+        })?;
+        if joint >= node_count {
+            return Err(GltfError::InvalidSkin(format!(
+                "{path}.joints[{position}] {joint} вне диапазона узлов {node_count}"
+            )));
+        }
+        let slot = seen.get_mut(joint).ok_or_else(|| {
+            GltfError::InvalidSkin(format!("{path}.joints[{position}] вне диапазона"))
+        })?;
+        if *slot {
+            return Err(GltfError::InvalidSkin(format!(
+                "{path}.joints: сустав {joint} указан повторно"
+            )));
+        }
+        *slot = true;
+        joints.push(joint);
+    }
+    let skeleton = match json_field(object, "skeleton") {
+        None => None,
+        Some(value) => {
+            let raw = json_u64(value, &format!("{path}.skeleton"))?;
+            let node = usize::try_from(raw)
+                .map_err(|_| GltfError::InvalidSkin(format!("{path}.skeleton вне диапазона")))?;
+            if node >= node_count {
+                return Err(GltfError::InvalidSkin(format!(
+                    "{path}.skeleton {node} вне диапазона узлов {node_count}"
+                )));
+            }
+            Some(node)
+        }
+    };
+    let inverse_bind_matrices =
+        parse_skin_inverse_bind_matrices(object, &path, joints.len(), context)?;
+    Ok(GltfSkin {
+        name,
+        joints,
+        skeleton,
+        inverse_bind_matrices,
+    })
+}
+
+fn parse_skin_inverse_bind_matrices(
+    object: &[(String, Json)],
+    path: &str,
+    joint_count: usize,
+    context: &GltfContext<'_>,
+) -> Result<Vec<[[f32; 4]; 4]>, GltfError> {
+    let Some(value) = json_field(object, "inverseBindMatrices") else {
+        let mut matrices = try_vec_capacity(joint_count, "inverse bind matrices")?;
+        for _ in 0..joint_count {
+            matrices.push(identity_matrix4());
+        }
+        return Ok(matrices);
+    };
+    let accessor_index = accessor_ref(
+        value,
+        &format!("{path}.inverseBindMatrices"),
+        context.accessors.len(),
+    )?;
+    let accessor = context.accessor(accessor_index)?;
+    if accessor.shape != AccessorShape::Mat4
+        || accessor.component != ComponentKind::Float
+        || accessor.normalized
+    {
+        return Err(GltfError::InvalidSkin(format!(
+            "{path}.inverseBindMatrices: требуется MAT4 FLOAT без normalized"
+        )));
+    }
+    if accessor.count != joint_count {
+        return Err(GltfError::InvalidSkin(format!(
+            "{path}.inverseBindMatrices: count {} не равен числу суставов {joint_count}",
+            accessor.count
+        )));
+    }
+    let flat = context.read_floats(accessor_index, AccessorShape::Mat4)?;
+    let expected = joint_count
+        .checked_mul(16)
+        .ok_or_else(|| GltfError::TooLarge(format!("{path}: переполнение числа матриц")))?;
+    if flat.len() != expected {
+        return Err(GltfError::InvalidSkin(format!(
+            "{path}.inverseBindMatrices: получено {} значений вместо {expected}",
+            flat.len()
+        )));
+    }
+    let mut matrices = try_vec_capacity(joint_count, "inverse bind matrices")?;
+    for joint_index in 0..joint_count {
+        let base = joint_index * 16;
+        let mut matrix = [[0.0f32; 4]; 4];
+        for column in 0..4 {
+            for row in 0..4 {
+                matrix[row][column] = flat[base + column * 4 + row];
+            }
+        }
+        matrices.push(matrix);
+    }
+    Ok(matrices)
+}
+
+fn validate_animation_times(times: &[f32], path: &str) -> Result<(), GltfError> {
+    if times.is_empty() {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{path}: пустой список времён"
+        )));
+    }
+    let mut previous: Option<f32> = None;
+    for (index, &time) in times.iter().enumerate() {
+        if !time.is_finite() {
+            return Err(GltfError::NonFinite(format!(
+                "{path}[{index}]: NaN/Inf во времени"
+            )));
+        }
+        if time < 0.0 {
+            return Err(GltfError::InvalidAnimation(format!(
+                "{path}[{index}]: отрицательное время {time}"
+            )));
+        }
+        if let Some(previous_time) = previous {
+            if time <= previous_time {
+                return Err(GltfError::InvalidAnimation(format!(
+                    "{path}[{index}]: время {time} не строго возрастает после {previous_time}"
+                )));
+            }
+        }
+        previous = Some(time);
+    }
+    Ok(())
+}
+
+fn parse_animation_interpolation(
+    name: &str,
+    limits: &GltfLimits,
+) -> Result<GltfInterpolation, GltfError> {
+    ensure_string_len(name, "animation interpolation", limits)?;
+    match name {
+        "LINEAR" => Ok(GltfInterpolation::Linear),
+        "STEP" => Ok(GltfInterpolation::Step),
+        "CUBICSPLINE" => Ok(GltfInterpolation::CubicSpline),
+        other => Err(GltfError::UnsupportedAnimationInterpolation(
+            other.to_owned(),
+        )),
+    }
+}
+
+struct ParsedAnimationSampler {
+    interpolation: GltfInterpolation,
+    shape: AccessorShape,
+    times: Vec<f32>,
+    values: Vec<f32>,
+}
+
+fn parse_animations(
+    root: &[(String, Json)],
+    context: &GltfContext<'_>,
+    node_count: usize,
+    limits: &GltfLimits,
+) -> Result<Vec<GltfAnimation>, GltfError> {
+    let entries = optional_array(root, "animations", "корень")?;
+    ensure_count(entries.len(), limits.max_animations, "animations")?;
+    let mut animations = try_vec_capacity(entries.len(), "animations")?;
+    for (index, entry) in entries.iter().enumerate() {
+        animations.push(parse_animation(entry, index, context, node_count, limits)?);
+    }
+    Ok(animations)
+}
+
+fn parse_animation(
+    value: &Json,
+    index: usize,
+    context: &GltfContext<'_>,
+    node_count: usize,
+    limits: &GltfLimits,
+) -> Result<GltfAnimation, GltfError> {
+    let path = format!("animations[{index}]");
+    let object = json_object(value, &path)?;
+    let name = match json_field(object, "name") {
+        None => String::new(),
+        Some(value) => {
+            let text = json_string(value, &format!("{path}.name"))?;
+            ensure_string_len(text, "animation name", limits)?;
+            text.to_owned()
+        }
+    };
+    let samplers = parse_animation_samplers(object, &path, context, limits)?;
+    let channels = parse_animation_channels(object, &path, &samplers, node_count, limits)?;
+    Ok(GltfAnimation { name, channels })
+}
+
+fn parse_animation_samplers(
+    object: &[(String, Json)],
+    path: &str,
+    context: &GltfContext<'_>,
+    limits: &GltfLimits,
+) -> Result<Vec<ParsedAnimationSampler>, GltfError> {
+    let samplers_value = json_required(object, "samplers", path)?;
+    let sampler_entries = samplers_value
+        .as_array()
+        .ok_or_else(|| GltfError::InvalidAnimation(format!("{path}.samplers: ожидается массив")))?;
+    ensure_count(
+        sampler_entries.len(),
+        limits.max_animation_samplers,
+        "animation samplers",
+    )?;
+    if sampler_entries.is_empty() {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{path}.samplers: список не может быть пустым"
+        )));
+    }
+    let mut samplers = try_vec_capacity(sampler_entries.len(), "animation samplers")?;
+    for (sampler_index, entry) in sampler_entries.iter().enumerate() {
+        samplers.push(parse_animation_sampler(
+            entry,
+            path,
+            sampler_index,
+            context,
+            limits,
+        )?);
+    }
+    Ok(samplers)
+}
+
+fn parse_animation_sampler(
+    entry: &Json,
+    animation_path: &str,
+    sampler_index: usize,
+    context: &GltfContext<'_>,
+    limits: &GltfLimits,
+) -> Result<ParsedAnimationSampler, GltfError> {
+    let sampler_path = format!("{animation_path}.samplers[{sampler_index}]");
+    let sampler_object = json_object(entry, &sampler_path)?;
+    let interpolation = match json_field(sampler_object, "interpolation") {
+        None => GltfInterpolation::Linear,
+        Some(value) => parse_animation_interpolation(
+            json_string(value, &format!("{sampler_path}.interpolation"))?,
+            limits,
+        )?,
+    };
+    let input_index = accessor_ref(
+        json_required(sampler_object, "input", &sampler_path)?,
+        &format!("{sampler_path}.input"),
+        context.accessors.len(),
+    )?;
+    let input_accessor = context.accessor(input_index)?;
+    if input_accessor.shape != AccessorShape::Scalar
+        || input_accessor.component != ComponentKind::Float
+        || input_accessor.normalized
+    {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{sampler_path}.input: требуется SCALAR FLOAT без normalized"
+        )));
+    }
+    let times = context.read_floats(input_index, AccessorShape::Scalar)?;
+    ensure_count(
+        times.len(),
+        limits.max_animation_keyframes,
+        "animation keyframes",
+    )?;
+    validate_animation_times(&times, &format!("{sampler_path}.input"))?;
+    let output_index = accessor_ref(
+        json_required(sampler_object, "output", &sampler_path)?,
+        &format!("{sampler_path}.output"),
+        context.accessors.len(),
+    )?;
+    let output_accessor = context.accessor(output_index)?;
+    if output_accessor.normalized
+        || output_accessor.component != ComponentKind::Float
+        || !matches!(
+            output_accessor.shape,
+            AccessorShape::Vec3 | AccessorShape::Vec4
+        )
+    {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{sampler_path}.output: требуется VEC3 или VEC4 FLOAT без normalized"
+        )));
+    }
+    let expected_count = times
+        .len()
+        .checked_mul(interpolation.count_multiplier())
+        .ok_or_else(|| GltfError::TooLarge(format!("{sampler_path}: переполнение числа ключей")))?;
+    if output_accessor.count != expected_count {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{sampler_path}.output: count {} не равен times*{} ({expected_count})",
+            output_accessor.count,
+            interpolation.count_multiplier()
+        )));
+    }
+    let value_count = expected_count
+        .checked_mul(output_accessor.shape.components())
+        .ok_or_else(|| {
+            GltfError::TooLarge(format!("{sampler_path}: переполнение числа значений"))
+        })?;
+    ensure_count(value_count, limits.max_animation_values, "animation values")?;
+    let values = context.read_floats(output_index, output_accessor.shape)?;
+    if values.len() != value_count {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{sampler_path}.output: получено {} значений вместо {value_count}",
+            values.len()
+        )));
+    }
+    Ok(ParsedAnimationSampler {
+        interpolation,
+        shape: output_accessor.shape,
+        times,
+        values,
+    })
+}
+
+fn parse_animation_channels(
+    object: &[(String, Json)],
+    path: &str,
+    samplers: &[ParsedAnimationSampler],
+    node_count: usize,
+    limits: &GltfLimits,
+) -> Result<Vec<GltfAnimationChannel>, GltfError> {
+    let channels_value = json_required(object, "channels", path)?;
+    let channel_entries = channels_value
+        .as_array()
+        .ok_or_else(|| GltfError::InvalidAnimation(format!("{path}.channels: ожидается массив")))?;
+    ensure_count(
+        channel_entries.len(),
+        limits.max_animation_channels,
+        "animation channels",
+    )?;
+    if channel_entries.is_empty() {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{path}.channels: список не может быть пустым"
+        )));
+    }
+    let mut channels = try_vec_capacity(channel_entries.len(), "animation channels")?;
+    let mut channel_keys = try_vec_capacity(channel_entries.len(), "animation channel keys")?;
+    for (channel_index, entry) in channel_entries.iter().enumerate() {
+        let channel = parse_animation_channel(entry, path, channel_index, samplers, node_count)?;
+        channel_keys.push((channel.target_node, channel.path.key_code()));
+        channels.push(channel);
+    }
+    channel_keys.sort_unstable();
+    for pair in channel_keys.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(GltfError::InvalidAnimation(format!(
+                "{path}: повторяющийся канал node={} пути",
+                pair[0].0
+            )));
+        }
+    }
+    Ok(channels)
+}
+
+fn parse_animation_channel(
+    entry: &Json,
+    animation_path: &str,
+    channel_index: usize,
+    samplers: &[ParsedAnimationSampler],
+    node_count: usize,
+) -> Result<GltfAnimationChannel, GltfError> {
+    let channel_path = format!("{animation_path}.channels[{channel_index}]");
+    let channel_object = json_object(entry, &channel_path)?;
+    let sampler_raw = json_u64(
+        json_required(channel_object, "sampler", &channel_path)?,
+        &format!("{channel_path}.sampler"),
+    )?;
+    let sampler_index = usize::try_from(sampler_raw).map_err(|_| {
+        GltfError::InvalidAnimation(format!("{channel_path}.sampler вне диапазона"))
+    })?;
+    let sampler = samplers.get(sampler_index).ok_or_else(|| {
+        GltfError::InvalidAnimation(format!(
+            "{channel_path}.sampler {sampler_index} вне диапазона {}",
+            samplers.len()
+        ))
+    })?;
+    let target_path = format!("{channel_path}.target");
+    let target_object = json_object(
+        json_required(channel_object, "target", &channel_path)?,
+        &target_path,
+    )?;
+    let node_raw = json_u64(
+        json_required(target_object, "node", &target_path)?,
+        &format!("{target_path}.node"),
+    )?;
+    let target_node = usize::try_from(node_raw)
+        .map_err(|_| GltfError::InvalidAnimation(format!("{target_path}.node вне диапазона")))?;
+    if target_node >= node_count {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{target_path}.node {target_node} вне диапазона узлов {node_count}"
+        )));
+    }
+    let path_name = json_string(
+        json_required(target_object, "path", &target_path)?,
+        &format!("{target_path}.path"),
+    )?;
+    let animation_path = match path_name {
+        "translation" => GltfAnimationPath::Translation,
+        "rotation" => GltfAnimationPath::Rotation,
+        "scale" => GltfAnimationPath::Scale,
+        other => {
+            return Err(GltfError::InvalidAnimation(format!(
+                "{target_path}.path {other:?} не поддерживается"
+            )));
+        }
+    };
+    if sampler.shape != animation_path.shape() {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{channel_path}: форма output {:?} не соответствует пути {:?}",
+            sampler.shape, animation_path
+        )));
+    }
+    let mut times = try_vec_capacity(sampler.times.len(), "animation channel times")?;
+    times.extend_from_slice(&sampler.times);
+    let mut values = try_vec_capacity(sampler.values.len(), "animation channel values")?;
+    values.extend_from_slice(&sampler.values);
+    Ok(GltfAnimationChannel {
+        target_node,
+        path: animation_path,
+        interpolation: sampler.interpolation,
+        times,
+        values,
+    })
+}
+
+fn identity_matrix4() -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn validate_matrix4_finite(matrix: &[[f32; 4]; 4]) -> Result<(), GltfError> {
+    for (row_index, row) in matrix.iter().enumerate() {
+        for (column_index, value) in row.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(GltfError::NonFinite(format!(
+                    "матрица [{row_index}][{column_index}] содержит NaN/Inf"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn trs_to_matrix(
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+) -> Result<[[f32; 4]; 4], GltfError> {
+    let magnitude_squared = rotation
+        .iter()
+        .map(|component| f64::from(*component) * f64::from(*component))
+        .sum::<f64>();
+    if !magnitude_squared.is_finite() {
+        return Err(GltfError::NonFinite(
+            "кватернион трансформа содержит NaN/Inf".into(),
+        ));
+    }
+    let length = magnitude_squared.sqrt();
+    if length <= 1.0e-6 {
+        return Err(GltfError::InvalidGltf(
+            "кватернион трансформа вырожден".into(),
+        ));
+    }
+    let x = f64::from(rotation[0]) / length;
+    let y = f64::from(rotation[1]) / length;
+    let z = f64::from(rotation[2]) / length;
+    let w = f64::from(rotation[3]) / length;
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    let rotation_rows = [
+        [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+        [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+        [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+    ];
+    let mut matrix = [[0.0f32; 4]; 4];
+    let checked = |value: f64| -> Result<f32, GltfError> {
+        if !value.is_finite() {
+            return Err(GltfError::NonFinite(
+                "трансформ узла содержит NaN/Inf".into(),
+            ));
+        }
+        let converted = value as f32;
+        if !converted.is_finite() {
+            return Err(GltfError::NonFinite(
+                "трансформ узла переполняет f32".into(),
+            ));
+        }
+        Ok(converted)
+    };
+    for row in 0..3 {
+        for column in 0..3 {
+            matrix[row][column] = checked(rotation_rows[row][column] * f64::from(scale[column]))?;
+        }
+        matrix[row][3] = checked(f64::from(translation[row]))?;
+    }
+    matrix[3] = [0.0, 0.0, 0.0, 1.0];
+    Ok(matrix)
+}
+
+fn multiply_matrix4(
+    left: &[[f32; 4]; 4],
+    right: &[[f32; 4]; 4],
+) -> Result<[[f32; 4]; 4], GltfError> {
+    let mut product = [[0.0f32; 4]; 4];
+    for row in 0..4 {
+        for column in 0..4 {
+            let mut sum = 0.0f64;
+            for inner in 0..4 {
+                let left_value = left
+                    .get(row)
+                    .and_then(|values| values.get(inner))
+                    .copied()
+                    .ok_or_else(|| GltfError::InvalidGltf("матрица узла усечена".into()))?;
+                let right_value = right
+                    .get(inner)
+                    .and_then(|values| values.get(column))
+                    .copied()
+                    .ok_or_else(|| GltfError::InvalidGltf("матрица узла усечена".into()))?;
+                if !left_value.is_finite() || !right_value.is_finite() {
+                    return Err(GltfError::NonFinite(
+                        "мировая матрица узла содержит NaN/Inf".into(),
+                    ));
+                }
+                sum += f64::from(left_value) * f64::from(right_value);
+            }
+            if !sum.is_finite() {
+                return Err(GltfError::NonFinite(
+                    "мировая матрица узла содержит NaN/Inf".into(),
+                ));
+            }
+            let converted = sum as f32;
+            if !converted.is_finite() {
+                return Err(GltfError::NonFinite(
+                    "мировая матрица узла переполняет f32".into(),
+                ));
+            }
+            product[row][column] = converted;
+        }
+    }
+    Ok(product)
+}
+
+fn validate_asset_node_hierarchy(nodes: &[GltfNode]) -> Result<(), GltfError> {
+    let len = nodes.len();
+    let mut seen_parents = try_vec_capacity(len, "node parent map")?;
+    seen_parents.resize(len, false);
+    for (parent, node) in nodes.iter().enumerate() {
+        for (position, &child) in node.children.iter().enumerate() {
+            if child >= len {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{parent}].children[{position}] {child} вне диапазона узлов {len}"
+                )));
+            }
+            if child == parent {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{parent}]: узел не может быть собственным потомком"
+                )));
+            }
+            let slot = seen_parents.get_mut(child).ok_or_else(|| {
+                GltfError::InvalidGltf(format!(
+                    "nodes[{parent}].children[{position}] вне диапазона"
+                ))
+            })?;
+            if *slot {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{child}]: узел имеет несколько родителей или повторяется в children"
+                )));
+            }
+            *slot = true;
+            let child_node = nodes
+                .get(child)
+                .ok_or_else(|| GltfError::InvalidGltf(format!("nodes[{child}] недоступен")))?;
+            if child_node.parent != Some(parent) {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{child}].parent не соответствует children узла {parent}"
+                )));
+            }
+        }
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        if let Some(parent) = node.parent {
+            let parent_node = nodes.get(parent).ok_or_else(|| {
+                GltfError::InvalidGltf(format!(
+                    "nodes[{index}].parent {parent} вне диапазона узлов {len}"
+                ))
+            })?;
+            if !parent_node.children.contains(&index) {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{index}].parent {parent} не содержит узел в children"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl GltfAsset {
+    /// Compute row-major world matrices (`matrix[row][column]`) for all nodes.
+    ///
+    /// Nodes are traversed in deterministic DFS parent-before-child order
+    /// (roots in ascending node index, children in declared order); the returned
+    /// vector is indexed by node index. Matrices are multiplied in `f64` with
+    /// checked `f32` conversion. Returns [`GltfError::InvalidGltf`] when the
+    /// hierarchy is inconsistent (out-of-range indices, duplicate parents,
+    /// parent/children mismatch, cycles) and [`GltfError::NonFinite`] when a
+    /// transform or product is non-finite or overflows `f32`.
+    pub fn node_world_transforms(&self) -> Result<Vec<[[f32; 4]; 4]>, GltfError> {
+        validate_asset_node_hierarchy(&self.nodes)?;
+        let len = self.nodes.len();
+        let mut world = try_vec_capacity(len, "node world matrices")?;
+        world.resize(len, identity_matrix4());
+        let mut computed = try_vec_capacity(len, "node computed flags")?;
+        computed.resize(len, false);
+        let mut stack = try_vec_capacity(len, "node traversal stack")?;
+        for index in (0..len).rev() {
+            if matches!(self.nodes.get(index), Some(node) if node.parent.is_none()) {
+                stack.push(index);
+            }
+        }
+        let mut computed_count = 0usize;
+        while let Some(index) = stack.pop() {
+            if computed.get(index).copied().unwrap_or(true) {
+                return Err(GltfError::InvalidGltf(format!(
+                    "nodes[{index}]: цикл или повторное посещение"
+                )));
+            }
+            let node = self
+                .nodes
+                .get(index)
+                .ok_or_else(|| GltfError::InvalidGltf(format!("nodes[{index}] недоступен")))?;
+            let local = node.local_matrix()?;
+            let world_matrix = match node.parent {
+                None => local,
+                Some(parent) => {
+                    if !computed.get(parent).copied().unwrap_or(false) {
+                        return Err(GltfError::InvalidGltf(format!(
+                            "nodes[{index}]: родитель {parent} не вычислен до потомка"
+                        )));
+                    }
+                    let parent_world = world.get(parent).ok_or_else(|| {
+                        GltfError::InvalidGltf(format!("nodes[{parent}] недоступен"))
+                    })?;
+                    multiply_matrix4(parent_world, &local)?
+                }
+            };
+            let slot = world
+                .get_mut(index)
+                .ok_or_else(|| GltfError::InvalidGltf(format!("nodes[{index}] недоступен")))?;
+            *slot = world_matrix;
+            let flag = computed
+                .get_mut(index)
+                .ok_or_else(|| GltfError::InvalidGltf(format!("nodes[{index}] недоступен")))?;
+            *flag = true;
+            computed_count += 1;
+            for child in node.children.iter().rev() {
+                stack.push(*child);
+            }
+        }
+        if computed_count != len {
+            return Err(GltfError::InvalidGltf(
+                "иерархия nodes содержит цикл".into(),
+            ));
+        }
+        Ok(world)
+    }
+}
+
+fn validate_channel_for_clip(
+    channel: &GltfAnimationChannel,
+    index: usize,
+) -> Result<(), GltfError> {
+    let path = format!("channels[{index}]");
+    validate_animation_times(&channel.times, &path)?;
+    if channel.interpolation == GltfInterpolation::CubicSpline {
+        return Err(GltfError::UnsupportedAnimation(format!(
+            "{path}: CUBICSPLINE не поддерживается при конвертации в AnimationClip"
+        )));
+    }
+    if channel.path == GltfAnimationPath::Scale {
+        return Err(GltfError::UnsupportedAnimation(format!(
+            "{path}: scale не поддерживается при конвертации в AnimationClip"
+        )));
+    }
+    let expected = channel
+        .times
+        .len()
+        .checked_mul(channel.path.components())
+        .ok_or_else(|| GltfError::TooLarge(format!("{path}: переполнение числа значений")))?;
+    if channel.values.len() != expected {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{path}: число значений {} не соответствует ожидаемому {expected}",
+            channel.values.len()
+        )));
+    }
+    for (value_index, &value) in channel.values.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(GltfError::NonFinite(format!(
+                "{path}.values[{value_index}]: NaN/Inf"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn find_channel_segment(
+    channel: &GltfAnimationChannel,
+    time: f32,
+    path: &str,
+) -> Result<(usize, Option<(usize, f64)>), GltfError> {
+    let times = &channel.times;
+    let len = times.len();
+    let first = *times
+        .first()
+        .ok_or_else(|| GltfError::InvalidAnimation(format!("{path}: пустые времена")))?;
+    let last = *times
+        .last()
+        .ok_or_else(|| GltfError::InvalidAnimation(format!("{path}: пустые времена")))?;
+    if time <= first {
+        return Ok((0, None));
+    }
+    if time >= last {
+        return Ok((len - 1, None));
+    }
+    let mut low = 0usize;
+    let mut high = len - 1;
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        let middle_time = *times.get(middle).ok_or_else(|| {
+            GltfError::InvalidAnimation(format!("{path}: время ключа недоступно"))
+        })?;
+        if middle_time <= time {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let low_time = *times
+        .get(low)
+        .ok_or_else(|| GltfError::InvalidAnimation(format!("{path}: время ключа недоступно")))?;
+    if time == low_time {
+        return Ok((low, None));
+    }
+    let high_time = *times
+        .get(high)
+        .ok_or_else(|| GltfError::InvalidAnimation(format!("{path}: время ключа недоступно")))?;
+    let span = f64::from(high_time) - f64::from(low_time);
+    if !span.is_finite() || span <= 0.0 {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{path}: некорректный интервал ключей"
+        )));
+    }
+    let fraction = (f64::from(time) - f64::from(low_time)) / span;
+    if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+        return Err(GltfError::InvalidAnimation(format!(
+            "{path}: доля интерполяции вне [0, 1]"
+        )));
+    }
+    Ok((low, Some((high, fraction))))
+}
+
+fn read_translation_key(
+    channel: &GltfAnimationChannel,
+    key_index: usize,
+    path: &str,
+) -> Result<[f32; 3], GltfError> {
+    let base = key_index.checked_mul(3).ok_or_else(|| {
+        GltfError::InvalidAnimation(format!("{path}: переполнение индекса ключа"))
+    })?;
+    let mut output = [0.0f32; 3];
+    for (component, slot) in output.iter_mut().enumerate() {
+        let value_index = base
+            .checked_add(component)
+            .ok_or_else(|| GltfError::InvalidAnimation(format!("{path}: переполнение индекса")))?;
+        *slot = *channel.values.get(value_index).ok_or_else(|| {
+            GltfError::InvalidAnimation(format!("{path}: значение {value_index} отсутствует"))
+        })?;
+    }
+    Ok(output)
+}
+
+fn read_rotation_key(
+    channel: &GltfAnimationChannel,
+    key_index: usize,
+    path: &str,
+) -> Result<Quaternion, GltfError> {
+    let base = key_index.checked_mul(4).ok_or_else(|| {
+        GltfError::InvalidAnimation(format!("{path}: переполнение индекса ключа"))
+    })?;
+    let mut components = [0.0f32; 4];
+    for (component, slot) in components.iter_mut().enumerate() {
+        let value_index = base
+            .checked_add(component)
+            .ok_or_else(|| GltfError::InvalidAnimation(format!("{path}: переполнение индекса")))?;
+        *slot = *channel.values.get(value_index).ok_or_else(|| {
+            GltfError::InvalidAnimation(format!("{path}: значение {value_index} отсутствует"))
+        })?;
+    }
+    Ok(Quaternion {
+        x: components[0],
+        y: components[1],
+        z: components[2],
+        w: components[3],
+    })
+}
+
+fn sample_translation(channel: &GltfAnimationChannel, time: f32) -> Result<[f32; 3], GltfError> {
+    let (left, blend) = find_channel_segment(channel, time, "translation")?;
+    let left_key = read_translation_key(channel, left, "translation")?;
+    match (channel.interpolation, blend) {
+        (GltfInterpolation::Step, _) | (GltfInterpolation::Linear, None) => Ok(left_key),
+        (GltfInterpolation::Linear, Some((right, fraction))) => {
+            let right_key = read_translation_key(channel, right, "translation")?;
+            let mut output = [0.0f32; 3];
+            for (component, slot) in output.iter_mut().enumerate() {
+                let start = f64::from(left_key[component]);
+                let end = f64::from(right_key[component]);
+                let value = start * (1.0 - fraction) + end * fraction;
+                let converted = value as f32;
+                if !converted.is_finite() {
+                    return Err(GltfError::NonFinite(
+                        "интерполяция translation переполняет f32".into(),
+                    ));
+                }
+                *slot = converted;
+            }
+            Ok(output)
+        }
+        (GltfInterpolation::CubicSpline, _) => Err(GltfError::UnsupportedAnimation(
+            "CUBICSPLINE не поддерживается при конвертации translation".into(),
+        )),
+    }
+}
+
+fn motor_from_quaternion(quaternion: Quaternion, path: &str) -> Result<Motor, GltfError> {
+    Motor::from_quaternion(quaternion).map_err(|error| {
+        GltfError::AnimationConversion(format!("{path}: недопустимый кватернион: {error}"))
+    })
+}
+
+fn sample_rotation(channel: &GltfAnimationChannel, time: f32) -> Result<Motor, GltfError> {
+    let (left, blend) = find_channel_segment(channel, time, "rotation")?;
+    let left_quaternion = read_rotation_key(channel, left, "rotation")?;
+    match (channel.interpolation, blend) {
+        (GltfInterpolation::Step, _) | (GltfInterpolation::Linear, None) => {
+            motor_from_quaternion(left_quaternion, "rotation")
+        }
+        (GltfInterpolation::Linear, Some((right, fraction))) => {
+            let right_quaternion = read_rotation_key(channel, right, "rotation")?;
+            let weight = fraction as f32;
+            if !weight.is_finite() {
+                return Err(GltfError::NonFinite(
+                    "вес интерполяции rotation не является конечным".into(),
+                ));
+            }
+            let interpolated =
+                left_quaternion
+                    .slerp(right_quaternion, weight)
+                    .map_err(|error| {
+                        GltfError::AnimationConversion(format!(
+                            "rotation: ошибка интерполяции кватерниона: {error}"
+                        ))
+                    })?;
+            motor_from_quaternion(interpolated, "rotation")
+        }
+        (GltfInterpolation::CubicSpline, _) => Err(GltfError::UnsupportedAnimation(
+            "CUBICSPLINE не поддерживается при конвертации rotation".into(),
+        )),
+    }
+}
+
+fn combine_motor(
+    translation: [f32; 3],
+    rotation: Motor,
+    has_translation: bool,
+    has_rotation: bool,
+) -> Result<Motor, GltfError> {
+    match (has_translation, has_rotation) {
+        (false, false) => Ok(Motor::identity()),
+        (true, false) => Motor::translation(translation[0], translation[1], translation[2])
+            .map_err(|error| GltfError::AnimationConversion(format!("translation: {error}"))),
+        (false, true) => Ok(rotation),
+        (true, true) => {
+            let translation_motor =
+                Motor::translation(translation[0], translation[1], translation[2]).map_err(
+                    |error| GltfError::AnimationConversion(format!("translation: {error}")),
+                )?;
+            translation_motor.compose(&rotation).map_err(|error| {
+                GltfError::AnimationConversion(format!("композиция translation*rotation: {error}"))
+            })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3277,6 +4930,8 @@ impl GltfAsset {
         });
         let mut primitive_ranges = try_vec_capacity(1, "primitive ranges")?;
         primitive_ranges.push(ranges);
+        let mut nodes = try_vec_capacity(1, "nodes")?;
+        nodes.push(GltfNode::default());
         let asset = Self {
             version: GLTF_VERSION_2_0.to_owned(),
             generator: Some("3tone".to_owned()),
@@ -3287,6 +4942,9 @@ impl GltfAsset {
             images: Vec::new(),
             textures: Vec::new(),
             samplers: Vec::new(),
+            nodes,
+            skins: Vec::new(),
+            animations: Vec::new(),
             node_count: 1,
             scene_count: 1,
             default_scene: Some(0),
@@ -3917,6 +5575,16 @@ fn validate_export_tables(asset: &GltfAsset, limits: &GltfLimits) -> Result<(), 
     }
     if let Some(generator) = &asset.generator {
         ensure_string_len(generator, "asset.generator", limits)?;
+    }
+    if !asset.skins.is_empty() {
+        return Err(GltfError::UnsupportedExport(
+            "непустой список skins не экспортируется".into(),
+        ));
+    }
+    if !asset.animations.is_empty() {
+        return Err(GltfError::UnsupportedExport(
+            "непустой список animations не экспортируется".into(),
+        ));
     }
     if asset.meshes.len() != asset.mesh_names.len()
         || asset.meshes.len() != asset.primitive_ranges.len()
@@ -4821,6 +6489,102 @@ mod tests {
         }
     }
 
+    struct TestDoc {
+        buffer: Vec<u8>,
+        views: Vec<String>,
+        accessors: Vec<String>,
+    }
+
+    impl TestDoc {
+        fn new() -> Self {
+            let mut buffer = triangle_buffer();
+            while buffer.len() % 4 != 0 {
+                buffer.push(0);
+            }
+            Self {
+                buffer,
+                views: vec![
+                    r#"{"buffer":0,"byteOffset":0,"byteLength":36}"#.to_owned(),
+                    r#"{"buffer":0,"byteOffset":36,"byteLength":36}"#.to_owned(),
+                    r#"{"buffer":0,"byteOffset":72,"byteLength":24}"#.to_owned(),
+                    r#"{"buffer":0,"byteOffset":96,"byteLength":6}"#.to_owned(),
+                ],
+                accessors: vec![
+                    r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#.to_owned(),
+                    r#"{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}"#.to_owned(),
+                    r#"{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}"#.to_owned(),
+                    r#"{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}"#.to_owned(),
+                ],
+            }
+        }
+
+        fn add_f32_accessor(&mut self, shape: &str, values: &[f32]) -> usize {
+            let components = match shape {
+                "SCALAR" => 1,
+                "VEC2" => 2,
+                "VEC3" => 3,
+                "VEC4" => 4,
+                "MAT4" => 16,
+                other => panic!("unsupported test shape {other}"),
+            };
+            assert_eq!(values.len() % components, 0);
+            while self.buffer.len() % 4 != 0 {
+                self.buffer.push(0);
+            }
+            let offset = self.buffer.len();
+            let mut bytes = Vec::new();
+            push_f32(&mut bytes, values);
+            self.buffer.extend_from_slice(&bytes);
+            let view_index = self.views.len();
+            self.views.push(format!(
+                r#"{{"buffer":0,"byteOffset":{offset},"byteLength":{}}}"#,
+                bytes.len()
+            ));
+            let accessor_index = self.accessors.len();
+            self.accessors.push(format!(
+                r#"{{"bufferView":{view_index},"componentType":5126,"count":{},"type":"{shape}"}}"#,
+                values.len() / components
+            ));
+            accessor_index
+        }
+
+        fn finish(&self, root_extra: &str) -> String {
+            let extra = if root_extra.is_empty() {
+                String::new()
+            } else {
+                format!(",{root_extra}")
+            };
+            format!(
+                r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{},"uri":"{}"}}],"bufferViews":[{}],"accessors":[{}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":3}}]}}]{}}}"#,
+                self.buffer.len(),
+                data_uri(&self.buffer),
+                self.views.join(","),
+                self.accessors.join(","),
+                extra
+            )
+        }
+    }
+
+    fn assert_matrix_approx(actual: [[f32; 4]; 4], expected: [[f32; 4]; 4]) {
+        for row in 0..4 {
+            for column in 0..4 {
+                assert!(
+                    approx(actual[row][column], expected[row][column]),
+                    "matrix [{row}][{column}]: expected {}, got {}",
+                    expected[row][column],
+                    actual[row][column]
+                );
+            }
+        }
+    }
+
+    fn approx_slice(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(approx(*a, *e), "expected {expected:?}, got {actual:?}");
+        }
+    }
+
     struct TempDirGuard {
         path: PathBuf,
     }
@@ -5191,11 +6955,11 @@ mod tests {
         );
         let doc = triangle_doc().replace(
             r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#,
-            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"MAT4"}"#,
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"MAT3"}"#,
         );
         assert_eq!(
             parse_gltf_json(&doc).expect_err("type"),
-            GltfError::UnsupportedAccessorType("MAT4".into())
+            GltfError::UnsupportedAccessorType("MAT3".into())
         );
     }
 
@@ -5953,6 +7717,9 @@ mod tests {
             images: Vec::new(),
             textures: Vec::new(),
             samplers: Vec::new(),
+            nodes: vec![GltfNode::default()],
+            skins: Vec::new(),
+            animations: Vec::new(),
             node_count: 1,
             scene_count: 1,
             default_scene: Some(0),
@@ -5984,6 +7751,9 @@ mod tests {
             images: Vec::new(),
             textures: Vec::new(),
             samplers: Vec::new(),
+            nodes: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
             node_count: 7,
             scene_count: 9,
             default_scene: Some(3),
@@ -6914,5 +8684,871 @@ mod tests {
             export_glb(&first).expect("glb1"),
             export_glb(&second).expect("glb2")
         );
+    }
+
+    #[test]
+    fn imports_node_hierarchy_and_world_transforms() {
+        let doc = TestDoc::new();
+        let text = doc.finish(
+            r#""nodes":[{"name":"root","translation":[1,2,3],"children":[1,2]},{"name":"child","translation":[0,1,0],"rotation":[0,0,0.70710677,0.70710677],"scale":[2,2,2]},{"name":"matrix","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,5,0,0,1],"children":[3]},{"name":"empty"}],"scenes":[{"nodes":[0]}],"scene":0"#,
+        );
+        let asset = parse_gltf_json(&text).expect("nodes");
+        assert_eq!(asset.nodes.len(), 4);
+        assert_eq!(asset.node_count, 4);
+        assert_eq!(asset.nodes[0].name, "root");
+        assert_eq!(asset.nodes[0].parent, None);
+        assert_eq!(asset.nodes[0].children, vec![1, 2]);
+        assert_eq!(asset.nodes[1].parent, Some(0));
+        assert_eq!(asset.nodes[2].parent, Some(0));
+        assert_eq!(asset.nodes[3].parent, Some(2));
+        assert_eq!(asset.nodes[3].transform, None);
+        assert!(matches!(
+            asset.nodes[0].transform,
+            Some(GltfNodeTransform::Trs {
+                translation: [1.0, 2.0, 3.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            })
+        ));
+        assert!(matches!(
+            asset.nodes[2].transform,
+            Some(GltfNodeTransform::Matrix(_))
+        ));
+        let world = asset.node_world_transforms().expect("world");
+        assert_eq!(world.len(), 4);
+        assert_matrix_approx(
+            world[0],
+            [
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 2.0],
+                [0.0, 0.0, 1.0, 3.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        );
+        assert_matrix_approx(
+            world[1],
+            [
+                [0.0, -2.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0, 3.0],
+                [0.0, 0.0, 2.0, 3.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        );
+        assert_matrix_approx(
+            world[2],
+            [
+                [1.0, 0.0, 0.0, 6.0],
+                [0.0, 1.0, 0.0, 2.0],
+                [0.0, 0.0, 1.0, 3.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        );
+        assert_matrix_approx(world[3], world[2]);
+        assert_eq!(world, asset.node_world_transforms().expect("world again"));
+        assert_eq!(
+            parse_gltf_json(&text).expect("parse again"),
+            asset,
+            "node parsing must be deterministic"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_node_hierarchies_and_limits() {
+        let doc = TestDoc::new();
+        let bad_child = doc.finish(r#""nodes":[{"children":[1]}]"#);
+        assert!(matches!(
+            parse_gltf_json(&bad_child).expect_err("child range"),
+            GltfError::InvalidGltf(_)
+        ));
+        let duplicate_parent = doc.finish(r#""nodes":[{"children":[2]},{"children":[2]},{}]"#);
+        assert!(matches!(
+            parse_gltf_json(&duplicate_parent).expect_err("duplicate parent"),
+            GltfError::InvalidGltf(_)
+        ));
+        let cycle = doc.finish(r#""nodes":[{"children":[1]},{"children":[0]}]"#);
+        assert!(matches!(
+            parse_gltf_json(&cycle).expect_err("cycle"),
+            GltfError::InvalidGltf(_)
+        ));
+        let scene_non_root =
+            doc.finish(r#""nodes":[{"children":[1]},{}],"scenes":[{"nodes":[1]}]"#);
+        assert!(matches!(
+            parse_gltf_json(&scene_non_root).expect_err("scene non-root"),
+            GltfError::InvalidGltf(_)
+        ));
+        let duplicate_scene_root = doc.finish(r#""nodes":[{}],"scenes":[{"nodes":[0,0]}]"#);
+        assert!(matches!(
+            parse_gltf_json(&duplicate_scene_root).expect_err("scene duplicate"),
+            GltfError::InvalidGltf(_)
+        ));
+        let chain = doc.finish(r#""nodes":[{"children":[1]},{"children":[2]},{}]"#);
+        let limits = GltfLimits {
+            max_node_depth: 1,
+            ..GltfLimits::default()
+        };
+        assert_eq!(
+            parse_gltf_json_with_limits(&chain, &limits, None).expect_err("depth"),
+            GltfError::LimitExceeded {
+                what: "node depth",
+                value: 2,
+                limit: 1
+            }
+        );
+        let limits = GltfLimits {
+            max_nodes: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&chain, &limits, None).expect_err("node limit"),
+            GltfError::LimitExceeded {
+                what: "nodes",
+                value: 3,
+                limit: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_node_transforms_and_world_failures() {
+        let doc = TestDoc::new();
+        let both = doc.finish(
+            r#""nodes":[{"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"translation":[1,2,3]}]"#,
+        );
+        assert!(matches!(
+            parse_gltf_json(&both).expect_err("matrix and TRS"),
+            GltfError::InvalidGltf(_)
+        ));
+        let non_affine = doc.finish(r#""nodes":[{"matrix":[1,0,0,1,0,1,0,0,0,0,1,0,0,0,0,1]}]"#);
+        assert!(matches!(
+            parse_gltf_json(&non_affine).expect_err("non-affine"),
+            GltfError::InvalidGltf(_)
+        ));
+        let degenerate_rotation = doc.finish(r#""nodes":[{"rotation":[0,0,0,0]}]"#);
+        assert!(matches!(
+            parse_gltf_json(&degenerate_rotation).expect_err("rotation"),
+            GltfError::InvalidGltf(_)
+        ));
+        let overflow = doc.finish(r#""nodes":[{"translation":[1e39,0,0]}]"#);
+        assert!(matches!(
+            parse_gltf_json(&overflow).expect_err("overflow"),
+            GltfError::NonFinite(_)
+        ));
+        let identity_node = parse_gltf_json(&doc.finish(r#""nodes":[{"translation":[1,2,3]}]"#))
+            .expect("manual asset");
+        assert_matrix_approx(
+            identity_node
+                .node_world_transforms()
+                .expect("identity world")[0],
+            [
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 2.0],
+                [0.0, 0.0, 1.0, 3.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        );
+        let mut non_finite_asset = identity_node.clone();
+        if let Some(GltfNodeTransform::Trs { translation, .. }) =
+            &mut non_finite_asset.nodes[0].transform
+        {
+            translation[0] = f32::NAN;
+        }
+        assert!(matches!(
+            non_finite_asset.node_world_transforms(),
+            Err(GltfError::NonFinite(_))
+        ));
+        let mut inconsistent = identity_node;
+        inconsistent.nodes[0].children.push(0);
+        assert!(matches!(
+            inconsistent.node_world_transforms(),
+            Err(GltfError::InvalidGltf(_))
+        ));
+    }
+
+    #[test]
+    fn imports_skins_with_inverse_bind_matrices_and_identities() {
+        let mut doc = TestDoc::new();
+        let mut matrices = Vec::new();
+        matrices.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 20.0, 30.0, 1.0,
+        ]);
+        matrices.extend_from_slice(&[
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+        let ibm = doc.add_f32_accessor("MAT4", &matrices);
+        let text = doc.finish(&format!(
+            r#""nodes":[{{"name":"root"}},{{"name":"joint"}}],"skins":[{{"name":"Skin","joints":[0,1],"skeleton":0,"inverseBindMatrices":{ibm}}},{{"joints":[1]}}]"#
+        ));
+        let asset = parse_gltf_json(&text).expect("skins");
+        assert_eq!(asset.skins.len(), 2);
+        let skin = &asset.skins[0];
+        assert_eq!(skin.name, "Skin");
+        assert_eq!(skin.joints, vec![0, 1]);
+        assert_eq!(skin.skeleton, Some(0));
+        assert_eq!(
+            skin.joint_names(&asset).expect("joint names"),
+            vec!["root", "joint"]
+        );
+        assert_eq!(skin.inverse_bind_matrices.len(), 2);
+        assert_matrix_approx(
+            skin.inverse_bind_matrices[0],
+            [
+                [1.0, 0.0, 0.0, 10.0],
+                [0.0, 1.0, 0.0, 20.0],
+                [0.0, 0.0, 1.0, 30.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        );
+        assert_matrix_approx(skin.inverse_bind_matrices[1], identity_matrix4());
+        assert_eq!(
+            asset.skins[1].inverse_bind_matrices,
+            vec![identity_matrix4()]
+        );
+        assert_eq!(parse_gltf_json(&text).expect("again"), asset);
+    }
+
+    #[test]
+    fn rejects_invalid_skins_and_enforces_limits() {
+        let mut doc = TestDoc::new();
+        let identities = doc.add_f32_accessor("MAT4", &[0.0; 16]);
+        let vec3 = doc.add_f32_accessor("VEC3", &[0.0; 3]);
+        let nan_matrix = doc.add_f32_accessor("MAT4", &[f32::NAN; 16]);
+        let nodes = r#""nodes":[{"name":"a"},{"name":"b"}]"#;
+        let cases = [
+            (
+                doc.finish(&format!(r#"{nodes},"skins":[{{"joints":[2]}}]"#)),
+                "joint range",
+            ),
+            (
+                doc.finish(&format!(r#"{nodes},"skins":[{{"joints":[]}}]"#)),
+                "empty joints",
+            ),
+            (
+                doc.finish(&format!(r#"{nodes},"skins":[{{"joints":[0,0]}}]"#)),
+                "duplicate joints",
+            ),
+            (
+                doc.finish(&format!(r#"{nodes},"skins":[{{}}]"#)),
+                "missing joints",
+            ),
+            (
+                doc.finish(&format!(
+                    r#"{nodes},"skins":[{{"joints":[0],"skeleton":2}}]"#
+                )),
+                "skeleton range",
+            ),
+            (
+                doc.finish(&format!(
+                    r#"{nodes},"skins":[{{"joints":[0,1],"inverseBindMatrices":{identities}}}]"#
+                )),
+                "ibm count",
+            ),
+            (
+                doc.finish(&format!(
+                    r#"{nodes},"skins":[{{"joints":[0],"inverseBindMatrices":{vec3}}}]"#
+                )),
+                "ibm shape",
+            ),
+        ];
+        for (text, label) in cases {
+            let error = parse_gltf_json(&text).expect_err(label);
+            assert!(
+                matches!(error, GltfError::InvalidSkin(_)),
+                "{label}: unexpected {error:?}"
+            );
+        }
+        let nan_text = doc.finish(&format!(
+            r#"{nodes},"skins":[{{"joints":[0],"inverseBindMatrices":{nan_matrix}}}]"#
+        ));
+        assert!(matches!(
+            parse_gltf_json(&nan_text).expect_err("non-finite ibm"),
+            GltfError::NonFinite(_)
+        ));
+        let two_joints = doc.finish(&format!(r#"{nodes},"skins":[{{"joints":[0,1]}}]"#));
+        let limits = GltfLimits {
+            max_skin_joints: 1,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&two_joints, &limits, None).expect_err("skin joints"),
+            GltfError::LimitExceeded {
+                what: "skin joints",
+                value: 2,
+                limit: 1
+            }
+        ));
+        let limits = GltfLimits {
+            max_skins: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&two_joints, &limits, None).expect_err("skins limit"),
+            GltfError::LimitExceeded {
+                what: "skins",
+                value: 1,
+                limit: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn imports_animation_channels_and_interpolation_modes() {
+        let mut doc = TestDoc::new();
+        let times = doc.add_f32_accessor("SCALAR", &[0.0, 1.0]);
+        let translation = doc.add_f32_accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        let rotation = doc.add_f32_accessor(
+            "VEC4",
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.707_106_77, 0.707_106_77],
+        );
+        let scale = doc.add_f32_accessor("VEC3", &[1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+        let cubic_times = doc.add_f32_accessor("SCALAR", &[0.0, 2.0]);
+        let cubic_rotation = doc.add_f32_accessor("VEC4", &[0.0; 2 * 3 * 4]);
+        let text = doc.finish(&format!(
+            r#""nodes":[{{"name":"a"}},{{"name":"b"}}],"animations":[{{"name":"Walk","samplers":[{{"input":{times},"output":{translation}}},{{"input":{times},"output":{rotation}}},{{"input":{times},"output":{scale},"interpolation":"STEP"}},{{"input":{cubic_times},"output":{cubic_rotation},"interpolation":"CUBICSPLINE"}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"translation"}}}},{{"sampler":1,"target":{{"node":0,"path":"rotation"}}}},{{"sampler":2,"target":{{"node":1,"path":"scale"}}}},{{"sampler":3,"target":{{"node":1,"path":"rotation"}}}}]}}]"#
+        ));
+        let asset = parse_gltf_json(&text).expect("animations");
+        assert_eq!(asset.animations.len(), 1);
+        let animation = &asset.animations[0];
+        assert_eq!(animation.name, "Walk");
+        assert_eq!(animation.channels.len(), 4);
+        let channel = &animation.channels[0];
+        assert_eq!(channel.target_node, 0);
+        assert_eq!(channel.path, GltfAnimationPath::Translation);
+        assert_eq!(channel.interpolation, GltfInterpolation::Linear);
+        assert_eq!(channel.times, vec![0.0, 1.0]);
+        approx_slice(&channel.values, &[0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        let channel = &animation.channels[1];
+        assert_eq!(channel.path, GltfAnimationPath::Rotation);
+        assert_eq!(channel.interpolation, GltfInterpolation::Linear);
+        assert_eq!(channel.values.len(), 8);
+        let channel = &animation.channels[2];
+        assert_eq!(channel.target_node, 1);
+        assert_eq!(channel.path, GltfAnimationPath::Scale);
+        assert_eq!(channel.interpolation, GltfInterpolation::Step);
+        let channel = &animation.channels[3];
+        assert_eq!(channel.path, GltfAnimationPath::Rotation);
+        assert_eq!(channel.interpolation, GltfInterpolation::CubicSpline);
+        assert_eq!(channel.times, vec![0.0, 2.0]);
+        assert_eq!(channel.values.len(), 24);
+        assert_eq!(parse_gltf_json(&text).expect("again"), asset);
+    }
+
+    fn test_sampler_json(input: usize, output: usize) -> String {
+        format!(r#"{{"input":{input},"output":{output}}}"#)
+    }
+
+    fn test_channel_json(sampler_index: usize, node: usize, path: &str) -> String {
+        format!(r#"{{"sampler":{sampler_index},"target":{{"node":{node},"path":"{path}"}}}}"#)
+    }
+
+    fn test_animation_doc(samplers: &str, channels: &str) -> String {
+        format!(
+            r#""nodes":[{{"name":"n"}}],"animations":[{{"samplers":[{samplers}],"channels":[{channels}]}}]"#
+        )
+    }
+
+    #[test]
+    fn rejects_invalid_animation_samplers() {
+        let mut doc = TestDoc::new();
+        let times = doc.add_f32_accessor("SCALAR", &[0.0, 1.0]);
+        let equal_times = doc.add_f32_accessor("SCALAR", &[0.0, 0.0]);
+        let negative_times = doc.add_f32_accessor("SCALAR", &[-1.0, 0.0]);
+        let nan_times = doc.add_f32_accessor("SCALAR", &[f32::NAN, 1.0]);
+        let vec3 = doc.add_f32_accessor("VEC3", &[0.0; 6]);
+        let vec3_short = doc.add_f32_accessor("VEC3", &[0.0; 3]);
+        let valid_channel = test_channel_json(0, 0, "translation");
+        let unknown = format!(r#"{{"input":{times},"output":{vec3},"interpolation":"QUADRATIC"}}"#);
+        assert_eq!(
+            parse_gltf_json(&doc.finish(&test_animation_doc(&unknown, &valid_channel)))
+                .expect_err("interpolation"),
+            GltfError::UnsupportedAnimationInterpolation("QUADRATIC".into())
+        );
+        let bad_cases = [
+            (
+                test_sampler_json(vec3, vec3),
+                GltfError::InvalidAnimation(String::new()),
+            ),
+            (
+                test_sampler_json(equal_times, vec3),
+                GltfError::InvalidAnimation(String::new()),
+            ),
+        ];
+        for (sampler, expected) in bad_cases {
+            let error = parse_gltf_json(&doc.finish(&test_animation_doc(&sampler, &valid_channel)))
+                .expect_err("bad input");
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected)
+            );
+        }
+        let negative = test_sampler_json(negative_times, vec3);
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(&test_animation_doc(&negative, &valid_channel)))
+                .expect_err("negative times"),
+            GltfError::InvalidAnimation(_)
+        ));
+        let nan_input = test_sampler_json(nan_times, vec3);
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(&test_animation_doc(&nan_input, &valid_channel)))
+                .expect_err("nan times"),
+            GltfError::NonFinite(_)
+        ));
+        let short_output = test_sampler_json(times, vec3_short);
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(&test_animation_doc(&short_output, &valid_channel)))
+                .expect_err("output count"),
+            GltfError::InvalidAnimation(_)
+        ));
+        let wrong_shape_sampler = test_sampler_json(times, vec3);
+        let rotation_channel = test_channel_json(0, 0, "rotation");
+        assert!(matches!(
+            parse_gltf_json(
+                &doc.finish(&test_animation_doc(&wrong_shape_sampler, &rotation_channel))
+            )
+            .expect_err("shape mismatch"),
+            GltfError::InvalidAnimation(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_animation_channels_and_enforces_limits() {
+        let mut doc = TestDoc::new();
+        let times = doc.add_f32_accessor("SCALAR", &[0.0, 1.0]);
+        let vec3 = doc.add_f32_accessor("VEC3", &[0.0; 6]);
+        let valid_sampler = test_sampler_json(times, vec3);
+        let valid_channel = test_channel_json(0, 0, "translation");
+        let bad_sampler_index = test_channel_json(5, 0, "translation");
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(&test_animation_doc(&valid_sampler, &bad_sampler_index)))
+                .expect_err("sampler index"),
+            GltfError::InvalidAnimation(_)
+        ));
+        let bad_node = test_channel_json(0, 3, "translation");
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(&test_animation_doc(&valid_sampler, &bad_node)))
+                .expect_err("node index"),
+            GltfError::InvalidAnimation(_)
+        ));
+        let bad_path = test_channel_json(0, 0, "weights");
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(&test_animation_doc(&valid_sampler, &bad_path)))
+                .expect_err("path"),
+            GltfError::InvalidAnimation(_)
+        ));
+        let duplicate_channels = format!("{valid_channel},{valid_channel}");
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(&test_animation_doc(&valid_sampler, &duplicate_channels)))
+                .expect_err("duplicate channel"),
+            GltfError::InvalidAnimation(_)
+        ));
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(&test_animation_doc(&valid_sampler, "")))
+                .expect_err("empty channels"),
+            GltfError::InvalidAnimation(_)
+        ));
+        assert!(matches!(
+            parse_gltf_json(&doc.finish(&test_animation_doc("", &valid_channel)))
+                .expect_err("empty samplers"),
+            GltfError::InvalidAnimation(_)
+        ));
+        let valid_doc = doc.finish(&test_animation_doc(&valid_sampler, &valid_channel));
+        let limits = GltfLimits {
+            max_animations: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&valid_doc, &limits, None).expect_err("animations limit"),
+            GltfError::LimitExceeded {
+                what: "animations",
+                value: 1,
+                limit: 0
+            }
+        ));
+        let limits = GltfLimits {
+            max_animation_samplers: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&valid_doc, &limits, None).expect_err("samplers limit"),
+            GltfError::LimitExceeded {
+                what: "animation samplers",
+                value: 1,
+                limit: 0
+            }
+        ));
+        let limits = GltfLimits {
+            max_animation_channels: 0,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&valid_doc, &limits, None).expect_err("channels limit"),
+            GltfError::LimitExceeded {
+                what: "animation channels",
+                value: 1,
+                limit: 0
+            }
+        ));
+        let limits = GltfLimits {
+            max_animation_keyframes: 1,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&valid_doc, &limits, None).expect_err("keyframes limit"),
+            GltfError::LimitExceeded {
+                what: "animation keyframes",
+                value: 2,
+                limit: 1
+            }
+        ));
+        let limits = GltfLimits {
+            max_animation_values: 5,
+            ..GltfLimits::default()
+        };
+        assert!(matches!(
+            parse_gltf_json_with_limits(&valid_doc, &limits, None).expect_err("values limit"),
+            GltfError::LimitExceeded {
+                what: "animation values",
+                value: 6,
+                limit: 5
+            }
+        ));
+    }
+
+    fn test_skeleton() -> SkeletonAsset {
+        use crate::skeleton::{JointLimits, RestJoint};
+        SkeletonAsset::from_rest_pose(vec![
+            RestJoint {
+                name: "root".into(),
+                parent: None,
+                rest_local: Motor::identity(),
+                deform: true,
+                socket: false,
+                limits: JointLimits::default(),
+            },
+            RestJoint {
+                name: "child".into(),
+                parent: Some(0),
+                rest_local: Motor::identity(),
+                deform: true,
+                socket: false,
+                limits: JointLimits::default(),
+            },
+        ])
+        .expect("skeleton")
+    }
+
+    #[test]
+    fn to_clip_converts_translation_rotation_and_step_tracks() {
+        let mut doc = TestDoc::new();
+        let translation_times = doc.add_f32_accessor("SCALAR", &[0.0, 1.0]);
+        let translation_values = doc.add_f32_accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        let rotation_times = doc.add_f32_accessor("SCALAR", &[0.0, 2.0]);
+        let rotation_values = doc.add_f32_accessor(
+            "VEC4",
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.707_106_77, 0.707_106_77],
+        );
+        let step_values = doc.add_f32_accessor("VEC3", &[0.0, 0.0, 0.0, 4.0, 5.0, 6.0]);
+        let text = doc.finish(&format!(
+            r#""nodes":[{{"name":"root"}},{{"name":"child"}}],"animations":[{{"name":"Move","samplers":[{{"input":{translation_times},"output":{translation_values}}},{{"input":{rotation_times},"output":{rotation_values}}},{{"input":{translation_times},"output":{step_values},"interpolation":"STEP"}}],"channels":[{{"sampler":0,"target":{{"node":0,"path":"translation"}}}},{{"sampler":1,"target":{{"node":0,"path":"rotation"}}}},{{"sampler":2,"target":{{"node":1,"path":"translation"}}}}]}}]"#
+        ));
+        let asset = parse_gltf_json(&text).expect("animation asset");
+        let skeleton = test_skeleton();
+        let mapping = [Some(0), Some(1)];
+        let clip = asset.animations[0]
+            .to_clip("MoveClip", &mapping, Some(&skeleton))
+            .expect("clip");
+        assert_eq!(clip.name(), "MoveClip");
+        assert!(approx(clip.duration() as f32, 2.0));
+        assert_eq!(clip.tracks().len(), 2);
+        let (joint, keys) = match &clip.tracks()[0] {
+            Track::Motor { joint, keys } => (*joint, keys),
+            Track::Scalar { .. } => panic!("expected motor track, got scalar"),
+        };
+        assert_eq!(joint, 0);
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0].time, 0.0);
+        assert_eq!(keys[1].time, 1.0);
+        assert_eq!(keys[2].time, 2.0);
+        for key in keys {
+            assert_eq!(key.interpolation, Interpolation::Slerp);
+        }
+        assert_vec3_approx(keys[0].value.apply_point([0.0; 3]).expect("p0"), [0.0; 3]);
+        let quaternion = keys[0].value.to_quaternion().expect("q0");
+        assert!(approx(quaternion.w, 1.0));
+        assert_vec3_approx(
+            keys[1].value.apply_point([0.0; 3]).expect("p1"),
+            [1.0, 2.0, 3.0],
+        );
+        let quaternion = keys[1].value.to_quaternion().expect("q1");
+        assert!(approx(quaternion.z, 0.382_683_43));
+        assert!(approx(quaternion.w, 0.923_879_5));
+        assert_vec3_approx(
+            keys[2].value.apply_point([0.0; 3]).expect("p2"),
+            [1.0, 2.0, 3.0],
+        );
+        let quaternion = keys[2].value.to_quaternion().expect("q2");
+        assert!(approx(quaternion.z, 0.707_106_77));
+        assert!(approx(quaternion.w, 0.707_106_77));
+        let (joint, keys) = match &clip.tracks()[1] {
+            Track::Motor { joint, keys } => (*joint, keys),
+            Track::Scalar { .. } => panic!("expected motor track, got scalar"),
+        };
+        assert_eq!(joint, 1);
+        assert_eq!(keys.len(), 2);
+        for key in keys {
+            assert_eq!(key.interpolation, Interpolation::Step);
+        }
+        assert_vec3_approx(keys[0].value.apply_point([0.0; 3]).expect("p0"), [0.0; 3]);
+        assert_vec3_approx(
+            keys[1].value.apply_point([0.0; 3]).expect("p1"),
+            [4.0, 5.0, 6.0],
+        );
+        assert_eq!(
+            clip,
+            asset.animations[0]
+                .to_clip("MoveClip", &mapping, Some(&skeleton))
+                .expect("clip again")
+        );
+    }
+
+    fn test_clip_channel(
+        target_node: usize,
+        path: GltfAnimationPath,
+        interpolation: GltfInterpolation,
+        times: Vec<f32>,
+        values: Vec<f32>,
+    ) -> GltfAnimationChannel {
+        GltfAnimationChannel {
+            target_node,
+            path,
+            interpolation,
+            times,
+            values,
+        }
+    }
+
+    #[test]
+    fn to_clip_reports_mapping_and_validation_errors() {
+        let translation = test_clip_channel(
+            0,
+            GltfAnimationPath::Translation,
+            GltfInterpolation::Linear,
+            vec![0.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+        );
+        let animation = GltfAnimation {
+            name: "A".into(),
+            channels: vec![translation.clone()],
+        };
+        assert_eq!(
+            animation.to_clip("Clip", &[], None).expect_err("map range"),
+            GltfError::JointMapOutOfRange { node: 0, len: 0 }
+        );
+        assert_eq!(
+            animation
+                .to_clip("Clip", &[None], None)
+                .expect_err("missing mapping"),
+            GltfError::MissingJointMapping(0)
+        );
+        let skeleton = test_skeleton();
+        assert_eq!(
+            animation
+                .to_clip("Clip", &[Some(2)], Some(&skeleton))
+                .expect_err("joint range"),
+            GltfError::InvalidJointMapping {
+                node: 0,
+                joint: 2,
+                joints: 2
+            }
+        );
+        assert!(matches!(
+            animation.to_clip("", &[Some(0)], Some(&skeleton)),
+            Err(GltfError::AnimationConversion(_))
+        ));
+        let duplicate_joint = GltfAnimation {
+            name: "D".into(),
+            channels: vec![
+                translation.clone(),
+                GltfAnimationChannel {
+                    target_node: 1,
+                    ..translation.clone()
+                },
+            ],
+        };
+        assert!(matches!(
+            duplicate_joint.to_clip("Clip", &[Some(0), Some(0)], None),
+            Err(GltfError::AnimationConversion(_))
+        ));
+    }
+
+    #[test]
+    fn to_clip_rejects_malformed_channel_data() {
+        let zero_duration = GltfAnimation {
+            name: "Z".into(),
+            channels: vec![test_clip_channel(
+                0,
+                GltfAnimationPath::Translation,
+                GltfInterpolation::Linear,
+                vec![0.0],
+                vec![0.0, 0.0, 0.0],
+            )],
+        };
+        assert!(matches!(
+            zero_duration.to_clip("Clip", &[Some(0)], None),
+            Err(GltfError::AnimationConversion(_))
+        ));
+        let bad_length = GltfAnimation {
+            name: "B".into(),
+            channels: vec![test_clip_channel(
+                0,
+                GltfAnimationPath::Translation,
+                GltfInterpolation::Linear,
+                vec![0.0, 1.0],
+                vec![0.0, 0.0, 0.0],
+            )],
+        };
+        assert!(matches!(
+            bad_length.to_clip("Clip", &[Some(0)], None),
+            Err(GltfError::InvalidAnimation(_))
+        ));
+        let non_finite = GltfAnimation {
+            name: "N".into(),
+            channels: vec![test_clip_channel(
+                0,
+                GltfAnimationPath::Translation,
+                GltfInterpolation::Linear,
+                vec![0.0, 1.0],
+                vec![f32::NAN, 0.0, 0.0, 1.0, 2.0, 3.0],
+            )],
+        };
+        assert!(matches!(
+            non_finite.to_clip("Clip", &[Some(0)], None),
+            Err(GltfError::NonFinite(_))
+        ));
+        let non_increasing = GltfAnimation {
+            name: "T".into(),
+            channels: vec![test_clip_channel(
+                0,
+                GltfAnimationPath::Translation,
+                GltfInterpolation::Linear,
+                vec![1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+            )],
+        };
+        assert!(matches!(
+            non_increasing.to_clip("Clip", &[Some(0)], None),
+            Err(GltfError::InvalidAnimation(_))
+        ));
+    }
+
+    #[test]
+    fn to_clip_rejects_unsupported_channels_and_bad_rotations() {
+        let translation = test_clip_channel(
+            0,
+            GltfAnimationPath::Translation,
+            GltfInterpolation::Linear,
+            vec![0.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+        );
+        let scale = GltfAnimation {
+            name: "S".into(),
+            channels: vec![test_clip_channel(
+                0,
+                GltfAnimationPath::Scale,
+                GltfInterpolation::Linear,
+                vec![0.0, 1.0],
+                vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            )],
+        };
+        assert!(matches!(
+            scale.to_clip("Clip", &[Some(0)], None),
+            Err(GltfError::UnsupportedAnimation(_))
+        ));
+        let cubic = GltfAnimation {
+            name: "C".into(),
+            channels: vec![test_clip_channel(
+                0,
+                GltfAnimationPath::Rotation,
+                GltfInterpolation::CubicSpline,
+                vec![0.0, 1.0],
+                vec![0.0; 24],
+            )],
+        };
+        assert!(matches!(
+            cubic.to_clip("Clip", &[Some(0)], None),
+            Err(GltfError::UnsupportedAnimation(_))
+        ));
+        let mixed = GltfAnimation {
+            name: "M".into(),
+            channels: vec![
+                translation,
+                test_clip_channel(
+                    0,
+                    GltfAnimationPath::Rotation,
+                    GltfInterpolation::Step,
+                    vec![0.0, 1.0],
+                    vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                ),
+            ],
+        };
+        assert!(matches!(
+            mixed.to_clip("Clip", &[Some(0)], None),
+            Err(GltfError::UnsupportedAnimation(_))
+        ));
+        let degenerate_rotation = GltfAnimation {
+            name: "Q".into(),
+            channels: vec![test_clip_channel(
+                0,
+                GltfAnimationPath::Rotation,
+                GltfInterpolation::Linear,
+                vec![0.0, 1.0],
+                vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            )],
+        };
+        assert!(matches!(
+            degenerate_rotation.to_clip("Clip", &[Some(0)], None),
+            Err(GltfError::AnimationConversion(_))
+        ));
+    }
+
+    #[test]
+    fn export_rejects_skins_animations_and_normalizes_nodes() {
+        let mut asset = sample_export_asset();
+        asset.skins.push(GltfSkin {
+            name: "Skin".into(),
+            joints: vec![0],
+            skeleton: None,
+            inverse_bind_matrices: vec![identity_matrix4()],
+        });
+        assert!(matches!(
+            export_gltf_json(&asset),
+            Err(GltfError::UnsupportedExport(_))
+        ));
+        assert!(matches!(
+            export_glb(&asset),
+            Err(GltfError::UnsupportedExport(_))
+        ));
+        let mut asset = sample_export_asset();
+        asset.animations.push(GltfAnimation {
+            name: "A".into(),
+            channels: Vec::new(),
+        });
+        assert!(matches!(
+            export_gltf_json(&asset),
+            Err(GltfError::UnsupportedExport(_))
+        ));
+        let mut asset = sample_export_asset();
+        asset.nodes = vec![GltfNode {
+            name: "ignored".into(),
+            children: Vec::new(),
+            parent: None,
+            transform: Some(GltfNodeTransform::Trs {
+                translation: [1.0, 2.0, 3.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            }),
+        }];
+        let text = export_gltf_json(&asset).expect("export ignores input nodes");
+        let reparsed = parse_gltf_json(&text).expect("reparse");
+        assert_eq!(reparsed.nodes, vec![GltfNode::default()]);
     }
 }

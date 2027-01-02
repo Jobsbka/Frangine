@@ -151,6 +151,20 @@ All notable changes to the Rust implementation of 3Tone are recorded here.
 - **Editor/Assets** (T-317a/b, T-328a): asset pipeline core + Asset Browser
   UI, CLI `cook` проекта в 3PAK.
 
+
+### 02.01.2027 — волна 3 (Materials UI, UV bake, ragdoll per-joint, glTF skins/animations)
+
+- **Materials UI** (T-318b): панель Materials в Assets workspace — библиотека
+  OGON `assets/materials/*.material.ogon`, PBR-редактирование, texture slots,
+  extra-параметры, swatches.
+- **UV texture bake** (T-338b2): `dcc_bake.rs` — растрирование UV-треугольников
+  в TextureAsset (Constant/Checker/Gradient/FacePalette), padding/dilation,
+  PNG helpers, лимиты/typed-ошибки.
+- **Ragdoll** (T-325c): `JointRagdollOverride`/`JointShapeOverride`,
+  `from_skeleton_with_overrides`, per-joint масса/форма/ось/лимиты/kinematic.
+- **glTF 2.0** (T-326d): иерархия/мировые матрицы узлов, skins/IBM,
+  animations (LINEAR/STEP → `AnimationClip` Track::Motor), typed-ошибки.
+
 ## 0.5.0
 
 ### Added

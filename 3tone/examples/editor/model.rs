@@ -786,6 +786,8 @@ pub enum Panel {
     Dcc,
     /// Animation workspace panel (clips, tracks, keys, timeline).
     Animation,
+    /// Materials workspace panel (PBR material authoring / OGON files).
+    Materials,
     /// Scene hierarchy / outliner list.
     Outliner,
     /// Combined timeline/log view for the bottom dock.
@@ -794,7 +796,7 @@ pub enum Panel {
 
 impl Panel {
     /// Panel order used by digit shortcuts 1..6, F6/F7 and the view menu.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Viewport,
         Self::NodeGraph,
         Self::Inspector,
@@ -806,6 +808,7 @@ impl Panel {
         Self::Story,
         Self::Dcc,
         Self::Animation,
+        Self::Materials,
         Self::Outliner,
         Self::TimelineLog,
     ];
@@ -839,6 +842,7 @@ impl Panel {
             Self::Story => "editor.story",
             Self::Dcc => "editor.dcc",
             Self::Animation => "editor.animation",
+            Self::Materials => "editor.materials",
             Self::Outliner => "editor.outliner",
             Self::TimelineLog => "editor.timeline_log",
         }
@@ -860,6 +864,7 @@ impl Panel {
             Self::Story => s.panel_story,
             Self::Dcc => s.panel_dcc,
             Self::Animation => s.panel_animation,
+            Self::Materials => s.panel_materials,
             Self::Outliner => s.panel_outliner,
             Self::TimelineLog => s.panel_timeline_log,
         }
@@ -881,6 +886,7 @@ impl Panel {
             Self::Story => s.toggle_story,
             Self::Dcc => s.toggle_dcc,
             Self::Animation => s.toggle_animation,
+            Self::Materials => s.toggle_materials,
             Self::Outliner => s.toggle_outliner,
             Self::TimelineLog => s.toggle_timeline_log,
         }
@@ -895,6 +901,7 @@ impl Panel {
             Self::Rigging => Workspace::Rigging,
             Self::Dcc => Workspace::Model,
             Self::Animation => Workspace::Animation,
+            Self::Materials => Workspace::Assets,
             Self::Story
             | Self::Viewport
             | Self::Inspector
@@ -1564,8 +1571,10 @@ pub fn default_workspace_layout(workspace: Workspace) -> DockLayout {
                 layout.focus_panel(dcc)?;
             }
             Workspace::Assets => {
+                let materials = Panel::Materials.id();
                 layout.open_panel(content)?;
-                layout.split_leaf(content, SplitDir::Horizontal, 0.70, inspector)?;
+                layout.split_leaf(content, SplitDir::Horizontal, 0.68, inspector)?;
+                layout.split_leaf(content, SplitDir::Vertical, 0.58, materials)?;
                 layout.focus_panel(content)?;
             }
             Workspace::Diagnostics => {
@@ -3129,6 +3138,8 @@ pub struct EditorModel {
     pub animation: AnimationWorkspaceState,
     /// Asset browser / manifest state for the Assets workspace.
     pub asset_browser: AssetBrowserState,
+    /// Materials library/editor state (T-318b).
+    pub materials: crate::materials_ui::MaterialsState,
     /// Active LAN location collaboration session, if any.
     pub session: Option<SessionState>,
     /// Session modal and LAN discovery listener state.
@@ -3235,6 +3246,7 @@ impl EditorModel {
             dcc: DccWorkspaceState::new(&project_dir),
             animation: AnimationWorkspaceState::new(&project_dir),
             asset_browser: AssetBrowserState::new(&project_dir),
+            materials: crate::materials_ui::MaterialsState::new(&project_dir),
             session: None,
             session_panel: SessionPanelState::new(),
             session_preferred_name: None,
@@ -7123,6 +7135,8 @@ impl EditorModel {
         self.animation.reset_default(self.lang);
         self.animation.set_project_dir(&self.project_dir);
         self.asset_browser.reset_for_project(&self.project_dir);
+        self.materials.reset_for_project(&self.project_dir);
+        self.materials.refresh_files(&self.project_dir);
         match self
             .asset_browser
             .load_manifest_from_disk(&self.project_dir)
@@ -8421,6 +8435,30 @@ impl EditorModel {
         (consumed, escape, enter)
     }
 
+    fn handle_materials_edit_keys(&mut self, snapshot: &threetone::input::InputSnapshot) -> bool {
+        if self.materials.edit_field.is_none() {
+            return false;
+        }
+        let (consumed, escape, enter) =
+            Self::edit_story_text(&mut self.materials.edit_buffer, snapshot);
+        if escape {
+            self.materials.cancel_edit();
+            self.status = "Edit cancelled".to_string();
+        } else if enter {
+            match self.materials.apply_edit() {
+                Ok(()) => {
+                    self.status = "Material updated".to_string();
+                }
+                Err(error) => {
+                    self.materials.set_status(false, error.clone());
+                    self.status = "Material edit failed".to_string();
+                    self.log_error(error);
+                }
+            }
+        }
+        consumed
+    }
+
     fn handle_story_edit_keys(&mut self, snapshot: &threetone::input::InputSnapshot) -> bool {
         if self.story.edit_field.is_none() {
             return false;
@@ -8507,6 +8545,9 @@ impl EditorModel {
             return;
         }
         if self.handle_story_edit_keys(snapshot) {
+            return;
+        }
+        if self.handle_materials_edit_keys(snapshot) {
             return;
         }
         if !ctrl && self.viewport_drag.is_none() {

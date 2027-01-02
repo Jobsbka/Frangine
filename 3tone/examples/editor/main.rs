@@ -116,6 +116,7 @@ mod dcc;
 mod lang;
 mod location;
 mod location_scene;
+mod materials_ui;
 mod model;
 mod rigging;
 mod scene;

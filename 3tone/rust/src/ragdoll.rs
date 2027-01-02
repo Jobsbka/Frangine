@@ -20,6 +20,7 @@ use crate::physics::{
     MAX_CONSTRAINTS, MAX_COORDINATE, MAX_DAMPING, MAX_FRICTION, MAX_RESTITUTION, MAX_SHAPE_EXTENT,
 };
 use crate::skeleton::{Pose, SkeletonAsset, SkeletonError, MAX_JOINTS};
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::fmt;
 
@@ -138,6 +139,131 @@ impl RagdollConfig {
     }
 }
 
+/// Absolute shape override for a single ragdoll joint body.
+///
+/// Dimensions are in the same linear units as the physics world (before any
+/// external scaling is applied by the caller). All values are validated as
+/// finite and within [`MAX_SHAPE_EXTENT`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum JointShapeOverride {
+    /// Sphere with an explicit radius.
+    Sphere {
+        /// Radius in world units (positive, finite).
+        radius: f32,
+    },
+    /// Box with explicit half-extents.
+    Cuboid {
+        /// Half-extents along local axes (each positive, finite).
+        half_extents: [f32; 3],
+    },
+}
+
+impl JointShapeOverride {
+    /// Validate shape values.
+    pub fn validate(&self) -> Result<(), RagdollError> {
+        match self {
+            Self::Sphere { radius } => {
+                ensure_finite_positive(*radius, "joint_override.radius")?;
+                if *radius > MAX_SHAPE_EXTENT {
+                    return Err(RagdollError::InvalidConfig(
+                        "joint override sphere radius exceeds limit",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Cuboid { half_extents } => {
+                for (axis, value) in half_extents.iter().enumerate() {
+                    if !value.is_finite() || *value <= 0.0 {
+                        return Err(RagdollError::NonFinite(match axis {
+                            0 => "joint_override.half_extents.x",
+                            1 => "joint_override.half_extents.y",
+                            _ => "joint_override.half_extents.z",
+                        }));
+                    }
+                    if *value > MAX_SHAPE_EXTENT {
+                        return Err(RagdollError::InvalidConfig(
+                            "joint override cuboid extent exceeds limit",
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Per-joint override applied when building a [`Ragdoll`].
+///
+/// All fields are optional; `None` means "use the value derived from
+/// [`RagdollConfig`]". Overrides are validated during construction and errors
+/// are transactional (no partial ragdoll/world is produced).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JointRagdollOverride {
+    /// Multiplier applied to `RagdollConfig::mass_per_joint` for this body.
+    pub mass_scale: Option<f32>,
+    /// Multiplier applied to config-derived shape dimensions for this body.
+    /// Ignored when [`Self::shape`] is an absolute [`JointShapeOverride`].
+    pub radius_scale: Option<f32>,
+    /// Absolute shape override for this body.
+    pub shape: Option<JointShapeOverride>,
+    /// Angular limit range in radians `(min_angle, max_angle)`.
+    /// When set, replaces `RagdollConfig` min/max for constraints touching
+    /// this joint as the child joint.
+    pub angular_limit: Option<(f32, f32)>,
+    /// Local bone axis in the child body local space. When set, replaces the
+    /// default local +Y axis used for angular-limit axis construction.
+    /// The parent-side axis is derived from this same world direction.
+    pub local_axis: Option<Vec3>,
+    /// When set, forces this joint body motion type (`true` = kinematic,
+    /// `false` = dynamic), overriding `RagdollConfig::pin_root` for that joint.
+    pub kinematic: Option<bool>,
+}
+
+impl JointRagdollOverride {
+    /// Validate override values independently of skeleton/config context.
+    pub fn validate(&self) -> Result<(), RagdollError> {
+        if let Some(scale) = self.mass_scale {
+            ensure_finite_positive(scale, "joint_override.mass_scale")?;
+            if !(0.0001..=1_000_000.0).contains(&scale) {
+                return Err(RagdollError::InvalidConfig(
+                    "joint override mass_scale out of range",
+                ));
+            }
+        }
+        if let Some(scale) = self.radius_scale {
+            ensure_finite_positive(scale, "joint_override.radius_scale")?;
+            if !(0.0001..=1_000_000.0).contains(&scale) {
+                return Err(RagdollError::InvalidConfig(
+                    "joint override radius_scale out of range",
+                ));
+            }
+        }
+        if let Some(shape) = &self.shape {
+            shape.validate()?;
+        }
+        if let Some((min_angle, max_angle)) = self.angular_limit {
+            if !min_angle.is_finite() || !max_angle.is_finite() {
+                return Err(RagdollError::NonFinite("joint_override.angular_limit"));
+            }
+            if min_angle < 0.0 || max_angle > PI || min_angle > max_angle {
+                return Err(RagdollError::InvalidConfig(
+                    "joint override angular limit range is invalid",
+                ));
+            }
+        }
+        if let Some(axis) = self.local_axis {
+            ensure_finite_vec3(axis, "joint_override.local_axis")?;
+            let len_sq = vec3_len_sq(axis);
+            if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+                return Err(RagdollError::InvalidConfig(
+                    "joint override local_axis must be non-zero",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Errors returned by ragdoll construction and operations.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RagdollError {
@@ -167,6 +293,15 @@ pub enum RagdollError {
     LimitExceeded(&'static str),
     /// Joint index is not part of the ragdoll.
     UnknownJoint(usize),
+    /// A per-joint override references an unknown joint index.
+    UnknownJointOverride(usize),
+    /// A per-joint override is invalid for a specific joint.
+    InvalidJointOverride {
+        /// Joint index.
+        joint: usize,
+        /// Reason.
+        reason: &'static str,
+    },
     /// Underlying physics world returned an error.
     Physics(PhysicsError),
 }
@@ -187,6 +322,12 @@ impl fmt::Display for RagdollError {
             }
             Self::LimitExceeded(msg) => write!(f, "ragdoll limit exceeded: {msg}"),
             Self::UnknownJoint(index) => write!(f, "unknown ragdoll joint index {index}"),
+            Self::UnknownJointOverride(index) => {
+                write!(f, "unknown joint index {index} in ragdoll override")
+            }
+            Self::InvalidJointOverride { joint, reason } => {
+                write!(f, "invalid ragdoll override for joint {joint}: {reason}")
+            }
             Self::Physics(err) => write!(f, "physics error: {err}"),
         }
     }
@@ -236,6 +377,7 @@ pub struct Ragdoll {
     parts: Vec<RagdollPart>,
     constraints: Vec<ConstraintHandle>,
     root_joint: Option<usize>,
+    overrides: BTreeMap<usize, JointRagdollOverride>,
 }
 
 impl Ragdoll {
@@ -248,17 +390,43 @@ impl Ragdoll {
         config: &RagdollConfig,
         world_config: Option<WorldConfig>,
     ) -> Result<Self, RagdollError> {
+        let empty: BTreeMap<usize, JointRagdollOverride> = BTreeMap::new();
+        Self::from_skeleton_with_overrides(skeleton, pose, config, world_config, &empty)
+    }
+
+    /// Build a ragdoll with per-joint overrides.
+    ///
+    /// Overrides are keyed by skeleton joint index. Unknown indices, invalid
+    /// override values, or override-derived shapes/masses outside limits produce
+    /// typed errors. The operation is transactional: on any error no partial
+    /// ragdoll/world is returned.
+    pub fn from_skeleton_with_overrides(
+        skeleton: &SkeletonAsset,
+        pose: &Pose,
+        config: &RagdollConfig,
+        world_config: Option<WorldConfig>,
+        overrides: &BTreeMap<usize, JointRagdollOverride>,
+    ) -> Result<Self, RagdollError> {
         let (joint_count, max_constraints) = validate_skeleton_inputs(skeleton, pose, config)?;
+        validate_joint_overrides(overrides, joint_count, config)?;
         let mut world = PhysicsWorld::new(world_config.unwrap_or_default())?;
-        let spawned = spawn_ragdoll_parts(&mut world, pose, config, joint_count)?;
+        let spawned = spawn_ragdoll_parts(&mut world, pose, config, joint_count, overrides)?;
         let mut constraints: Vec<ConstraintHandle> = Vec::with_capacity(max_constraints);
-        connect_ragdoll_joints(skeleton, config, &mut world, &spawned, &mut constraints)?;
+        connect_ragdoll_joints(
+            skeleton,
+            config,
+            overrides,
+            &mut world,
+            &spawned,
+            &mut constraints,
+        )?;
 
         Ok(Self {
             world,
             parts: spawned.parts,
             constraints,
             root_joint: if joint_count > 0 { Some(0) } else { None },
+            overrides: overrides.clone(),
         })
     }
 
@@ -283,6 +451,12 @@ impl Ragdoll {
     #[must_use]
     pub fn constraints(&self) -> &[ConstraintHandle] {
         &self.constraints
+    }
+
+    /// Per-joint overrides used to build this ragdoll.
+    #[must_use]
+    pub fn joint_overrides(&self) -> &BTreeMap<usize, JointRagdollOverride> {
+        &self.overrides
     }
 
     /// Root joint index, if present.
@@ -414,7 +588,8 @@ impl Ragdoll {
     /// Reset all ragdoll bodies to the given pose and zero velocities.
     ///
     /// Transactional: validates inputs and builds a replacement world before
-    /// mutating `self`.
+    /// mutating `self`. Preserves per-joint overrides that were used to build
+    /// this ragdoll.
     pub fn reset_to_pose(
         &mut self,
         skeleton: &SkeletonAsset,
@@ -430,13 +605,22 @@ impl Ragdoll {
         if pose.world().len() != joint_count || pose.local().len() != joint_count {
             return Err(RagdollError::PoseMismatch);
         }
-        // Build replacement first (transactional). Preserves current world config.
-        let mut rebuilt =
-            Self::from_skeleton(skeleton, pose, config, Some(self.world.config().clone()))?;
+        let overrides = self.overrides.clone();
+        // Build replacement first (transactional). Preserves current world config
+        // and per-joint overrides.
+        let mut rebuilt = Self::from_skeleton_with_overrides(
+            skeleton,
+            pose,
+            config,
+            Some(self.world.config().clone()),
+            &overrides,
+        )?;
         std::mem::swap(&mut self.world, &mut rebuilt.world);
         std::mem::swap(&mut self.parts, &mut rebuilt.parts);
         std::mem::swap(&mut self.constraints, &mut rebuilt.constraints);
         self.root_joint = rebuilt.root_joint;
+        // overrides unchanged (same map) but keep explicit for clarity.
+        self.overrides = overrides;
         Ok(())
     }
 
@@ -496,6 +680,71 @@ fn validate_skeleton_inputs(
     Ok((joint_count, max_constraints))
 }
 
+fn validate_joint_overrides(
+    overrides: &BTreeMap<usize, JointRagdollOverride>,
+    joint_count: usize,
+    config: &RagdollConfig,
+) -> Result<(), RagdollError> {
+    if overrides.len() > joint_count {
+        // Cannot have more overrides than joints; also catches absurd maps.
+        return Err(RagdollError::LimitExceeded(
+            "joint override count exceeds joint count",
+        ));
+    }
+    for (joint_index, joint_override) in overrides {
+        if *joint_index >= joint_count {
+            return Err(RagdollError::UnknownJointOverride(*joint_index));
+        }
+        joint_override.validate().map_err(|err| match err {
+            RagdollError::NonFinite(name) => RagdollError::InvalidJointOverride {
+                joint: *joint_index,
+                reason: name,
+            },
+            RagdollError::InvalidConfig(reason) => RagdollError::InvalidJointOverride {
+                joint: *joint_index,
+                reason,
+            },
+            other => other,
+        })?;
+
+        let mass_scale = joint_override.mass_scale.unwrap_or(1.0);
+        let mass = config.mass_per_joint * mass_scale;
+        if !mass.is_finite() || !(MIN_PART_MASS..=MAX_PART_MASS).contains(&mass) {
+            return Err(RagdollError::InvalidJointOverride {
+                joint: *joint_index,
+                reason: "effective mass out of range",
+            });
+        }
+
+        let radius_scale = joint_override.radius_scale.unwrap_or(1.0);
+        if let Some(shape) = &joint_override.shape {
+            // Absolute shape already validated for extent; also ensure scaled position
+            // constraints will be checked later. Nothing else to do here.
+            let _ = shape;
+        } else {
+            let radius = config.radius * config.scale * radius_scale;
+            let half_y = (config.radius + config.half_height) * config.scale * radius_scale;
+            if !radius.is_finite() || !half_y.is_finite() || radius <= 0.0 || half_y <= 0.0 {
+                return Err(RagdollError::InvalidJointOverride {
+                    joint: *joint_index,
+                    reason: "effective shape dimensions are invalid",
+                });
+            }
+            if radius > MAX_SHAPE_EXTENT || half_y > MAX_SHAPE_EXTENT {
+                return Err(RagdollError::InvalidJointOverride {
+                    joint: *joint_index,
+                    reason: "effective shape extent exceeds limit",
+                });
+            }
+        }
+
+        // local_axis is validated in JointRagdollOverride::validate (finite + non-zero).
+        // angular_limit is validated there too.
+        let _ = radius_scale;
+    }
+    Ok(())
+}
+
 struct SpawnedParts {
     parts: Vec<RagdollPart>,
     positions: Vec<Vec3>,
@@ -507,6 +756,7 @@ fn spawn_ragdoll_parts(
     pose: &Pose,
     config: &RagdollConfig,
     joint_count: usize,
+    overrides: &BTreeMap<usize, JointRagdollOverride>,
 ) -> Result<SpawnedParts, RagdollError> {
     let mut parts: Vec<RagdollPart> = Vec::with_capacity(joint_count);
     let mut positions: Vec<Vec3> = Vec::with_capacity(joint_count);
@@ -518,12 +768,10 @@ fn spawn_ragdoll_parts(
             .copied()
             .ok_or(RagdollError::PoseMismatch)?;
         let (position, orientation) = motor_to_transform(motor, config.scale, index)?;
-        let shape = make_shape(config)?;
-        let motion = if index == 0 && config.pin_root {
-            BodyMotion::Kinematic
-        } else {
-            BodyMotion::Dynamic
-        };
+        let joint_override = overrides.get(&index);
+        let shape = make_shape_for_joint(config, joint_override, index)?;
+        let motion = resolve_joint_motion(config, joint_override, index);
+        let mass = resolve_joint_mass(config, joint_override, index)?;
         let desc = BodyDesc {
             shape,
             motion,
@@ -531,7 +779,7 @@ fn spawn_ragdoll_parts(
             orientation,
             linear_velocity: [0.0, 0.0, 0.0],
             angular_velocity: [0.0, 0.0, 0.0],
-            mass: config.mass_per_joint,
+            mass,
             restitution: config.restitution,
             friction: config.friction,
             linear_damping: config.linear_damping,
@@ -556,6 +804,7 @@ fn spawn_ragdoll_parts(
 fn connect_ragdoll_joints(
     skeleton: &SkeletonAsset,
     config: &RagdollConfig,
+    overrides: &BTreeMap<usize, JointRagdollOverride>,
     world: &mut PhysicsWorld,
     spawned: &SpawnedParts,
     constraints: &mut Vec<ConstraintHandle>,
@@ -579,7 +828,12 @@ fn connect_ragdoll_joints(
         let parent_orient = spawned.orientations[parent_index];
         let child_orient = spawned.orientations[index];
         let anchor_a = world_anchor_to_local(parent_pos, parent_orient, child_pos);
-        let axis_a = quat_rotate_inv(parent_orient, quat_rotate(child_orient, [0.0, 1.0, 0.0]));
+
+        let joint_override = overrides.get(&index);
+        let child_axis = resolve_child_axis(joint_override, index)?;
+        let axis_a = quat_rotate_inv(parent_orient, quat_rotate(child_orient, child_axis));
+        let axis_a = normalize_or_error(axis_a, index, "derived parent axis is invalid")?;
+        let (min_angle, max_angle) = resolve_angular_limit(config, joint_override);
 
         let hinge = world.add_constraint(ConstraintDesc {
             kind: ConstraintKind::Hinge,
@@ -591,13 +845,12 @@ fn connect_ragdoll_joints(
         constraints.push(hinge);
 
         // Angular limit: constrain swing between parent and child local axes.
-        // We use the local +Y axis of each body as the bone axis reference.
         let limit = world.add_constraint(ConstraintDesc {
             kind: ConstraintKind::AngularLimit {
-                axis_a: normalize_or_fallback(axis_a, [0.0, 1.0, 0.0]),
-                axis_b: [0.0, 1.0, 0.0],
-                min_angle: config.min_angle,
-                max_angle: config.max_angle,
+                axis_a,
+                axis_b: child_axis,
+                min_angle,
+                max_angle,
             },
             body_a: spawned.parts[parent_index].body,
             body_b: Some(spawned.parts[index].body),
@@ -609,18 +862,126 @@ fn connect_ragdoll_joints(
     Ok(())
 }
 
-fn make_shape(config: &RagdollConfig) -> Result<Shape, RagdollError> {
+fn resolve_angular_limit(
+    config: &RagdollConfig,
+    joint_override: Option<&JointRagdollOverride>,
+) -> (f32, f32) {
+    if let Some((min_angle, max_angle)) = joint_override.and_then(|o| o.angular_limit) {
+        (min_angle, max_angle)
+    } else {
+        (config.min_angle, config.max_angle)
+    }
+}
+
+fn resolve_child_axis(
+    joint_override: Option<&JointRagdollOverride>,
+    joint: usize,
+) -> Result<Vec3, RagdollError> {
+    let axis = joint_override
+        .and_then(|o| o.local_axis)
+        .unwrap_or([0.0, 1.0, 0.0]);
+    normalize_or_error(axis, joint, "joint override local_axis must be non-zero")
+}
+
+fn normalize_or_error(
+    axis: Vec3,
+    joint: usize,
+    reason: &'static str,
+) -> Result<Vec3, RagdollError> {
+    let len_sq = vec3_len_sq(axis);
+    if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+        return Err(RagdollError::InvalidJointOverride { joint, reason });
+    }
+    let len = len_sq.sqrt();
+    Ok([axis[0] / len, axis[1] / len, axis[2] / len])
+}
+
+fn resolve_joint_mass(
+    config: &RagdollConfig,
+    joint_override: Option<&JointRagdollOverride>,
+    joint: usize,
+) -> Result<f32, RagdollError> {
+    let scale = joint_override.and_then(|o| o.mass_scale).unwrap_or(1.0);
+    let mass = config.mass_per_joint * scale;
+    if !mass.is_finite() || !(MIN_PART_MASS..=MAX_PART_MASS).contains(&mass) {
+        return Err(RagdollError::InvalidJointOverride {
+            joint,
+            reason: "effective mass out of range",
+        });
+    }
+    Ok(mass)
+}
+
+fn resolve_joint_motion(
+    config: &RagdollConfig,
+    joint_override: Option<&JointRagdollOverride>,
+    index: usize,
+) -> BodyMotion {
+    if let Some(kinematic) = joint_override.and_then(|o| o.kinematic) {
+        return if kinematic {
+            BodyMotion::Kinematic
+        } else {
+            BodyMotion::Dynamic
+        };
+    }
+    if index == 0 && config.pin_root {
+        BodyMotion::Kinematic
+    } else {
+        BodyMotion::Dynamic
+    }
+}
+
+fn make_shape_for_joint(
+    config: &RagdollConfig,
+    joint_override: Option<&JointRagdollOverride>,
+    joint: usize,
+) -> Result<Shape, RagdollError> {
+    if let Some(shape) = joint_override.and_then(|o| o.shape) {
+        return match shape {
+            JointShapeOverride::Sphere { radius } => {
+                if !radius.is_finite() || radius <= 0.0 || radius > MAX_SHAPE_EXTENT {
+                    return Err(RagdollError::InvalidJointOverride {
+                        joint,
+                        reason: "sphere radius out of range",
+                    });
+                }
+                Ok(Shape::Sphere { radius })
+            }
+            JointShapeOverride::Cuboid { half_extents } => {
+                for value in half_extents {
+                    if !value.is_finite() || value <= 0.0 || value > MAX_SHAPE_EXTENT {
+                        return Err(RagdollError::InvalidJointOverride {
+                            joint,
+                            reason: "cuboid half_extent out of range",
+                        });
+                    }
+                }
+                Ok(Shape::Box { half_extents })
+            }
+        };
+    }
+
+    let radius_scale = joint_override.and_then(|o| o.radius_scale).unwrap_or(1.0);
+    if !radius_scale.is_finite() || radius_scale <= 0.0 {
+        return Err(RagdollError::InvalidJointOverride {
+            joint,
+            reason: "radius_scale is invalid",
+        });
+    }
     match config.shape {
         RagdollShapeKind::Sphere => {
-            let radius = config.radius * config.scale;
+            let radius = config.radius * config.scale * radius_scale;
             if !radius.is_finite() || radius <= 0.0 || radius > MAX_SHAPE_EXTENT {
-                return Err(RagdollError::InvalidConfig("sphere radius out of range"));
+                return Err(RagdollError::InvalidJointOverride {
+                    joint,
+                    reason: "effective sphere radius out of range",
+                });
             }
             Ok(Shape::Sphere { radius })
         }
         RagdollShapeKind::Cuboid => {
-            let radius = config.radius * config.scale;
-            let half_y = (config.radius + config.half_height) * config.scale;
+            let radius = config.radius * config.scale * radius_scale;
+            let half_y = (config.radius + config.half_height) * config.scale * radius_scale;
             if !radius.is_finite()
                 || !half_y.is_finite()
                 || radius <= 0.0
@@ -628,7 +989,10 @@ fn make_shape(config: &RagdollConfig) -> Result<Shape, RagdollError> {
                 || radius > MAX_SHAPE_EXTENT
                 || half_y > MAX_SHAPE_EXTENT
             {
-                return Err(RagdollError::InvalidConfig("cuboid extents out of range"));
+                return Err(RagdollError::InvalidJointOverride {
+                    joint,
+                    reason: "effective cuboid extents out of range",
+                });
             }
             Ok(Shape::Box {
                 half_extents: [radius, half_y, radius],
@@ -672,15 +1036,6 @@ fn motor_to_transform(
 fn world_anchor_to_local(body_pos: Vec3, body_orient: Quat, world_point: Vec3) -> Vec3 {
     let rel = vec3_sub(world_point, body_pos);
     quat_rotate_inv(body_orient, rel)
-}
-
-fn normalize_or_fallback(v: Vec3, fallback: Vec3) -> Vec3 {
-    let len_sq = vec3_len_sq(v);
-    if !len_sq.is_finite() || len_sq <= 1.0e-12 {
-        return fallback;
-    }
-    let len = len_sq.sqrt();
-    [v[0] / len, v[1] / len, v[2] / len]
 }
 
 fn quat_rotate_inv(q: Quat, v: Vec3) -> Vec3 {
@@ -759,6 +1114,7 @@ mod tests {
     use super::*;
     use crate::ga::Motor;
     use crate::skeleton::{RestJoint, SkeletonAsset};
+    use std::collections::BTreeMap;
 
     fn rest_joint(name: &str, parent: Option<u16>, translation: [f32; 3]) -> RestJoint {
         RestJoint {
@@ -1126,5 +1482,329 @@ mod tests {
         assert!(ragdoll.is_settled(0.01, 0.01).unwrap());
         ragdoll.apply_impulse_to_joint(2, [1.0, 0.0, 0.0]).unwrap();
         assert!(!ragdoll.is_settled(0.01, 0.01).unwrap());
+    }
+
+    #[test]
+    fn joint_override_changes_mass_radius_shape_and_motion() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig {
+            pin_root: false,
+            ..RagdollConfig::default()
+        };
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            1,
+            JointRagdollOverride {
+                mass_scale: Some(10.0),
+                radius_scale: Some(2.0),
+                shape: Some(JointShapeOverride::Cuboid {
+                    half_extents: [0.2, 0.3, 0.2],
+                }),
+                angular_limit: None,
+                local_axis: None,
+                kinematic: Some(true),
+            },
+        );
+        overrides.insert(
+            2,
+            JointRagdollOverride {
+                shape: Some(JointShapeOverride::Sphere { radius: 0.25 }),
+                ..JointRagdollOverride::default()
+            },
+        );
+        let ragdoll = Ragdoll::from_skeleton_with_overrides(
+            &skeleton,
+            &pose,
+            &config,
+            Some(default_world_config()),
+            &overrides,
+        )
+        .unwrap();
+
+        let p1 = ragdoll.parts().iter().find(|p| p.joint_index == 1).unwrap();
+        let p2 = ragdoll.parts().iter().find(|p| p.joint_index == 2).unwrap();
+        let p3 = ragdoll.parts().iter().find(|p| p.joint_index == 3).unwrap();
+        assert_eq!(
+            p1.shape,
+            Shape::Box {
+                half_extents: [0.2, 0.3, 0.2]
+            }
+        );
+        assert_eq!(p2.shape, Shape::Sphere { radius: 0.25 });
+        assert_eq!(
+            p3.shape,
+            Shape::Sphere {
+                radius: config.radius * config.scale
+            }
+        );
+
+        let b1 = ragdoll.world().body(p1.body).unwrap();
+        let b3 = ragdoll.world().body(p3.body).unwrap();
+        assert_eq!(b1.mass(), config.mass_per_joint * 10.0);
+        assert_eq!(b3.mass(), config.mass_per_joint);
+        assert_eq!(b1.motion(), BodyMotion::Kinematic);
+        assert_eq!(b3.motion(), BodyMotion::Dynamic);
+        assert_eq!(ragdoll.joint_overrides(), &overrides);
+    }
+
+    #[test]
+    fn joint_override_mass_scale_affects_impulse_response() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let base_cfg = RagdollConfig {
+            pin_root: true,
+            ..RagdollConfig::default()
+        };
+        let world_cfg = Some(WorldConfig {
+            gravity: [0.0, 0.0, 0.0],
+            ..default_world_config()
+        });
+        let mut light =
+            Ragdoll::from_skeleton(&skeleton, &pose, &base_cfg, world_cfg.clone()).unwrap();
+        let mut heavy_overrides = BTreeMap::new();
+        heavy_overrides.insert(
+            2,
+            JointRagdollOverride {
+                mass_scale: Some(10.0),
+                ..JointRagdollOverride::default()
+            },
+        );
+        let mut heavy = Ragdoll::from_skeleton_with_overrides(
+            &skeleton,
+            &pose,
+            &base_cfg,
+            world_cfg,
+            &heavy_overrides,
+        )
+        .unwrap();
+
+        light.apply_impulse_to_joint(2, [1.0, 0.0, 0.0]).unwrap();
+        heavy.apply_impulse_to_joint(2, [1.0, 0.0, 0.0]).unwrap();
+        let v_light = light.joint_linear_velocity(2).unwrap()[0];
+        let v_heavy = heavy.joint_linear_velocity(2).unwrap()[0];
+        assert!(v_light > v_heavy * 2.0, "light={v_light} heavy={v_heavy}");
+        assert!(v_heavy > 0.0);
+    }
+
+    #[test]
+    fn different_joint_limits_behave_differently() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig {
+            pin_root: true,
+            max_angle: PI,
+            ..RagdollConfig::default()
+        };
+        let world_cfg = Some(WorldConfig {
+            gravity: [0.0, 0.0, 0.0],
+            fixed_dt: 1.0 / 120.0,
+            substeps: 4,
+            solver_iterations: 16,
+            ground_y: None,
+            contact_slop: 0.005,
+            restitution_threshold: 0.5,
+        });
+
+        let mut tight_overrides = BTreeMap::new();
+        tight_overrides.insert(
+            1,
+            JointRagdollOverride {
+                angular_limit: Some((0.0, 0.05)),
+                ..JointRagdollOverride::default()
+            },
+        );
+        tight_overrides.insert(
+            2,
+            JointRagdollOverride {
+                angular_limit: Some((0.0, 1.2)),
+                ..JointRagdollOverride::default()
+            },
+        );
+        let mut ragdoll = Ragdoll::from_skeleton_with_overrides(
+            &skeleton,
+            &pose,
+            &config,
+            world_cfg,
+            &tight_overrides,
+        )
+        .unwrap();
+
+        ragdoll.apply_impulse_to_joint(1, [8.0, 0.0, 0.0]).unwrap();
+        ragdoll.apply_impulse_to_joint(2, [8.0, 0.0, 0.0]).unwrap();
+        for _ in 0..180 {
+            ragdoll.step_fixed().unwrap();
+        }
+
+        let p0 = ragdoll.joint_position(0).unwrap();
+        let p1 = ragdoll.joint_position(1).unwrap();
+        let p2 = ragdoll.joint_position(2).unwrap();
+        let d1x = (p1[0] - p0[0]).abs();
+        let d2x = (p2[0] - p1[0]).abs();
+        assert!(
+            d1x < 0.35,
+            "tight joint deflected too much: dx={d1x} p0={p0:?} p1={p1:?}"
+        );
+        assert!(
+            d2x > d1x + 0.05,
+            "looser joint should deflect more: d1x={d1x} d2x={d2x} p1={p1:?} p2={p2:?}"
+        );
+    }
+
+    #[test]
+    fn local_axis_override_is_applied_and_keeps_sim_finite() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig {
+            pin_root: true,
+            ..RagdollConfig::default()
+        };
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            1,
+            JointRagdollOverride {
+                local_axis: Some([1.0, 0.0, 0.0]),
+                angular_limit: Some((0.0, 0.2)),
+                ..JointRagdollOverride::default()
+            },
+        );
+        let mut ragdoll = Ragdoll::from_skeleton_with_overrides(
+            &skeleton,
+            &pose,
+            &config,
+            Some(default_world_config()),
+            &overrides,
+        )
+        .unwrap();
+        ragdoll.apply_impulse_to_joint(2, [0.0, 0.0, 4.0]).unwrap();
+        for _ in 0..120 {
+            ragdoll.step_fixed().unwrap();
+        }
+        for i in 0..ragdoll.len() {
+            let p = ragdoll.joint_position(i).unwrap();
+            assert!(p.iter().all(|v| v.is_finite()), "joint {i} pos {p:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_joint_overrides_are_rejected_without_partial_state() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+
+        let mut unknown = BTreeMap::new();
+        unknown.insert(99, JointRagdollOverride::default());
+        let err = Ragdoll::from_skeleton_with_overrides(&skeleton, &pose, &config, None, &unknown)
+            .unwrap_err();
+        assert!(matches!(err, RagdollError::UnknownJointOverride(99)));
+
+        let mut bad_mass = BTreeMap::new();
+        bad_mass.insert(
+            1,
+            JointRagdollOverride {
+                mass_scale: Some(-1.0),
+                ..JointRagdollOverride::default()
+            },
+        );
+        let err = Ragdoll::from_skeleton_with_overrides(&skeleton, &pose, &config, None, &bad_mass)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RagdollError::InvalidJointOverride { joint: 1, .. }
+        ));
+
+        let mut bad_axis = BTreeMap::new();
+        bad_axis.insert(
+            1,
+            JointRagdollOverride {
+                local_axis: Some([0.0, 0.0, 0.0]),
+                ..JointRagdollOverride::default()
+            },
+        );
+        let err = Ragdoll::from_skeleton_with_overrides(&skeleton, &pose, &config, None, &bad_axis)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RagdollError::InvalidJointOverride { joint: 1, .. }
+        ));
+
+        let mut bad_limit = BTreeMap::new();
+        bad_limit.insert(
+            2,
+            JointRagdollOverride {
+                angular_limit: Some((1.0, f32::NAN)),
+                ..JointRagdollOverride::default()
+            },
+        );
+        let err =
+            Ragdoll::from_skeleton_with_overrides(&skeleton, &pose, &config, None, &bad_limit)
+                .unwrap_err();
+        assert!(matches!(
+            err,
+            RagdollError::InvalidJointOverride { joint: 2, .. }
+        ));
+
+        let mut too_many = BTreeMap::new();
+        for i in 0..=skeleton.len() {
+            too_many.insert(i, JointRagdollOverride::default());
+        }
+        let err = Ragdoll::from_skeleton_with_overrides(&skeleton, &pose, &config, None, &too_many)
+            .unwrap_err();
+        assert!(matches!(err, RagdollError::LimitExceeded(_)));
+
+        // A valid build still works afterwards (no partial state from failed calls).
+        let ok = Ragdoll::from_skeleton(&skeleton, &pose, &config, Some(default_world_config()));
+        assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn reset_to_pose_preserves_overrides_and_remains_deterministic() {
+        let skeleton = make_chain_skeleton();
+        let pose = make_pose(&skeleton);
+        let config = RagdollConfig::default();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            1,
+            JointRagdollOverride {
+                mass_scale: Some(3.0),
+                radius_scale: Some(1.5),
+                angular_limit: Some((0.0, 0.4)),
+                local_axis: Some([0.0, 1.0, 0.0]),
+                shape: Some(JointShapeOverride::Sphere { radius: 0.08 }),
+                kinematic: None,
+            },
+        );
+        let world_cfg = Some(default_world_config());
+        let mut a = Ragdoll::from_skeleton_with_overrides(
+            &skeleton,
+            &pose,
+            &config,
+            world_cfg.clone(),
+            &overrides,
+        )
+        .unwrap();
+        let mut b =
+            Ragdoll::from_skeleton_with_overrides(&skeleton, &pose, &config, world_cfg, &overrides)
+                .unwrap();
+
+        a.apply_impulse_to_joint(2, [2.0, 0.0, 0.0]).unwrap();
+        b.apply_impulse_to_joint(2, [2.0, 0.0, 0.0]).unwrap();
+        for _ in 0..40 {
+            a.step_fixed().unwrap();
+            b.step_fixed().unwrap();
+        }
+        a.reset_to_pose(&skeleton, &pose, &config).unwrap();
+        b.reset_to_pose(&skeleton, &pose, &config).unwrap();
+
+        assert_eq!(a.joint_overrides(), &overrides);
+        assert_eq!(b.joint_overrides(), &overrides);
+        for i in 0..skeleton.len() {
+            assert_eq!(a.joint_position(i).unwrap(), b.joint_position(i).unwrap());
+            assert_eq!(a.joint_linear_velocity(i).unwrap(), [0.0, 0.0, 0.0]);
+        }
+        let p1 = a.parts().iter().find(|p| p.joint_index == 1).unwrap();
+        assert_eq!(p1.shape, Shape::Sphere { radius: 0.08 });
+        let b1 = a.world().body(p1.body).unwrap();
+        assert_eq!(b1.mass(), config.mass_per_joint * 3.0);
     }
 }
